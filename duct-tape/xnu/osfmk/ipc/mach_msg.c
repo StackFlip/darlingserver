@@ -70,6 +70,7 @@
  *	Exported message traps.  See mach/message.h.
  */
 
+#include <darlingserver/duct-tape/thread.h>
 #include <mach/mach_types.h>
 #include <mach/kern_return.h>
 #include <mach/port.h>
@@ -567,6 +568,7 @@ mach_msg_overwrite_trap(
 	}
 
 	if (option & MACH_RCV_MSG) {
+		xsim_mach_aux_begin_receive();
 		thread_t self = current_thread();
 		ipc_space_t space = current_space();
 		ipc_object_t object;

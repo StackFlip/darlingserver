@@ -71,6 +71,7 @@
  */
 
 
+#include <darlingserver/duct-tape/thread.h>
 #include <mach/mach_types.h>
 #include <mach/boolean.h>
 #include <mach/kern_return.h>
@@ -1350,6 +1351,7 @@ ipc_kmsg_free(
 	ipc_port_t port;
 
 	assert(!IP_VALID(kmsg->ikm_voucher));
+	xsim_mach_aux_free(kmsg);
 
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_FREE) | DBG_FUNC_NONE,
 	    VM_KERNEL_ADDRPERM((uintptr_t)kmsg),
@@ -1949,6 +1951,7 @@ ipc_kmsg_get(
 	mach_msg_legacy_base_t      legacy_base;
 	mach_msg_size_t             len_copied;
 	legacy_base.body.msgh_descriptor_count = 0;
+	mach_vm_address_t xsim_original_msg_addr = msg_addr;
 
 	if ((size < sizeof(mach_msg_legacy_header_t)) || (size & 3)) {
 		return MACH_SEND_MSG_TOO_SMALL;
@@ -2057,6 +2060,11 @@ ipc_kmsg_get(
 #endif
 
 	trailer->msgh_labels.sender = 0;
+	mach_msg_return_t auxiliary_result = xsim_mach_aux_copyin(kmsg, xsim_original_msg_addr);
+	if (auxiliary_result != MACH_MSG_SUCCESS) {
+		ipc_kmsg_free(kmsg);
+		return auxiliary_result;
+	}
 	*kmsgp = kmsg;
 	return MACH_MSG_SUCCESS;
 }
@@ -2493,14 +2501,15 @@ ipc_kmsg_put(
 
 	/* Re-Compute target address if using stack-style delivery */
 	if (option & MACH_RCV_STACK) {
-		rcv_addr += rcv_size - size;
+		rcv_addr += rcv_size - size - xsim_mach_aux_linear_size(kmsg);
 	}
 
 	if (copyoutmsg((const char *) kmsg->ikm_header, rcv_addr, size)) {
 		mr = MACH_RCV_INVALID_DATA;
 		size = 0;
 	} else {
-		mr = MACH_MSG_SUCCESS;
+		mr = xsim_mach_aux_copyout(kmsg, rcv_addr, size);
+		if (mr == MACH_MSG_SUCCESS) size += xsim_mach_aux_linear_size(kmsg);
 	}
 
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_LINK) | DBG_FUNC_NONE,

@@ -50,6 +50,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	}
 
 	thread->context = context;
+	thread->mach_aux_context = NULL;
 	thread->processing_signal = false;
 	thread->name = NULL;
 	thread->waiting_suspended = false;

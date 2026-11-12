@@ -117,6 +117,8 @@ struct ipc_kmsg {
 #if MACH_FLIPC
 	struct mach_node           *ikm_node;        /* Originating node - needed for ack */
 #endif
+	void                      *ikm_aux_data; /* owned opaque user payload */
+	mach_msg_size_t            ikm_aux_size;
 	mach_msg_size_t            ikm_size;
 	uint32_t                   ikm_ppriority;    /* pthread priority of this kmsg */
 #if IKM_PARTIAL_SIG
@@ -152,7 +154,10 @@ struct ipc_kmsg {
  *	IKM_SAVED_KMSG_SIZE includes overhead; IKM_SAVED_MSG_SIZE doesn't.
  */
 extern zone_t ipc_kmsg_zone;
-#define IKM_SAVED_KMSG_SIZE     256
+/* Auxiliary ownership adds 16 bytes to the x86_64 kmsg metadata. Preserve
+ * the existing inline payload capacity, including mk_timer's preallocated
+ * message, whose union must contain a port rather than out-of-line data. */
+#define IKM_SAVED_KMSG_SIZE     272
 #define IKM_SAVED_MSG_SIZE      ikm_less_overhead(IKM_SAVED_KMSG_SIZE)
 
 #define ikm_prealloc_inuse_port(kmsg)                                   \

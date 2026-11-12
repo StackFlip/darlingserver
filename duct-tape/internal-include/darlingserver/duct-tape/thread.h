@@ -26,8 +26,24 @@ typedef struct dtape_thread_user_state {
 
 typedef LIST_HEAD(dtape_thread_user_state_head, dtape_thread_user_state) dtape_thread_user_state_head_t;
 
+/* Bounded vector transport context belongs to the actual Darwin thread,
+ * including across server microthread suspension; never Linux thread-local. */
+struct xsim_mach_aux_context {
+ uint64_t send_msg, send_aux, recv_aux;
+ uint32_t send_aux_size, recv_aux_size, main_capacity;
+ uint32_t required_aux_size, delivered_aux_size;
+ bool receiving, linear;
+};
+extern mach_msg_return_t xsim_mach_aux_copyin(ipc_kmsg_t, uint64_t);
+extern mach_msg_return_t xsim_mach_aux_copyout(ipc_kmsg_t, uint64_t, uint32_t);
+extern bool xsim_mach_aux_too_large(ipc_kmsg_t, thread_t, uint32_t);
+extern void xsim_mach_aux_begin_receive(void);
+extern uint32_t xsim_mach_aux_linear_size(ipc_kmsg_t);
+extern void xsim_mach_aux_free(ipc_kmsg_t);
+
 struct dtape_thread {
 	void* context;
+	struct xsim_mach_aux_context* mach_aux_context;
 	dtape_mutex_link_t mutex_link;
 	const char* name;
 	uintptr_t pthread_handle;

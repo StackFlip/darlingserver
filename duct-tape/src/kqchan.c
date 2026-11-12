@@ -103,7 +103,22 @@ bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqcha
 
 	dtape_log_debug("has events before process? %s", has_events ? "yes" : "no");
 
+	struct xsim_mach_aux_context auxiliary = {
+		.receiving = true, .linear = true,
+		.main_capacity = kqchan->knote.kn_ext[1] ? kqchan->knote.kn_ext[1] : default_buffer_size,
+	};
+	struct xsim_mach_aux_context* previous_auxiliary = thread->mach_aux_context;
+	thread->mach_aux_context = &auxiliary;
 	bool result = (filt_machportprocess(&kqchan->knote, (void*)&reply->kev) & FILTER_ACTIVE) ? true : false;
+	thread->mach_aux_context = previous_auxiliary;
+	if (result) {
+		if (reply->kev.fflags == MACH_RCV_TOO_LARGE) {
+			reply->kev.ext[3] = auxiliary.required_aux_size;
+		} else if (reply->kev.fflags == MACH_MSG_SUCCESS) {
+			reply->kev.ext[3] = auxiliary.delivered_aux_size;
+			reply->kev.ext[1] -= auxiliary.delivered_aux_size;
+		}
+	}
 
 	dtape_log_debug("had events that were processed? %s", result ? "yes" : "no");
 

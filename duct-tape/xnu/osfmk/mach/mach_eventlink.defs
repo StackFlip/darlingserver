@@ -85,4 +85,21 @@ routine xsim_proc_unique_info(
         size             : int32_t;
     out result           : int32_t);
 
+/* Modern vector addresses remain in the actual calling task's address space. */
+routine xsim_mach_msg_aux(
+        task : task_t;
+        message : uint64_t;
+        option : uint32_t;
+        send_size : uint32_t;
+        receive_size : uint32_t;
+        receive_port : uint32_t;
+        timeout : uint32_t;
+        priority : uint32_t;
+        receive_message : uint64_t;
+        send_aux : uint64_t;
+        send_aux_size : uint32_t;
+        receive_aux : uint64_t;
+        receive_aux_size : uint32_t;
+    out result : int32_t);
+
  /* vim: set ft=c : */

@@ -360,6 +360,7 @@ add_library(darlingserver_duct_tape STATIC
 	src/bank-voucher.c
 	src/activity.c
 	src/proc-identity.c
+	src/mach-aux.c
 )
 
 set_source_files_properties(pthread/kern_synch.c PROPERTIES

@@ -70,6 +70,7 @@
  */
 
 
+#include <darlingserver/duct-tape/thread.h>
 #include <mach/port.h>
 #include <mach/message.h>
 #include <mach/sync_policy.h>
@@ -377,8 +378,8 @@ ipc_mqueue_add(
 			 * just move onto the next.
 			 */
 			msize = ipc_kmsg_copyout_size(kmsg, th->map);
-			if (th->ith_rsize <
-			    (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(th), th->ith_option))) {
+			if (xsim_mach_aux_too_large(kmsg, th, msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(th), th->ith_option)) ||
+			    th->ith_rsize < (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(th), th->ith_option))) {
 				th->ith_state = MACH_RCV_TOO_LARGE;
 				th->ith_msize = msize;
 				if (th->ith_option & MACH_RCV_LARGE) {
@@ -863,8 +864,8 @@ ipc_mqueue_post(
 		 * the thread we wake up will get that as its status.
 		 */
 		msize = ipc_kmsg_copyout_size(kmsg, receiver->map);
-		if (receiver->ith_rsize <
-		    (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(receiver), receiver->ith_option))) {
+		if (xsim_mach_aux_too_large(kmsg, receiver, msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(receiver), receiver->ith_option)) ||
+		    receiver->ith_rsize < (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(receiver), receiver->ith_option))) {
 			receiver->ith_msize = msize;
 			receiver->ith_state = MACH_RCV_TOO_LARGE;
 		} else {
@@ -1322,7 +1323,8 @@ ipc_mqueue_select_on_thread(
 	 * (and size needed).
 	 */
 	msize = ipc_kmsg_copyout_size(kmsg, thread->map);
-	if (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size) {
+	if (xsim_mach_aux_too_large(kmsg, thread, msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option)) ||
+	    msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size) {
 		mr = MACH_RCV_TOO_LARGE;
 		if (option & MACH_RCV_LARGE) {
 			thread->ith_receiver_name = port_mq->imq_receiver_name;
