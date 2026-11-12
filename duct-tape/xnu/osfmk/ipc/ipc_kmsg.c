@@ -3832,7 +3832,20 @@ ipc_kmsg_copyin_body(
 				goto clean_message;
 			}
 
+#ifdef __DARLING__
+			/*
+			 * xsim: duct-tape leaves kalloc_max_prerounded at 0, so
+			 * msg_ool_size_small is 0 and an empty physical copy reached the
+			 * overflow test below, which is true for round_page(0), and the
+			 * send failed with MACH_MSG_VM_KERNEL. XNU accounts space only
+			 * for sizes above its nonzero msg_ool_size_small and copies an
+			 * empty descriptor in as a NULL address (xnu-12377.1.9
+			 * osfmk/ipc/ipc_kmsg.c:2293-2302, 2324; ipc_init.c:123).
+			 */
+			if (size != 0 && (size >= MSG_OOL_SIZE_SMALL) &&
+#else
 			if ((size >= MSG_OOL_SIZE_SMALL) &&
+#endif
 			    (daddr->out_of_line.copy == MACH_MSG_PHYSICAL_COPY) &&
 			    !(daddr->out_of_line.deallocate)) {
 				/*
