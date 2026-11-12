@@ -48,6 +48,8 @@ struct dtape_thread {
 	const char* name;
 	uintptr_t pthread_handle;
 	uintptr_t dispatch_qaddr;
+	/* settid override; guarded by the owning task's lock */
+	struct xsim_thread_credential thread_credential;
 	struct kevent_ctx_s kevent_ctx;
 	dtape_thread_user_state_head_t user_states;
 	dtape_thread_user_state_t default_state;
@@ -72,6 +74,11 @@ struct dtape_thread {
 	/* Publish a wait atomically with the server microthread suspension. */
 	libsimple_lock_t wait_publication_lock;
 };
+
+void dtape_thread_credential_init(dtape_thread_t* thread);
+void dtape_thread_credential_claim_creation(dtape_thread_t* thread, uintptr_t pthread_handle);
+int xsim_thread_credential_typed(dtape_task_t* task, dtape_thread_t* thread, uint32_t operation,
+	uint32_t first, uint32_t second, uint32_t* value);
 
 __attribute__((always_inline))
 static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {

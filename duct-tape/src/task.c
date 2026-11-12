@@ -84,6 +84,8 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->p_ident.eid = dtape_hooks->task_eternal_id(context);
 	dtape_mutex_init(&task->dyld_info_lock);
 	dtape_condvar_init(&task->dyld_info_condvar);
+	memset(&task->credentials, 0, sizeof(task->credentials));
+	dtape_task_credential_state_init(task);
 	memset(&task->xnu_task, 0, sizeof(task->xnu_task));
  task->exec_nano = task->pending_nano = 0;
  task->pending_apptype = task->pending_role = 0;
@@ -179,6 +181,9 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 
  if (parent_task != NULL) {
   task_lock(&parent_task->xnu_task);
+		task->credentials = parent_task->credentials;
+		if (parent_task->saved_pid == nsid) xsim_credentials_exec(&task->credentials);
+		else dtape_task_credential_state_fork(task, parent_task);
 		task->xnu_task.sec_token = parent_task->xnu_task.sec_token;
 		task->xnu_task.audit_token = parent_task->xnu_task.audit_token;
 		task_unlock(&parent_task->xnu_task);
@@ -252,22 +257,51 @@ void dtape_task_destroy(dtape_task_t* task) {
 	free(task);
 };
 
-void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
+/* Every process credential change publishes the task tokens and a new
+ * credential version. The caller holds the task lock. */
+void dtape_task_sync_credentials(dtape_task_t* task) {
+	task->xnu_task.audit_token.val[1] = task->credentials.uid[XSIM_EFFECTIVE_ID];
+	task->xnu_task.audit_token.val[2] = task->credentials.gid[XSIM_EFFECTIVE_ID];
+	task->xnu_task.audit_token.val[3] = task->credentials.uid[XSIM_REAL_ID];
+	task->xnu_task.audit_token.val[4] = task->credentials.gid[XSIM_REAL_ID];
+	task->xnu_task.sec_token.val[0] = task->credentials.uid[XSIM_EFFECTIVE_ID];
+	task->xnu_task.sec_token.val[1] = task->credentials.gid[XSIM_EFFECTIVE_ID];
+	task->credential_state.version++;
+}
+
+int dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
 	task_lock(&task->xnu_task);
-	if (old_uid) {
-		*old_uid = task->xnu_task.audit_token.val[1];
-	}
-	if (old_gid) {
-		*old_gid = task->xnu_task.audit_token.val[2];
-	}
-	if (new_uid >= 0) {
-		task->xnu_task.audit_token.val[1] = new_uid;
-	}
-	if (new_gid >= 0) {
-		task->xnu_task.audit_token.val[2] = new_gid;
+	if (old_uid) *old_uid = task->credentials.uid[XSIM_REAL_ID];
+	if (old_gid) *old_gid = task->credentials.gid[XSIM_REAL_ID];
+	struct xsim_credentials next = task->credentials;
+	uint32_t value = 0;
+	int result = 0;
+	/* Legacy paired initialization is atomic and checks the original caller's
+	 * privilege for both requested updates. Typed setters use separate calls. */
+	if (new_gid >= 0) result = xsim_credentials_apply(&next, XSIM_SETGID, (uint32_t)new_gid, UINT32_MAX, &value);
+	if (!result && new_uid >= 0) result = xsim_credentials_apply(&next, XSIM_SETUID, (uint32_t)new_uid, UINT32_MAX, &value);
+	if (!result) {
+		task->credentials = next;
+		dtape_task_sync_credentials(task);
 	}
 	task_unlock(&task->xnu_task);
-};
+	return result;
+}
+
+void dtape_task_initialize_credentials(dtape_task_t* task, const struct xsim_credentials* initial) {
+	task_lock(&task->xnu_task);
+	task->credentials = *initial;
+	dtape_task_sync_credentials(task);
+	task_unlock(&task->xnu_task);
+}
+
+int dtape_task_credential_snapshot(dtape_task_t* task, struct xsim_credentials* out) {
+	task_lock(&task->xnu_task);
+	int result = !task->xnu_task.active ? -3 : task->credentials.flags & XSIM_CRED_FORK_UNRESOLVED ? -45 : 0;
+	if (!result) *out = task->credentials;
+	task_unlock(&task->xnu_task);
+	return result;
+}
 
 void dtape_task_retain(dtape_task_t* task) {
 	task_reference(&task->xnu_task);
@@ -1009,7 +1043,9 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			}
 
 			audit_token_p = (audit_token_t *) task_info_out;
+			task_lock(&task->xnu_task);
 			*audit_token_p = task->xnu_task.audit_token;
+			task_unlock(&task->xnu_task);
 			*task_info_count = TASK_AUDIT_TOKEN_COUNT;
 
 			return KERN_SUCCESS;

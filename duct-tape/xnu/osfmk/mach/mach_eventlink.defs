@@ -102,4 +102,31 @@ routine xsim_mach_msg_aux(
         receive_aux_size : uint32_t;
     out result : int32_t);
 
+/* Genuine target process metadata and typed current-task credential state. */
+routine xsim_proc_short_bsd_info(
+        task             : task_t;
+        pid              : int32_t;
+        address          : uint64_t;
+        size             : int32_t;
+    out result           : int32_t);
+
+routine xsim_task_credentials(
+        task             : task_t;
+        operation        : uint32_t;
+        first            : uint32_t;
+        second           : uint32_t;
+    out result           : int32_t;
+    out value            : uint32_t);
+
+/* Calling-thread credential override, groups and lifecycle records. */
+routine xsim_thread_credentials(
+        task             : task_t;
+        operation        : uint32_t;
+        first            : uint32_t;
+        second           : uint32_t;
+        address          : uint64_t;
+        extra            : uint64_t;
+    out result           : int32_t;
+    out value            : uint32_t);
+
  /* vim: set ft=c : */

@@ -21,6 +21,7 @@
 #define _DARLINGSERVER_PROCESS_HPP_
 
 #include <sys/types.h>
+#include <xsim-credentials.h>
 #include <memory>
 #include <atomic>
 #include <vector>
@@ -105,7 +106,6 @@ namespace DarlingServer {
 		std::string _executablePath;
 		bool _dead = false;
 		std::shared_ptr<Process> _selfReference = nullptr;
-		std::vector<uint32_t> _groups;
 
   static std::atomic<uint64_t> _watchBirthCounter;
   uint64_t _watchBirthSequence = ++_watchBirthCounter;
@@ -222,14 +222,15 @@ namespace DarlingServer {
 		 */
 		void notifyDead();
 		bool isDead() const;
+		int credentialSnapshot(struct xsim_credentials* out) const;
+        int bindForkCredential(dtape_thread_t* creator,uint32_t child,uint64_t token);
+        uint64_t credentialForkBirth() const {return _watchBirthCounter.load();}
 
 		static std::shared_ptr<Process> currentProcess();
 		static std::shared_ptr<Process> kernelProcess();
 
 		void logToStream(Log::Stream& stream) const;
 
-		std::vector<uint32_t> groups() const;
-		void setGroups(const std::vector<uint32_t>& groups);
 	};
 };
 

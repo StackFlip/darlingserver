@@ -120,6 +120,7 @@ add_executable(darlingserver
 	src/async-writer.cpp
 	src/stack-pool.cpp
 	src/proc-identity.cpp
+	src/proc-short-bsd.cpp
 )
 
 target_include_directories(darlingserver PRIVATE

@@ -60,6 +60,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	dtape_condvar_init(&thread->suspension_condvar);
 	memset(&thread->xnu_thread, 0, sizeof(thread->xnu_thread));
 	memset(&thread->kwe, 0, sizeof(thread->kwe));
+	dtape_thread_credential_init(thread);
 
 	memset(&thread->default_state, 0, sizeof(thread->default_state));
 	LIST_INSERT_HEAD(&thread->user_states, &thread->default_state, link);
@@ -180,6 +181,7 @@ void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, 
 	thread->pthread_handle = pthread_handle;
 	thread->dispatch_qaddr = dispatch_qaddr;
 	thread_unlock(&thread->xnu_thread);
+	dtape_thread_credential_claim_creation(thread, pthread_handle);
 };
 
 dtape_thread_t* dtape_thread_for_port(uint32_t thread_port) {

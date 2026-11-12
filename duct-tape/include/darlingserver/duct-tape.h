@@ -97,7 +97,17 @@ void dtape_thread_sigexc_enter2(dtape_thread_t* thread);
 void dtape_thread_dying(dtape_thread_t* thread);
 void dtape_thread_abort_wait(dtape_thread_t* thread);
 
-void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid);
+struct xsim_credentials;
+struct xsim_credential_subject;
+int dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid);
+int dtape_task_credential_snapshot(dtape_task_t* task, struct xsim_credentials* out);
+void dtape_task_initialize_credentials(dtape_task_t* task, const struct xsim_credentials* initial);
+/* Per-thread Darwin credentials: native/darlingserver/thread-credentials.c. */
+bool dtape_thread_credential_override(dtape_thread_t* thread, struct xsim_credentials* out);
+void dtape_task_exec_credentials(dtape_task_t* task, const struct xsim_credentials* exec);
+int xsim_thread_credential_groups(dtape_task_t* task, dtape_thread_t* thread, uint32_t groups[16], uint32_t* count);
+int xsim_thread_credential_setgroups(dtape_task_t* task, dtape_thread_t* thread, uint32_t count, const uint32_t* groups, uint32_t gmuid, uint32_t origin);
+int xsim_credential_subject_capture(dtape_task_t* task, dtape_thread_t* thread, struct xsim_credential_subject* out);
 void dtape_task_retain(dtape_task_t* task);
 void dtape_task_release(dtape_task_t* task);
 void dtape_task_dying(dtape_task_t* task);

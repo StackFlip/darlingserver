@@ -364,6 +364,9 @@ add_library(darlingserver_duct_tape STATIC
 	src/activity.c
 	src/proc-identity.c
 	src/mach-aux.c
+	src/credential-state.c
+	src/thread-credentials.c
+	src/proc-short-bsd.c
 )
 
 set_source_files_properties(pthread/kern_synch.c PROPERTIES

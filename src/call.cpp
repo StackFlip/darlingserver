@@ -525,7 +525,7 @@ void DarlingServer::Call::Uidgid::processCall() {
 		if (auto process = thread->process()) {
 			// HACK
 			// we shouldn't need to access _dtapeTask; Process should provide a method for this (but it doesn't yet because i'm not sure how to make that API feel at-home in C++)
-			dtape_task_uidgid(process->_dtapeTask, _body.new_uid, _body.new_gid, &uid, &gid);
+			code = dtape_task_uidgid(process->_dtapeTask, _body.new_uid, _body.new_gid, &uid, &gid);
 		} else {
 			code = -ESRCH;
 		}
@@ -1049,26 +1049,29 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
 
 void DarlingServer::Call::Groups::processCall() {
 	int code = 0;
-	std::vector<uint32_t> oldGroups;
+	uint32_t count = 0;
 
+	// The legacy pair cannot clear a list. It uses the same privileged
+	// authority as the typed calls; an unknown list stays unsupported.
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			oldGroups = process->groups();
-
 			if (_body.new_groups != 0 && _body.new_group_count > 0) {
-				std::vector<uint32_t> newGroups;
-				newGroups.resize(_body.new_group_count);
-
-				if (!process->readMemory((uintptr_t)_body.new_groups, newGroups.data(), newGroups.size() * sizeof(uint32_t), &code)) {
+				uint32_t newGroups[XSIM_NGROUPS] = {0};
+				if (_body.new_group_count > XSIM_NGROUPS) {
+					code = -EINVAL;
+				} else if (!process->readMemory((uintptr_t)_body.new_groups, newGroups, _body.new_group_count * sizeof(uint32_t), &code)) {
 					code = -code;
 				} else {
-					process->setGroups(newGroups);
+					code = xsim_thread_credential_setgroups(process->_dtapeTask, thread->_dtapeThread,
+						_body.new_group_count, newGroups, XSIM_KAUTH_UID_NONE, XSIM_GROUPS_SETGROUPS);
 				}
 			}
 
+			uint32_t current[XSIM_NGROUPS] = {0};
+			if (code == 0) code = xsim_thread_credential_groups(process->_dtapeTask, thread->_dtapeThread, current, &count);
 			if (code == 0 && _body.old_groups != 0 && _body.old_group_space > 0) {
-				auto len = std::min(oldGroups.size(), _body.old_group_space) * sizeof(uint32_t);
-				if (!process->writeMemory((uintptr_t)_body.old_groups, oldGroups.data(), len, &code)) {
+				auto len = std::min<uint64_t>(count, _body.old_group_space) * sizeof(uint32_t);
+				if (!process->writeMemory((uintptr_t)_body.old_groups, current, len, &code)) {
 					code = -code;
 				}
 			}
@@ -1079,7 +1082,7 @@ void DarlingServer::Call::Groups::processCall() {
 		code = -ESRCH;
 	}
 
-	_sendReply(code, oldGroups.size());
+	_sendReply(code, count);
 };
 
 void DarlingServer::Call::DebugListProcesses::processCall() {

@@ -30,6 +30,8 @@
 
 #include <sys/mman.h>
 
+extern int xsim_linux_initial_credentials(pid_t, struct xsim_credentials*);
+
 static DarlingServer::Log processLog("process");
 std::atomic<uint64_t> DarlingServer::Process::_watchBirthCounter{0};
 
@@ -79,13 +81,16 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 		// inherit vchroot from parent process
 		_vchrootDescriptor = parentProcess->_vchrootDescriptor;
 		_cachedVchrootPath = parentProcess->_cachedVchrootPath;
+	}
 
-		// inherit groups from parent process
-		_groups = parentProcess->_groups;
+	struct xsim_credentials initialCredentials{};
+	if (!parentProcess && xsim_linux_initial_credentials(_pid, &initialCredentials)) {
+		throw std::runtime_error("Cannot read initial Linux process credentials");
 	}
 
 	// NOTE: see thread.cpp for why it's okay to use `this` here
 	_dtapeTask = dtape_task_create(parentProcess ? parentProcess->_dtapeTask : nullptr, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
+	if (!parentProcess) dtape_task_initialize_credentials(_dtapeTask, &initialCredentials);
 	_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
 
 	processLog.info() << "New process created with ID " << _pid << " and NSID " << _nspid;
@@ -818,15 +823,6 @@ bool DarlingServer::Process::isDead() const {
 	return _dead;
 };
 
-std::vector<uint32_t> DarlingServer::Process::groups() const {
-	std::shared_lock lock(_rwlock);
-	return _groups;
-};
-
-void DarlingServer::Process::setGroups(const std::vector<uint32_t>& groups) {
-	std::unique_lock lock(_rwlock);
-	_groups = groups;
-};
 void DarlingServer::Process::_releaseWatchTransaction(WatchTransaction& value) {
  dtape_watchports_release(value.ports);
  if (value.parentTask) dtape_task_release(value.parentTask);

@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_DUCT_TAPE_TASK_H_
 
 #include <kern/task.h>
+#include <xsim-credentials.h>
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/duct-tape/condvar.h>
@@ -24,6 +25,8 @@ struct dtape_task {
 	dtape_mutex_t dyld_info_lock;
 	dtape_condvar_t dyld_info_condvar;
 	struct proc_ident p_ident;
+	struct xsim_credentials credentials;
+	struct xsim_task_credential_state credential_state;
 	struct task xnu_task;
  /* v31: state for this own-task exec only; no scheduler promotion. */
  uint32_t exec_nano, pending_nano;
@@ -41,5 +44,8 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 };
 
 void dtape_task_init(void);
+void dtape_task_sync_credentials(dtape_task_t* task);
+void dtape_task_credential_state_init(dtape_task_t* task);
+void dtape_task_credential_state_fork(dtape_task_t* task, dtape_task_t* parent);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_
