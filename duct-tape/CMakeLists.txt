@@ -357,6 +357,8 @@ add_library(darlingserver_duct_tape STATIC
 	pthread/kern_synch.c
 
 	src/eventlink-traps.c
+	src/bank-voucher.c
+	src/activity.c
 )
 
 set_source_files_properties(pthread/kern_synch.c PROPERTIES

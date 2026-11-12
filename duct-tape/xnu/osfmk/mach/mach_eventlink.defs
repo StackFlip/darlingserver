@@ -70,4 +70,11 @@ routine xsim_mach_eventlink_trap(
         deadline         : uint64_t;
     out result           : uint64_t);
 
+/* Private transport of the existing XNU range allocator's user trap. */
+routine xsim_mach_activity_ids(
+        task             : task_t;
+        target           : uint32_t;
+        count            : int32_t;
+        activity_id      : uint64_t);
+
  /* vim: set ft=c : */
