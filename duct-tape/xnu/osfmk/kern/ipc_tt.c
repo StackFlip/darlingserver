@@ -1883,7 +1883,11 @@ task_set_special_port(
 		return KERN_NO_ACCESS;
 	}
 
-	if (IP_VALID(port) && (port->ip_immovable_receive || port->ip_immovable_send)) {
+	/* XNU xnu-12377.1.9 ipc_tt.c:2043-2049 / ipc_policy.c:1083-1085
+	 * restrict stashing the send right, not movement of its receive right.
+	 * The pinned kernel records send/control immovability in this bit;
+	 * retain that restriction and all task/selector/access checks below. */
+	if (IP_VALID(port) && port->ip_immovable_send) {
 		return KERN_INVALID_RIGHT;
 	}
 
