@@ -1356,3 +1356,22 @@ void DarlingServer::Call::Fileport::processCall() {
  dtape_task_release(task);
  _sendReply(code, name, newFD);
 }
+
+void DarlingServer::Call::WorkloopSyncIpc::processCall() {
+ auto thread = _thread.lock();
+ auto process = thread ? thread->process() : nullptr;
+ if (!process || process->nsid() != _header.pid) { _sendReply(0, 3, 0); return; }
+ dtape_task_t* task = nullptr;
+ {
+  std::shared_lock lock(process->_rwlock);
+  if (!process->_dead && !process->_pendingReplacement && process->_dtapeTask) {
+   task = process->_dtapeTask;
+   dtape_task_retain(task);
+  }
+ }
+ if (!task) { _sendReply(0, 3, 0); return; }
+ uint64_t state = 0;
+ int result = dtape_workloop_sync_ipc_validate(task, _body.name, &state);
+ dtape_task_release(task);
+ _sendReply(0, -result, state);
+}
