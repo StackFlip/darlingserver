@@ -58,4 +58,16 @@ routine mach_eventlink_disassociate(
 		eventlink        : eventlink_t;
 		option           : mach_eventlink_disassociate_option_t);
 
+/* Private Linux transport for the three BSD traps, using real XNU objects. */
+routine xsim_mach_eventlink_trap(
+        task             : task_t;
+        port             : uint32_t;
+        operation        : uint32_t;
+        wait_count       : uint64_t;
+        signal_count     : uint64_t;
+        options          : uint32_t;
+        clock_id         : uint32_t;
+        deadline         : uint64_t;
+    out result           : uint64_t);
+
  /* vim: set ft=c : */

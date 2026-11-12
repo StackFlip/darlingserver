@@ -5,6 +5,7 @@
 #include <darlingserver/duct-tape/psynch.h>
 #include <darlingserver/duct-tape/task.h>
 
+#include <ipc/ipc_eventlink.h>
 #include <ipc/ipc_importance.h>
 #include <ipc/ipc_init.h>
 #include <ipc/ipc_pset.h>
@@ -73,6 +74,9 @@ void dtape_init(const dtape_hooks_t* hooks) {
 
 	dtape_log_debug("ipc_table_init");
 	ipc_table_init();
+
+	dtape_log_debug("ipc_eventlink_init");
+	ipc_eventlink_init();
 
 	dtape_log_debug("ipc_voucher_init");
 	ipc_voucher_init();

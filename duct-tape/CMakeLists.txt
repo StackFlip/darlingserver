@@ -355,6 +355,8 @@ add_library(darlingserver_duct_tape STATIC
 	${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/UserNotification/UNDReplyServer.c
 
 	pthread/kern_synch.c
+
+	src/eventlink-traps.c
 )
 
 set_source_files_properties(pthread/kern_synch.c PROPERTIES

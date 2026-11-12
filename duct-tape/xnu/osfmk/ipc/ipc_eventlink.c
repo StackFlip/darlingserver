@@ -69,6 +69,22 @@ static LCK_SPIN_DECLARE(global_ipc_eventlink_lock, &ipc_eventlink_dev_lock_grp);
 
 #endif /* DEVELOPMENT || DEBUG */
 
+#ifdef __DARLING__
+/* Darling initializes its zones explicitly rather than running XNU STARTUP. */
+void
+ipc_eventlink_init(void)
+{
+	ipc_eventlink_zone = zone_create("ipc_eventlink",
+	    sizeof(struct ipc_eventlink_base), ZC_NONE);
+	if (ipc_eventlink_zone == ZONE_NULL) {
+		panic("ipc_eventlink_init: zone allocation failed");
+	}
+#if DEVELOPMENT || DEBUG
+	lck_spin_init(&global_ipc_eventlink_lock, LCK_GRP_NULL, LCK_ATTR_NULL);
+#endif
+}
+#endif
+
 /* Forward declarations */
 static struct ipc_eventlink_base *
 ipc_eventlink_alloc(void);
