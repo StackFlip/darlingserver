@@ -147,9 +147,12 @@ unsigned int ml_wait_max_cpus(void) {
 	return 0;
 };
 
+#include <sys/eventvar.h>
 struct turnstile* kqueue_turnstile(struct kqueue* kqu) {
-	dtape_stub();
-	return NULL;
+ if (kqu && (kqu->kq_state & KQ_WORKLOOP))
+  return ((struct kqworkloop*)kqu)->kqwl_turnstile;
+ dtape_stub();
+ return NULL;
 };
 
 void waitq_set__CALLING_PREPOST_HOOK__(waitq_set_prepost_hook_t* kq_hook) {

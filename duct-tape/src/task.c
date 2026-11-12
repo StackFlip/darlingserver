@@ -33,6 +33,7 @@ task_t kernel_task = NULL;
 static uint32_t dtape_next_pidversion;
 
 void dtape_task_init(void) {
+ dtape_sync_ipc_init();
 	// this will assign to kernel_task
 	dserver_rpc_architecture_t arch = dserver_rpc_architecture_invalid;
 
@@ -87,6 +88,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
  task->exec_nano = task->pending_nano = 0;
  task->pending_apptype = task->pending_role = 0;
  task->spawn_metadata_pending = false;
+ task->sync_ipc_loops = NULL;
 
 	// this next section uses code adapted from XNU's task_create_internal() in osfmk/kern/task.c
 
@@ -231,6 +233,7 @@ void dtape_task_destroy(dtape_task_t* task) {
 	ipc_task_disable(&task->xnu_task);
 	task_unlock(&task->xnu_task);
 
+	dtape_sync_ipc_task_dying(task);
 	task_remove_turnstile_watchports(&task->xnu_task);
 	semaphore_destroy_all(&task->xnu_task);
 
@@ -285,6 +288,7 @@ void dtape_task_dying(dtape_task_t* task) {
 	ipc_task_disable(&task->xnu_task);
 	task_unlock(&task->xnu_task);
 
+	dtape_sync_ipc_task_dying(task);
 	task_remove_turnstile_watchports(&task->xnu_task);
 	semaphore_destroy_all(&task->xnu_task);
 	ipc_space_terminate(task->xnu_task.itk_space);

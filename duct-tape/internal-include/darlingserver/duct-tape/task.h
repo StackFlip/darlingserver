@@ -29,6 +29,7 @@ struct dtape_task {
  uint32_t exec_nano, pending_nano;
  int32_t pending_apptype, pending_role;
  bool spawn_metadata_pending;
+ struct dtape_sync_loop *sync_ipc_loops;
 };
 
 __attribute__((always_inline))

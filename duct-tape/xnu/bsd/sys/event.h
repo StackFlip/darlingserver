@@ -699,7 +699,7 @@ __options_decl(kn_status_t, uint16_t /* 12 bits really */, {
 });
 
 #if __LP64__
-#define KNOTE_KQ_PACKED_BITS   42
+#define KNOTE_KQ_PACKED_BITS   64 /* Darling queues are full Linux userspace pointers. */
 #define KNOTE_KQ_PACKED_SHIFT   0
 #define KNOTE_KQ_PACKED_BASE    0
 #else

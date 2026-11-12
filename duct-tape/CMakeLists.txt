@@ -272,6 +272,7 @@ add_library(darlingserver_duct_tape STATIC
 	src/debug.c
 	src/fileport.c
 	src/sync-ipc-validation.c
+	src/sync-ipc-backend.c
 
 	xnu/libkern/os/refcnt.c
 	xnu/libkern/gen/OSAtomicOperations.c

@@ -659,6 +659,7 @@ calls = [
  ], [('value', 'uint64_t'), ('new_fd', '@fd')]),
  # Bounded XNU sync-IPC validation, appended so no prior call number moves.
  ('workloop_sync_ipc', [('name', 'uint32_t')], [('error', 'int32_t'), ('state', 'uint64_t')]),
+ ('workloop_sync_ipc_backend', [('operation', 'uint32_t'), ('id', 'uint64_t'), ('name', 'uint32_t'), ('servicer', 'uint32_t'), ('output', 'uint64_t')], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

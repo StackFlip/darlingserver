@@ -110,6 +110,7 @@ add_executable(darlingserver
 	src/server.cpp
 	src/message.cpp
 	src/call.cpp
+	src/sync-ipc-linux.cpp
 	src/registry.cpp
 	src/logging.cpp
 	src/process.cpp

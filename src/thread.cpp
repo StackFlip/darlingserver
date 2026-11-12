@@ -1589,6 +1589,7 @@ void DarlingServer::Thread::_scheduleRelease() {
 			dtape_semaphore_destroy(self->_s2cInterruptExitSemaphore);
 			self->_s2cInterruptExitSemaphore = nullptr;
 		}
+		dtape_sync_ipc_thread_dying(self->_dtapeThread);
 		dtape_thread_release(self->_dtapeThread);
 		self->_dtapeThread = nullptr;
 	});

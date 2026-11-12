@@ -382,9 +382,14 @@ void DarlingServer::Call::Checkout::processCall() {
 
 	// clear the thread pointer so that the reply will be sent directly through the server
 	// (otherwise, we would attempt to send it through the thread, which is now dead)
+	auto replyingThread = _thread.lock();
+	auto completedCheckout = shared_from_this();
 	_thread.reset();
 
 	_sendReply(code);
+	// The direct checkout reply bypasses pushCallReply and its normal deactivation.
+	// Finish this exact call so a dead thread can retire after the worker returns.
+	if (replyingThread) replyingThread->deactivateCall(completedCheckout);
 };
 
 void DarlingServer::Call::VchrootPath::processCall() {
