@@ -59,6 +59,9 @@ int dtape_watchports_attach(dtape_task_t*, dtape_thread_t*, struct dtape_watchpo
 void dtape_watchports_transfer(dtape_task_t*, dtape_task_t*, dtape_thread_t*);
 int dtape_task_ui_spawn_metadata(dtape_task_t*, uint32_t, uint64_t, uint32_t, int32_t, uint64_t*);
 uint32_t dtape_watchports_count(dtape_task_t*);
+int dtape_fileport_makeport(dtape_task_t*, int*, uint32_t*);
+void dtape_fileport_deallocate_name(dtape_task_t*, uint32_t);
+int dtape_fileport_makefd(dtape_task_t*, uint32_t, int*);
 bool dtape_watchports_has(dtape_task_t*);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);

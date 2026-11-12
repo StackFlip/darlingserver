@@ -1316,3 +1316,43 @@ void DarlingServer::Call::Watchports::processCall() {
  } else code = -22;
  _sendReply(code, value);
 }
+
+void DarlingServer::Call::Fileport::processCall() {
+ int code = -22;
+ uint32_t name = 0;
+ int newFD = -1;
+ auto thread = _thread.lock();
+ auto process = thread ? thread->process() : nullptr;
+ if (!process || process->nsid() != _header.pid) {
+  _sendReply(-3, 0, -1); return;
+ }
+ dtape_task_t* task = nullptr;
+ {
+  std::shared_lock lock(process->_rwlock);
+  if (!process->_dead && !process->_pendingReplacement && process->_dtapeTask) {
+   task = process->_dtapeTask;
+   dtape_task_retain(task);
+  }
+ }
+ if (!task) { _sendReply(-3, 0, -1); return; }
+ if (_body.operation == 1) {
+  // The client validated the descriptor type; the received descriptor is the
+  // server's reference to the caller's actual open file description.
+  if (_body.fd < 0) code = -9;
+  else {
+   code = dtape_fileport_makeport(task, &_body.fd, &name);
+   int error = 0;
+   // copyout(portnamep) after the name exists, as XNU does; a bad address
+   // drops that name again and reports EFAULT.
+   if (!code && !process->writeMemory(_body.address, &name, sizeof(name), &error)) {
+    dtape_fileport_deallocate_name(task, name);
+    name = 0;
+    code = -14;
+   }
+  }
+ } else if (_body.operation == 2) {
+  code = dtape_fileport_makefd(task, _body.name, &newFD);
+ }
+ dtape_task_release(task);
+ _sendReply(code, name, newFD);
+}

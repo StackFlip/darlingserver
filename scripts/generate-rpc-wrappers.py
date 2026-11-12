@@ -649,6 +649,14 @@ calls = [
   ('names', 'const uint32_t*', 'uint64_t'), ('count', 'uint32_t'),
   ('child_pid', 'int32_t'),
  ], [('value', 'uint64_t')]),
+ # Appended after watchports: XNU fileport_makeport(430)/fileport_makefd(431).
+ # operation 1 moves `fd` into a new IKOT_FILEPORT kobject and copies its send
+ # right name out to `address`; operation 2 returns a descriptor for `name`.
+ # Results are negative Darwin errno.
+ ('fileport', [
+  ('operation', 'uint32_t'), ('fd', '@fd'), ('name', 'uint32_t'),
+  ('address', 'uint64_t'),
+ ], [('value', 'uint64_t'), ('new_fd', '@fd')]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
