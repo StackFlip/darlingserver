@@ -471,12 +471,17 @@ void DarlingServer::Thread::doWork() {
 			_activeCall = nullptr;
 		}
 
-		if (_continuationCallback && _pendingCall) {
-			// we can only have one of the two
+		if (_continuationCallback && _pendingCall && !_activeCall && !_pendingCallOverride) {
+			// A continuation without a call owner cannot serialize a client request.
 			throw std::runtime_error("Thread has both a pending call and a pending continuation");
 		}
 
-		if (_suspended && (_pendingCallOverride || !_pendingCall)) {
+		// An ordinary RPC can arrive before a blocked RPC has completed. Keep
+		// that request pending and resume its active predecessor first. The
+		// XNU wait gate decides whether it can finish or must park again;
+		// arrival of another RPC is not itself a wake. This also preserves a
+		// continuation that re-parked on a live stack after a spurious resume.
+		if (_suspended && (_pendingCallOverride || !_pendingCall || _activeCall)) {
 			if (_pendingCallOverride) {
 				microthreadLog.info() << _tid << "(" << _nstid << "): thread was suspended with a pending call override and is now resuming with a pending call" << microthreadLog.endLog;
 			}
@@ -573,6 +578,10 @@ doneWorking:
 			_pendingCall = _pendingInterrupts.front();
 			_pendingInterrupts.pop();
 
+			Server::sharedInstance().scheduleThread(shared_from_this());
+		} else if (!_terminating && !_dead && !_suspended && !_activeCall && _pendingCall) {
+			// Its earlier dispatch may have only re-parked the active wait (or
+			// observed _running). Publish a fresh dispatch after that call exits.
 			Server::sharedInstance().scheduleThread(shared_from_this());
 		}
 
