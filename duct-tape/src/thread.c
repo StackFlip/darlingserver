@@ -51,6 +51,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 
 	libsimple_lock_init(&thread->wait_publication_lock);
 	thread->context = context;
+ thread->dataless_policy = 0;
 	thread->mach_aux_context = NULL;
 	thread->processing_signal = false;
 	thread->name = NULL;

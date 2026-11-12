@@ -73,6 +73,7 @@ struct dtape_thread {
 
 	/* Publish a wait atomically with the server microthread suspension. */
 	libsimple_lock_t wait_publication_lock;
+ int dataless_policy;
 };
 
 void dtape_thread_credential_init(dtape_thread_t* thread);

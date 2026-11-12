@@ -91,6 +91,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
  task->pending_apptype = task->pending_role = 0;
  task->spawn_metadata_pending = false;
  task->sync_ipc_loops = NULL;
+ task->dataless_policy = 1;
 
 	// this next section uses code adapted from XNU's task_create_internal() in osfmk/kern/task.c
 
@@ -115,6 +116,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
   * same-PID replacement consumes metadata staged by its own caller. */
  if (parent_task) {
   task_lock(&parent_task->xnu_task);
+  task->dataless_policy = parent_task->dataless_policy;
   task->xnu_task.requested_policy.trp_apptype = parent_task->xnu_task.requested_policy.trp_apptype;
   /* XNU task_policy.c:748-756: only a real fork transforms Adaptive.
    * A same-PID exec copy keeps the selected application type. */
@@ -130,6 +132,8 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
     if (parent_task->pending_role)
      task->xnu_task.requested_policy.trp_role = parent_task->pending_role;
     task->exec_nano = parent_task->pending_nano & 1;
+    if (parent_task->pending_nano & 2)
+     task->dataless_policy = ((parent_task->pending_nano >> 2) & 3) == 2 ? 2 : 1;
     parent_task->spawn_metadata_pending = false;
    }
   }
@@ -2516,6 +2520,20 @@ kern_return_t xsim_proc_terminate(task_t task, int32_t pid, int32_t* result) {
     *result = xsim_credential_subject_capture(caller, thread, &subject);
     if (!*result) *result = xsim_registered_proc_terminate(caller->context, pid, &subject);
     return KERN_SUCCESS;
+}
+
+/* Called with the process generation lock; policy belongs to Darwin objects,
+ * never to the Linux worker executing this RPC. */
+int dtape_task_dataless_policy(dtape_task_t* task, dtape_thread_t* thread,
+ uint32_t command, uint32_t scope, int32_t policy, uint64_t* value) {
+ if ((command != 1 && command != 2) || scope > 1) return -22;
+ if (command == 2 && (policy < 0 || policy > 2)) return -22;
+ task_lock(&task->xnu_task);
+ int* slot = scope ? &thread->dataless_policy : &task->dataless_policy;
+ if (command == 2) *slot = !scope && policy == 0 ? 1 : policy;
+ else *value = *slot;
+ task_unlock(&task->xnu_task);
+ return 0;
 }
 
 extern int xsim_registered_proc_lifecycle(void*, int32_t, uint32_t, uint64_t,

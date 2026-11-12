@@ -33,6 +33,7 @@ struct dtape_task {
  int32_t pending_apptype, pending_role;
  bool spawn_metadata_pending;
  struct dtape_sync_loop *sync_ipc_loops;
+ int dataless_policy;
 };
 
 __attribute__((always_inline))

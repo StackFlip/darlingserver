@@ -57,6 +57,7 @@ int dtape_watchports_prepare(dtape_task_t*, const uint32_t*, uint32_t, struct dt
 void dtape_watchports_release(struct dtape_watchports*);
 int dtape_watchports_attach(dtape_task_t*, dtape_thread_t*, struct dtape_watchports*);
 void dtape_watchports_transfer(dtape_task_t*, dtape_task_t*, dtape_thread_t*);
+int dtape_task_dataless_policy(dtape_task_t*, dtape_thread_t*, uint32_t, uint32_t, int32_t, uint64_t*);
 int dtape_task_ui_spawn_metadata(dtape_task_t*, uint32_t, uint64_t, uint32_t, int32_t, uint64_t*);
 uint32_t dtape_watchports_count(dtape_task_t*);
 int dtape_fileport_makeport(dtape_task_t*, int*, uint32_t*);

@@ -1397,6 +1397,11 @@ void DarlingServer::Call::Watchports::processCall() {
            dtape_watchports_count(process->_dtapeTask);
    code = 0;
   }
+ } else if (_body.operation == 11 || _body.operation == 12) {
+  std::unique_lock lock(process->_rwlock);
+  if (!process->_dead && !process->_pendingReplacement && process->_dtapeTask)
+   code = dtape_task_dataless_policy(process->_dtapeTask, thread->_dtapeThread,
+       _body.operation - 10, _body.count, _body.child_pid, &value);
  } else if (_body.operation >= 6 && _body.operation <= 10) {
   // Existing RPC authentication limits metadata to the calling process.
   std::unique_lock lock(process->_rwlock);
