@@ -77,4 +77,12 @@ routine xsim_mach_activity_ids(
         count            : int32_t;
         activity_id      : uint64_t);
 
+/* Actual registry identity and mapped executable UUID for the calling task. */
+routine xsim_proc_unique_info(
+        task             : task_t;
+        pid              : int32_t;
+        address          : uint64_t;
+        size             : int32_t;
+    out result           : int32_t);
+
  /* vim: set ft=c : */

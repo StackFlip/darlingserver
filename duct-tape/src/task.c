@@ -23,6 +23,11 @@
 
 task_t kernel_task = NULL;
 
+/* Real identities for this server namespace. Each actual fork/exec creates
+ * a new dtape task; XNU also increments its shared pidversion counter at
+ * process creation and exec. Never inherit a donor identity version. */
+static uint32_t dtape_next_pidversion;
+
 void dtape_task_init(void) {
 	// this will assign to kernel_task
 	dserver_rpc_architecture_t arch = dserver_rpc_architecture_invalid;
@@ -116,6 +121,18 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	}
 
 	task->xnu_task.audit_token.val[5] = task->saved_pid;
+	if (nsid != 0) {
+		uint32_t previous = task->xnu_task.audit_token.val[7], generation;
+		do {
+			generation = __atomic_add_fetch(&dtape_next_pidversion, 1, __ATOMIC_RELAXED);
+		} while (generation == 0 || generation == previous);
+		task->xnu_task.audit_token.val[7] = generation;
+		/* No Darwin audit-session backend. These are the exact
+		 * AU_DEFAUDITID/AU_DEFAUDITSID values in pinned bsm/audit.h.
+		 * The full header has an unsupported circular ucred dependency. */
+		task->xnu_task.audit_token.val[0] = (uint32_t)-1;
+		task->xnu_task.audit_token.val[6] = 0;
+	}
 
 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
 		task_set_64Bit_addr(&task->xnu_task);
