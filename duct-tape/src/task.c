@@ -1235,6 +1235,21 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
 	}
 
 	if (task_name) {
+		/* XNU kern_proc.c:5896-5914. A Sandbox preflight is not target
+		 * authorization. Use the actual live caller/target credentials.
+		 * No entitlement backend grants the optional entitlement exception. */
+		struct xsim_credentials caller_credentials, target_credentials;
+		dtape_task_t* caller = dtape_task_for_xnu_task(current_task());
+		if (dtape_task_credential_snapshot(caller, &caller_credentials) ||
+		    dtape_task_credential_snapshot(looked_up_task, &target_credentials)) {
+			goto out;
+		}
+		if (looked_up_task != caller &&
+		    caller_credentials.uid[XSIM_EFFECTIVE_ID] != 0 &&
+		    (caller_credentials.uid[XSIM_EFFECTIVE_ID] != target_credentials.uid[XSIM_EFFECTIVE_ID] ||
+		     caller_credentials.uid[XSIM_REAL_ID] != target_credentials.uid[XSIM_REAL_ID])) {
+			goto out;
+		}
 		right = convert_task_name_to_port(&looked_up_task->xnu_task);
 	} else {
 		if (&looked_up_task->xnu_task == current_task()) {
