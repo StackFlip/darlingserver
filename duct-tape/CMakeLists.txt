@@ -166,7 +166,7 @@ set(MIG_USER_SOURCE_SUFFIX "_user.c")
 set(MIG_SERVER_SOURCE_SUFFIX "_server.c")
 set(MIG_SERVER_HEADER_SUFFIX "_server.h")
 
-mig(xnu/osfmk/device/device.defs)
+mig(xnu/osfmk/device/xsim_iokit_power.defs)
 mig(xnu/osfmk/default_pager/default_pager_alerts.defs)
 mig(xnu/osfmk/default_pager/default_pager_object.defs)
 mig(xnu/osfmk/kextd/kextd_mach.defs)
@@ -249,7 +249,7 @@ add_custom_target(kernel_mig_generate
 		${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/mach/clock_reply_user.c
 		${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/mach/mach_eventlink_server.c
 		${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/mach/mach_eventlink_server.h
-		${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/device/device_server.c
+		${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/device/xsim_iokit_power_server.c
 		${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/UserNotification/UNDReplyServer.c
 )
 
@@ -273,6 +273,7 @@ add_library(darlingserver_duct_tape STATIC
 	src/fileport.c
 	src/sync-ipc-validation.c
 	src/sync-ipc-backend.c
+	src/iokit-power.c
 
 	xnu/libkern/os/refcnt.c
 	xnu/libkern/gen/OSAtomicOperations.c
@@ -354,7 +355,7 @@ add_library(darlingserver_duct_tape STATIC
 	${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/mach/thread_act_server.c
 	${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/mach/mach_eventlink_server.c
 	${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/mach/vm32_map_server.c
-	${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/device/device_server.c
+	${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/device/xsim_iokit_power_server.c
 	${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/UserNotification/UNDReplyServer.c
 
 	pthread/kern_synch.c

@@ -108,7 +108,12 @@
 #include <mach/mach_eventlink_server.h>
 
 #include <device/device_types.h>
+#ifdef __DARLING__
+#include <device/xsim_iokit_power_server.h>
+extern void dtape_iokit_power_no_senders(mach_msg_header_t *);
+#else
 #include <device/device_server.h>
+#endif
 
 #if     CONFIG_USER_NOTIFICATION
 #include <UserNotification/UNDReplyServer.h>
@@ -1256,6 +1261,13 @@ ipc_kobject_notify(
 		case IKOT_EVENTLINK:
 			ipc_eventlink_notify(request_header);
 			return TRUE;
+
+#ifdef __DARLING__
+		case IKOT_IOKIT_OBJECT:
+		case IKOT_IOKIT_CONNECT:
+			dtape_iokit_power_no_senders(request_header);
+			return TRUE;
+#endif
 
 		case IKOT_TASK_CONTROL:
 			task_port_notify(request_header);

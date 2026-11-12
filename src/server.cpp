@@ -537,6 +537,8 @@ void DarlingServer::Server::start() {
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
 
+	xsimIOKitPowerStart();
+
 	while (true) {
 		if (_canRead) {
 			_canRead = _inbox.receiveMany(_listenerSocket);

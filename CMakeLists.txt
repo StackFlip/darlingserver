@@ -112,6 +112,7 @@ add_executable(darlingserver
 	src/call.cpp
 	src/sandbox.cpp
 	src/sync-ipc-linux.cpp
+	src/xsim-iokit-power.cpp
 	src/registry.cpp
 	src/logging.cpp
 	src/process.cpp

@@ -37,6 +37,7 @@ void user_data_attr_manager_init(void);
 void ipc_voucher_init(void);
 void mach_init_activity_id(void);
 void xsim_bank_voucher_init(void);
+void dtape_iokit_power_init(void);
 
 void dtape_timer_init(void);
 void dtape_mk_timer_init(void);
@@ -88,6 +89,9 @@ void dtape_init(const dtape_hooks_t* hooks) {
 
 	dtape_log_debug("xsim_bank_voucher_init");
 	xsim_bank_voucher_init();
+
+	dtape_log_debug("dtape_iokit_power_init");
+	dtape_iokit_power_init();
 
 	dtape_log_debug("dtape_task_init");
 	dtape_task_init();

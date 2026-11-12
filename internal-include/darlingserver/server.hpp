@@ -32,6 +32,9 @@
 #include <darlingserver/monitor.hpp>
 
 namespace DarlingServer {
+	// xsim: connect the IOKit power root domain to its host bridge, if configured.
+	void xsimIOKitPowerStart();
+
 	// NOTE: server instances MUST be created with `new` rather than as a normal local/stack variable
 	class Server {
 		friend class Monitor;

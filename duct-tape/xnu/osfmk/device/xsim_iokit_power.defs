@@ -1,0 +1,101 @@
+/*
+ * The IOKit requests that original IOKit's IORegisterForSystemPower,
+ * IOAllowPowerChange, IOCancelPowerChange and IOServiceClose send, served by
+ * darlingserver's root domain (duct-tape/src/iokit-power.c).
+ *
+ * Message numbers and declarations are XNU's kernel-server ones from
+ * osfmk/device/device.defs (xnu-12377.1.9): io_registry_entry_from_path
+ * 2809 (:198-202), io_service_close 2816 (:244-246), io_service_open_extended
+ * 2862 (:585-593), io_connect_method 2865 (:614-627) and
+ * io_service_add_interest_notification_64 2869 (:671-677). Every other number
+ * is a skip, so the kernel answers MIG_BAD_ID for it.
+ */
+subsystem KernelServer iokit 2800;
+
+#include <mach/std_types.defs>
+#include <mach/mach_types.defs>
+
+import <device/xsim_iokit_power_types.h>;
+
+serverprefix is_;
+
+type io_name_t            = c_string[*:128];
+type io_string_t          = c_string[*:512];
+type io_struct_inband_t   = array[*:4096] of char;
+type io_buf_ptr_t         = ^array[] of MACH_MSG_TYPE_INTEGER_8;
+type NDR_record_t         = struct[8] of char;
+type io_user_scalar_t     = uint64_t;
+type io_user_reference_t  = uint64_t;
+type io_scalar_inband64_t = array[*:16] of io_user_scalar_t;
+type io_async_ref64_t     = array[*:8] of io_user_reference_t;
+
+type io_object_t = mach_port_t
+		ctype: mach_port_t
+		intran: io_object_t iokit_lookup_object_port(mach_port_t)
+		outtran: mach_port_t iokit_make_object_port(io_object_t)
+		destructor: iokit_remove_reference(io_object_t)
+		;
+
+type io_connect_t = mach_port_t
+		ctype: mach_port_t
+		intran: io_connect_t iokit_lookup_connect_port(mach_port_t)
+		outtran: mach_port_t iokit_make_connect_port(io_connect_t)
+		destructor: iokit_remove_connect_reference(io_connect_t)
+		;
+
+skip; skip; skip; skip; skip; skip; skip; skip; skip;		/* 2800-2808 */
+
+routine io_registry_entry_from_path(				/* 2809 */
+	    main_port		: mach_port_t;
+	in  path		: io_string_t;
+	out registry_entry	: io_object_t
+	);
+
+skip; skip; skip; skip; skip; skip;				/* 2810-2815 */
+
+routine io_service_close(					/* 2816 */
+	    connection		: io_connect_t
+	);
+
+skip; skip; skip; skip; skip; skip; skip; skip; skip; skip;	/* 2817-2826 */
+skip; skip; skip; skip; skip; skip; skip; skip; skip; skip;	/* 2827-2836 */
+skip; skip; skip; skip; skip; skip; skip; skip; skip; skip;	/* 2837-2846 */
+skip; skip; skip; skip; skip; skip; skip; skip; skip; skip;	/* 2847-2856 */
+skip; skip; skip; skip; skip;					/* 2857-2861 */
+
+routine io_service_open_extended(				/* 2862 */
+	    service		: io_object_t;
+	in  owningTask		: task_t;
+	in  connect_type	: uint32_t;
+	in  ndr			: NDR_record_t;
+	in  properties		: io_buf_ptr_t, physicalcopy;
+	out result		: kern_return_t;
+	out connection		: io_connect_t
+	);
+
+skip; skip;							/* 2863-2864 */
+
+routine io_connect_method(					/* 2865 */
+	    connection		: io_connect_t;
+	in  selector		: uint32_t;
+
+	in  scalar_input	: io_scalar_inband64_t;
+	in  inband_input	: io_struct_inband_t;
+	in  ool_input		: mach_vm_address_t;
+	in  ool_input_size	: mach_vm_size_t;
+
+	out inband_output	: io_struct_inband_t, CountInOut;
+	out scalar_output	: io_scalar_inband64_t, CountInOut;
+	in  ool_output		: mach_vm_address_t;
+	inout ool_output_size	: mach_vm_size_t
+	);
+
+skip; skip; skip;						/* 2866-2868 */
+
+routine io_service_add_interest_notification_64(		/* 2869 */
+	    service		: io_object_t;
+	in  type_of_interest	: io_name_t;
+	in  wake_port		: mach_port_make_send_t;
+	in  reference		: io_async_ref64_t;
+	out notification	: io_object_t
+	);

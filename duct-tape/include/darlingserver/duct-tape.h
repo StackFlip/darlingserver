@@ -67,6 +67,10 @@ void dtape_sync_ipc_init(void);
 void dtape_sync_ipc_task_dying(dtape_task_t*);
 void dtape_sync_ipc_thread_dying(dtape_thread_t*);
 bool dtape_watchports_has(dtape_task_t*);
+void dtape_iokit_power_init(void);
+void dtape_iokit_power_publish(uint64_t inhibit_delay_max_usec, uint32_t flags);
+void dtape_iokit_power_event(uint16_t type, uint32_t flags, int32_t status, uint64_t sequence, uint64_t value);
+
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);

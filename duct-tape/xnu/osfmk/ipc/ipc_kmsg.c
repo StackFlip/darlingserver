@@ -124,7 +124,11 @@
 
 #include <security/mac_mach_internal.h>
 
+#ifdef __DARLING__
+#include <device/xsim_iokit_power_server.h>
+#else
 #include <device/device_server.h>
+#endif
 
 #include <string.h>
 
