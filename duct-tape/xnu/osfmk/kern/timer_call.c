@@ -72,8 +72,16 @@ LCK_GRP_DECLARE(timer_longterm_lck_grp, "timer_longterm");
 #define timer_queue_lock_spin(queue)                                    \
 	lck_mtx_lock_spin_always(&queue->lock_data)
 
+#ifdef __DARLING__
+/* Publish every insertion, rearm, dequeue and expiry before another writer. */
+#define timer_queue_unlock(queue) do {          \
+	timer_queue_rearm_locked(queue);        \
+	lck_mtx_unlock_always(&queue->lock_data); \
+} while (0)
+#else
 #define timer_queue_unlock(queue)               \
 	lck_mtx_unlock_always(&queue->lock_data)
+#endif
 
 /*
  * The longterm timer object is a global structure holding all timers

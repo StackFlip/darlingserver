@@ -53,23 +53,35 @@ uint64_t _rtc_nanotime_read(pal_rtc_nanotime_t* rntp) {
 };
 
 void dtape_timer_fired(void) {
-	// Expiration rearms the timer under the queue lock (see timer_call.c). Doing it here, with
-	// the deadline it returned, could overwrite the deadline of a call inserted in the meantime.
-	timer_queue_expire(&timer_queue, mach_absolute_time());
+	/* Expiry publishes the next deadline before releasing the queue lock. */
+	(void)timer_queue_expire(&timer_queue, mach_absolute_time());
 };
 
 void timer_call_nosync_cpu(int cpu, void (*fn)(void* arg), void* arg) {
 	fn(arg);
 };
 
+void timer_queue_rearm_locked(mpqueue_head_t* queue) {
+	if (queue != &timer_queue) {
+		return;
+	}
+
+	/* The caller holds queue->lock_data through timerfd_settime. */
+	timer_call_t head = priority_queue_min(&queue->mpq_pqhead, struct timer_call, tc_pqlink);
+	dtape_hooks->timer_arm(head ? head->tc_pqlink.deadline : UINT64_MAX, true);
+};
+
 mpqueue_head_t* timer_queue_assign(uint64_t deadline) {
-	// The timer is armed after insertion (see timer_call.c): a short deadline
-	// could otherwise expire before its call has reached the queue, and never fire.
+	/* Assignment precedes insertion; it must not publish an unqueued timer. */
+	(void)deadline;
 	return &timer_queue;
 };
 
 void timer_queue_cancel(mpqueue_head_t* queue, uint64_t deadline, uint64_t new_deadline) {
-	dtape_hooks->timer_arm(new_deadline, true);
+	/* Queue unlock publishes the current minimum, including cancellation. */
+	(void)queue;
+	(void)deadline;
+	(void)new_deadline;
 };
 
 mpqueue_head_t* timer_queue_cpu(int cpu) {

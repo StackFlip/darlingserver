@@ -108,11 +108,14 @@ struct DTapeHooks {
 			return;
 		}
 
-		server._currentTimerDeadline = deadline_ns;
+		if (server._currentTimerDeadline == deadline_ns) {
+			return;
+		}
 
 		if (timerfd_settime(server._timerFD, TFD_TIMER_ABSTIME, &newSpec, NULL) < 0) {
 			throw std::system_error(errno, std::generic_category(), "Failed to set timerfd expiration deadline");
 		}
+		server._currentTimerDeadline = deadline_ns;
 	};
 
 	static void dtape_hook_log(dtape_log_level_t level, const char* message) {
@@ -610,6 +613,9 @@ void DarlingServer::Server::start() {
 					// spurious expiration?
 					continue;
 				}
+
+				// Reading consumed the one-shot expiration; no deadline is armed now.
+				_currentTimerDeadline = 0;
 
 				// we're done handling the timerfd;
 				// we don't need to lock anymore (and the following call might need to arm the timer again)

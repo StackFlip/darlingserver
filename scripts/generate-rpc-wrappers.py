@@ -665,6 +665,11 @@ calls = [
  ('main_image_commit', [('image', '@fd'), ('offset', 'uint64_t'), ('size', 'uint64_t'), ('header', 'uint64_t')], [('epoch', 'uint64_t'), ('audit_pid', 'uint32_t'), ('audit_version', 'uint32_t'), ('closed', 'uint32_t')]),
  ('csops_status', [('pid', 'int32_t'), ('operation', 'uint32_t'), ('output', 'uint64_t'), ('usersize', 'uint64_t'), ('audit', 'uint64_t'), ('with_audit', 'bool')], []),
  ('filesystem_identity', [('fd', '@fd'), ('expected_epoch', 'uint64_t')], [('epoch', 'uint64_t'), ('low', 'uint32_t'), ('high', 'uint32_t')]),
+ # Appended: preserve all existing RPC numbers and XNU flag semantics.
+ ('mk_timer_arm_leeway', [
+  ('name', 'uint32_t'), ('expire_time', 'uint64_t'),
+  ('mk_leeway', 'uint64_t'), ('mk_timer_flags', 'uint64_t'),
+ ], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

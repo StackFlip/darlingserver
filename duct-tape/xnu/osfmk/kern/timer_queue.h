@@ -76,6 +76,11 @@ extern uint64_t         timer_call_slop(
 	boolean_t               *rlimited);
 extern boolean_t        timer_resort_threshold(uint64_t);
 
+#ifdef __DARLING__
+/* Publish the current queue minimum with its lock held; ignore non-host queues. */
+extern void timer_queue_rearm_locked(mpqueue_head_t *queue);
+#endif
+
 /* Cancel an associated expiration deadline and specify new deadline */
 extern void             timer_queue_cancel(
 	mpqueue_head_t          *queue,
