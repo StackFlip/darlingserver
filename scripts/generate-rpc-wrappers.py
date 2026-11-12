@@ -660,6 +660,7 @@ calls = [
  # Bounded XNU sync-IPC validation, appended so no prior call number moves.
  ('workloop_sync_ipc', [('name', 'uint32_t')], [('error', 'int32_t'), ('state', 'uint64_t')]),
  ('workloop_sync_ipc_backend', [('operation', 'uint32_t'), ('id', 'uint64_t'), ('name', 'uint32_t'), ('servicer', 'uint32_t'), ('output', 'uint64_t')], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+ ('sandbox', [('operation', 'uint32_t'), ('policy', 'uint64_t'), ('request', 'int32_t'), ('address', 'uint64_t'), ('token', 'uint64_t'), ('child_pid', 'int32_t')], [('value', 'uint64_t')]),
 
  ('main_image_commit', [('image', '@fd'), ('offset', 'uint64_t'), ('size', 'uint64_t'), ('header', 'uint64_t')], [('epoch', 'uint64_t'), ('audit_pid', 'uint32_t'), ('audit_version', 'uint32_t'), ('closed', 'uint32_t')]),
  ('csops_status', [('pid', 'int32_t'), ('operation', 'uint32_t'), ('output', 'uint64_t'), ('usersize', 'uint64_t'), ('audit', 'uint64_t'), ('with_audit', 'bool')], []),

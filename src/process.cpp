@@ -96,6 +96,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 	_dtapeTask = dtape_task_create(parentProcess ? parentProcess->_dtapeTask : nullptr, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 	if (!parentProcess) dtape_task_initialize_credentials(_dtapeTask, &initialCredentials);
 	_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
+	_initializeSandboxRoot();
 
 	processLog.info() << "New process created with ID " << _pid << " and NSID " << _nspid;
 };
@@ -764,6 +765,8 @@ void DarlingServer::Process::_markExecReplacement() {
     if (_pendingReplacement) return;
     _pendingReplacement = true;
     processLog.debug() << *this << ": accepted witnessed exec transaction " << _execTransaction << processLog.endLog;
+    _sandboxForks.clear();
+    ++_sandboxGeneration;
 }
 
 Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
@@ -1180,6 +1183,8 @@ void DarlingServer::Process::notifyDead() {
         _execWitness.reset();
         _execTransaction = 0;
         _execListener.reset();
+		_sandboxForks.clear();
+		++_sandboxGeneration;
 		threads = _threads;
 
 		// clear out all kqchannels we own

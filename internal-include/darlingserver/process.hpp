@@ -121,6 +121,11 @@ namespace DarlingServer {
         bool _mainCheckinSeen = false, _execCheckinBlocked = false;
         Xsim::ExecWitness::Observation _resolveExecLocked();
         void _markExecReplacement(); // _rwlock held; only after actual old-mm retirement
+		bool _sandboxNone = false;
+		uint64_t _sandboxGeneration = 0;
+		struct SandboxFork { uint64_t parentGeneration=0, childGeneration=0, bornAfter=0, expires=0; bool bound=false; std::weak_ptr<Process> child; };
+		std::unordered_map<uint64_t, SandboxFork> _sandboxForks;
+		void _initializeSandboxRoot();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -258,6 +263,7 @@ namespace DarlingServer {
         static void seedStartupRoot(pid_t pid, const char* loaderPath);
         int commitMainImage(int fd, bool callerMain, uint64_t offset, uint64_t size,
             uintptr_t header, uint64_t& epoch, uint32_t& auditPid, uint32_t& auditVersion);
+        static void seedSandboxRoot(pid_t pid);
 
 		void logToStream(Log::Stream& stream) const;
 

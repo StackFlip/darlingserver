@@ -777,6 +777,8 @@ int main(int argc, char** argv) {
 	sigaction(SIGUSR1, &leak_info_action, NULL);
 #endif
 
+	// Retain the actual created child before it can execute or send a call.
+	DarlingServer::Process::seedSandboxRoot(launchdGlobalPID);
 	// create the server
 	auto server = new DarlingServer::Server(prefix);
 
