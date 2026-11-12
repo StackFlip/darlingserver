@@ -1029,6 +1029,52 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 	std::optional<Message> reply = std::nullopt;
 	bool usingInterrupt = false;
 
+	// A kernel microthread receiving on behalf of a client thread (Kqchan::MachPort::_read)
+	// impersonates that thread. Every duct-taped wait below registers current_thread() as
+	// the XNU waiter, and thread_unblock resumes that identity's microthread; an
+	// impersonating executor therefore waits as the client and is never woken, because the
+	// client's Thread::resume() is a no-op while the client is not suspended. The
+	// impersonated thread is also deferred for as long as it is impersonated, so its
+	// interrupt-enter and s2c-perform calls could never run either. Hand the impersonation
+	// back for the duration of the S2C exchange and take it again before the client thread
+	// is released from the S2C interrupt.
+	struct ImpersonationHandoff {
+		std::shared_ptr<Thread> executor = nullptr;
+		std::shared_ptr<Thread> impersonated = nullptr;
+
+		explicit ImpersonationHandoff(const Thread* target) {
+			auto current = Thread::currentThread();
+			if (!current || current.get() == target) {
+				return;
+			}
+			auto fake = current->impersonatingThread();
+			if (!fake) {
+				return;
+			}
+			executor = current;
+			impersonated = fake;
+			s2cLog.debug() << *executor << ": handing back impersonation of " << *impersonated << " for the S2C call on " << *target << s2cLog.endLog;
+			executor->impersonate(nullptr);
+		};
+
+		void restore() {
+			if (!executor) {
+				return;
+			}
+			s2cLog.debug() << *executor << ": taking back impersonation of " << *impersonated << s2cLog.endLog;
+			executor->impersonate(impersonated);
+			executor = nullptr;
+			impersonated = nullptr;
+		};
+
+		~ImpersonationHandoff() {
+			restore();
+		};
+
+		ImpersonationHandoff(const ImpersonationHandoff&) = delete;
+		ImpersonationHandoff& operator=(const ImpersonationHandoff&) = delete;
+	} handoff(this);
+
 	// make sure we're the only one performing an S2C call on this thread
 	if (!dtape_semaphore_down_simple(_s2cPerformSempahore)) {
 		// got interrupted while waiting
@@ -1111,6 +1157,10 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 
 	// we're done performing the call; allow others to have a chance at performing an S2C call on this thread
 	dtape_semaphore_up(_s2cPerformSempahore);
+
+	// Take the impersonation back before the client thread is released from the S2C
+	// interrupt, so that it stays deferred while the executor finishes the receive.
+	handoff.restore();
 
 	if (usingInterrupt) {
 		// if we used the S2C signal to perform the call, then the s2c_perform call is currently waiting for us to finish;

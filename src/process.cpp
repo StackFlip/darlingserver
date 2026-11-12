@@ -18,6 +18,7 @@
  */
 
 #include <darlingserver/process.hpp>
+#include <darlingserver/call.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -601,26 +602,48 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(vo
 		return nullptr;
 	}
 
-	// if we're the process for the current thread (i.e. we're the current process), use the current thread
-	if (currentProcess().get() == this) {
-		return Thread::currentThread();
+	// Checkout relinquishes the old RPC socket, including on exec. A retained
+	// Thread object is not evidence that a client can still receive an S2C call.
+	auto eligible = [](const std::shared_ptr<Thread>& thread) {
+		if (!thread) return false;
+		std::shared_lock lock(thread->_rwlock);
+		return !thread->_dead && !thread->_terminating &&
+			(!thread->_activeCall || thread->_activeCall->number() != Call::Number::Checkout) &&
+			(!thread->_pendingCall || thread->_pendingCall->number() != Call::Number::Checkout);
+	};
+
+	auto current = Thread::currentThread();
+	if (currentProcess().get() == this && eligible(current)) {
+		return current;
 	}
 
-	// otherwise, pick any thread to perform the call
-
-	std::shared_ptr<Thread> thread = nullptr;
-
-	{
-		std::shared_lock lock(_rwlock);
-		for (auto& [id, weakThread]: _threads) {
-			thread = weakThread.lock();
-			if (thread) {
-				break;
+	// A kernel microthread receiving for a client thread (kqchan read) impersonates it.
+	// That thread is the receiver of the message being copied out, and XNU copies
+	// out-of-line memory into the receiver's own map from the receiving thread. Prefer
+	// it over an arbitrary sibling, which may itself be impersonated and deferred by
+	// another receive.
+	if (current) {
+		if (auto impersonated = current->impersonatingThread()) {
+			if (impersonated->process().get() == this && eligible(impersonated)) {
+				return impersonated;
 			}
 		}
 	}
 
-	return thread;
+	// Retain every candidate before releasing the process lock. Releasing a
+	// last Thread reference invokes its destructor, which takes this same lock.
+	std::vector<std::shared_ptr<Thread>> candidates;
+	{
+		std::shared_lock lock(_rwlock);
+		candidates.reserve(_threads.size());
+		for (const auto& [id, weakThread] : _threads) {
+			candidates.emplace_back(weakThread.lock());
+		}
+	}
+	for (const auto& thread : candidates) {
+		if (eligible(thread)) return thread;
+	}
+	return nullptr;
 };
 
 std::string DarlingServer::Process::executablePath() const {
