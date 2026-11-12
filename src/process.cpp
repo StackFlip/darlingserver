@@ -369,8 +369,18 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
 	} else {
 		// notify the parent process (if we have one) that we've arrived
 		if (auto parent = _parentProcess.lock()) {
-			dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
-			parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
+			bool notified = false;
+			{
+				// Parent death and exec retire this semaphore under the same lock.
+				std::shared_lock parentLock(parent->_rwlock);
+				if (!parent->_dead && parent->_dtapeForkWaitSemaphore) {
+					dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
+					notified = true;
+				}
+			}
+			if (notified) {
+				parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
+			}
 		}
 	}
 };
@@ -712,8 +722,6 @@ void DarlingServer::Process::notifyDead() {
 	// TODO: get exit status
 	_notifyListeningKqchannels(NOTE_EXIT, 0);
 
-	dtape_task_dying(_dtapeTask);
-
 	// notify all our threads that we're dead
 	for (auto [id, maybeThread]: threads) {
 		auto thread = maybeThread.lock();
@@ -727,12 +735,21 @@ void DarlingServer::Process::notifyDead() {
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	// also destroy the fork-wait semaphore here
 	Thread::kernelAsync([self = shared_from_this()]() {
-		if (self->_dtapeForkWaitSemaphore) {
-			dtape_semaphore_destroy(self->_dtapeForkWaitSemaphore);
+		dtape_semaphore_t* forkWaitSemaphore;
+		dtape_task_t* task;
+		{
+			std::unique_lock lock(self->_rwlock);
+			forkWaitSemaphore = self->_dtapeForkWaitSemaphore;
+			task = self->_dtapeTask;
 			self->_dtapeForkWaitSemaphore = nullptr;
+			self->_dtapeTask = nullptr;
 		}
-		dtape_task_release(self->_dtapeTask);
-		self->_dtapeTask = nullptr;
+		if (forkWaitSemaphore) {
+			dtape_semaphore_destroy(forkWaitSemaphore);
+		}
+		// IPC/task locks need a duct-taped kernel microthread context.
+		dtape_task_dying(task);
+		dtape_task_release(task);
 	});
 
 	processRegistry().unregisterEntry(shared_from_this());

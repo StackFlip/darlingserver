@@ -209,7 +209,18 @@ void dtape_task_release(dtape_task_t* task) {
 };
 
 void dtape_task_dying(dtape_task_t* task) {
-	// nothing for now
+	// Process death precedes the final task reference. Vouchers in this
+	// IPC space can themselves retain task identities, so waiting for
+	// dtape_task_destroy would leave a reference cycle.
+	// Like XNU task_terminate_internal, disable the task under its lock,
+	// then reap synchronizers and the IPC space with nothing locked.
+	task_lock(&task->xnu_task);
+	task->xnu_task.active = false;
+	ipc_task_disable(&task->xnu_task);
+	task_unlock(&task->xnu_task);
+
+	semaphore_destroy_all(&task->xnu_task);
+	ipc_space_terminate(task->xnu_task.itk_space);
 };
 
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length) {

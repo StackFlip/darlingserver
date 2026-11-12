@@ -3,6 +3,7 @@
 
 #include <mach/semaphore.h>
 #include <mach/task.h>
+#include <kern/task.h>
 
 #include <stdlib.h>
 
@@ -19,14 +20,28 @@ dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial
 		return NULL;
 	}
 
+	// Queued thread cleanup can outlive process death and its task base reference.
+	dtape_task_retain(owning_task);
 	return semaphore;
 };
 
 void dtape_semaphore_destroy(dtape_semaphore_t* semaphore) {
-	if (semaphore_destroy(&semaphore->owning_task->xnu_task, semaphore->xnu_semaphore) != KERN_SUCCESS) {
-		panic("Failed to destroy duct-taped XNU semaphore");
+	dtape_task_t* owner = semaphore->owning_task;
+	kern_return_t result = semaphore_destroy(&owner->xnu_task, semaphore->xnu_semaphore);
+	if (result != KERN_SUCCESS) {
+		// XNU semaphore_destroy_all clears owner/active without consuming this
+		// wrapper's reference. A later semaphore_destroy then consumes that
+		// real reference and returns KERN_INVALID_ARGUMENT. This is cancellation
+		// only after actual task death; unexpected live-owner failures still panic.
+		task_lock(&owner->xnu_task);
+		bool cancelled = !owner->xnu_task.active;
+		task_unlock(&owner->xnu_task);
+		if (result != KERN_INVALID_ARGUMENT || !cancelled) {
+			panic("Failed to destroy duct-taped XNU semaphore");
+		}
 	}
 
+	dtape_task_release(owner);
 	free(semaphore);
 };
 
