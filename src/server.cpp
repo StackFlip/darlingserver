@@ -1,3 +1,4 @@
+#include <darlingserver/warning-rate.hpp>
 /**
  * This file is part of Darling.
  *
@@ -128,6 +129,22 @@ struct DTapeHooks {
 		pid_t nspid = process ? process->nsid() : -1;
 		pid_t tid = thread ? thread->id() : -1;
 		pid_t nstid = thread ? thread->nsid() : -1;
+        if (level == dtape_log_level_warning) {
+            int kind = -1;
+            if (strstr(message, "stub: proc_get_effective_thread_policy:")) kind = 0;
+            else if (!strcmp(message, "Trying to lock mutex without an active thread!")) kind = 1;
+            else if (!strcmp(message, "Trying to unlock mutex without an active thread!")) kind = 2;
+            if (kind >= 0) {
+                uint64_t count = xsim_warning_count(process, kind);
+                if (!XsimWarningRate::emit(count)) return;
+                if (count > 5) {
+                    log.warning() << pid << "(" << nspid << "): repeated warning kind=" << kind
+                        << " total=" << count << " suppressed=" << count - 5 - count/10000
+                        << " latest=" << message << log.endLog;
+                    return;
+                }
+            }
+        }
 		switch (level) {
 			case dtape_log_level_debug:
 				log.debug() << pid << "(" << nspid << "):" << tid << "(" << nstid << "): " << message << log.endLog;

@@ -1,3 +1,4 @@
+#include <darlingserver/warning-rate.hpp>
 /**
  * This file is part of Darling.
  *
@@ -712,7 +713,10 @@ void DarlingServer::Call::PthreadKill::processCall() {
 void DarlingServer::Call::PthreadCanceled::processCall() {
 	int code = 0;
 
-	callLog.warning() << "TODO: " << __PRETTY_FUNCTION__ << callLog.endLog;
+    uint64_t count = xsim_warning_count(Process::currentProcess(), 3);
+    if (XsimWarningRate::emit(count))
+        callLog.warning() << "TODO: " << __PRETTY_FUNCTION__ << " total=" << count
+            << " suppressed=" << (count > 5 ? count - 5 - count/10000 : 0) << callLog.endLog;
 	code = -ENOSYS;
 
 	_sendReply(code);
