@@ -1158,7 +1158,18 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	self->ith_continuation = NULL;
 	option |= MACH_RCV_TIMEOUT; // never wait
 	self->ith_state = MACH_RCV_IN_PROGRESS;
+#ifdef __DARLING__
+	/* Duct-tape's kqchan has no XNU kqueue or turnstile. Its Linux event
+	 * engine performs dispatch suppression outside this filter. Ordinary
+	 * receives must therefore use the real legacy Mach copyout path, whose
+	 * ith_knote is null, rather than impersonating a locked XNU knote.
+	 * Actual XNU queue/dispatch notes retain their original processing path.
+	 */
+	self->ith_knote = !knote_get_kq(kn) && !(kn->kn_flags & EV_DISPATCH)
+	    ? ITH_KNOTE_NULL : kn;
+#else
 	self->ith_knote = kn;
+#endif
 
 	wresult = ipc_mqueue_receive_on_thread(
 		mqueue,
