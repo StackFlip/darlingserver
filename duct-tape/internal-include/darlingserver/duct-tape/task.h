@@ -25,6 +25,10 @@ struct dtape_task {
 	dtape_condvar_t dyld_info_condvar;
 	struct proc_ident p_ident;
 	struct task xnu_task;
+ /* v31: state for this own-task exec only; no scheduler promotion. */
+ uint32_t exec_nano, pending_nano;
+ int32_t pending_apptype, pending_role;
+ bool spawn_metadata_pending;
 };
 
 __attribute__((always_inline))

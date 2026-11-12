@@ -84,6 +84,9 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	dtape_mutex_init(&task->dyld_info_lock);
 	dtape_condvar_init(&task->dyld_info_condvar);
 	memset(&task->xnu_task, 0, sizeof(task->xnu_task));
+ task->exec_nano = task->pending_nano = 0;
+ task->pending_apptype = task->pending_role = 0;
+ task->spawn_metadata_pending = false;
 
 	// this next section uses code adapted from XNU's task_create_internal() in osfmk/kern/task.c
 
@@ -104,7 +107,33 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		task_importance_init_from_parent(&task->xnu_task, &parent_task->xnu_task);
 	}
 
-	// this is a hack to force all tasks to have an IPC importance structure associated with them
+	/* XNU task_policy.c:2198-2205 preserves role across exec. Only a
+  * same-PID replacement consumes metadata staged by its own caller. */
+ if (parent_task) {
+  task_lock(&parent_task->xnu_task);
+  task->xnu_task.requested_policy.trp_apptype = parent_task->xnu_task.requested_policy.trp_apptype;
+  /* XNU task_policy.c:748-756: only a real fork transforms Adaptive.
+   * A same-PID exec copy keeps the selected application type. */
+  if (parent_task->saved_pid != nsid &&
+      task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE)
+   task->xnu_task.requested_policy.trp_apptype = parent_task->xnu_task.requested_policy.trp_boosted ?
+     TASK_APPTYPE_DAEMON_INTERACTIVE : TASK_APPTYPE_DAEMON_BACKGROUND;
+  if (parent_task->saved_pid == nsid) {
+   task->xnu_task.requested_policy.trp_role = parent_task->xnu_task.requested_policy.trp_role;
+   if (parent_task->spawn_metadata_pending) {
+    if (parent_task->pending_apptype)
+     task->xnu_task.requested_policy.trp_apptype = parent_task->pending_apptype;
+    if (parent_task->pending_role)
+     task->xnu_task.requested_policy.trp_role = parent_task->pending_role;
+    task->exec_nano = parent_task->pending_nano & 1;
+    parent_task->spawn_metadata_pending = false;
+   }
+  }
+  task->xnu_task.effective_policy.tep_role = task->xnu_task.requested_policy.trp_role;
+  task_unlock(&parent_task->xnu_task);
+ }
+
+ // this is a hack to force all tasks to have an IPC importance structure associated with them
 	// since i'm not sure where it's normally acquired in XNU.
 	// (this is necessary ipc_importance_send() needs the task to have a valid `task_imp_base`)
 	if (task->xnu_task.task_imp_base == IIT_NULL) {
@@ -116,9 +145,41 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		ipc_importance_task_release(imp);
 	}
 
-	if (parent_task != NULL) {
+	/* Store the XNU daemon importance flags using the existing real IPC
+  * importance object. Scheduling remains the accepted uniform no-op model.
+  * xnu-12377.1.9 task_policy.c:2086-2112. */
+ /* Observed APP_DEFAULT (0x100): XNU task_policy.c:2073-2083 and
+  * 1094-1117. This provider exposes no background/suppression setters;
+  * the admitted default/UI role therefore computes a live donor. Update
+  * the real IPC importance object, not just its eligibility bit. The task
+  * is not published yet. Scheduler priority/QoS promotion remains absent. */
+ if (task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_APP_DEFAULT) {
+  ipc_importance_task_mark_donor(task->xnu_task.task_imp_base, false);
+  ipc_importance_task_mark_live_donor(task->xnu_task.task_imp_base, true);
+  ipc_importance_task_mark_receiver(task->xnu_task.task_imp_base, false);
+#if defined(XNU_TARGET_OS_OSX)
+  ipc_importance_task_mark_denap_receiver(task->xnu_task.task_imp_base, true);
+#endif
+  task->xnu_task.effective_policy.tep_live_donor = 1;
+  ipc_importance_task_update_live_donor(task->xnu_task.task_imp_base);
+ } else if (task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_DAEMON_INTERACTIVE ||
+     task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE ||
+     task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_DAEMON_STANDARD ||
+     task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_DAEMON_BACKGROUND) {
+  ipc_importance_task_mark_donor(task->xnu_task.task_imp_base,
+      task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_DAEMON_INTERACTIVE ||
+      task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_DAEMON_STANDARD);
+  ipc_importance_task_mark_live_donor(task->xnu_task.task_imp_base, false);
+  ipc_importance_task_mark_denap_receiver(task->xnu_task.task_imp_base, false);
+  ipc_importance_task_mark_receiver(task->xnu_task.task_imp_base,
+      task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE);
+ }
+
+ if (parent_task != NULL) {
+  task_lock(&parent_task->xnu_task);
 		task->xnu_task.sec_token = parent_task->xnu_task.sec_token;
 		task->xnu_task.audit_token = parent_task->xnu_task.audit_token;
+		task_unlock(&parent_task->xnu_task);
 	} else {
 		task->xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
 		task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
@@ -274,7 +335,10 @@ int pid_from_task(task_t xtask) {
 int proc_get_effective_task_policy(task_t task, int flavor) {
 	dtape_stub();
 	if (flavor == TASK_POLICY_ROLE) {
-		return TASK_UNSPECIFIED;
+		task_lock(task);
+  int role = task->effective_policy.tep_role;
+  task_unlock(task);
+  return role;
 	} else {
 		panic("Unimplemented proc_get_effective_task_policy flavor: %d", flavor);
 	}
@@ -1041,11 +1105,19 @@ void task_name_deallocate(task_name_t task_name) {
 };
 
 kern_return_t task_policy_get(task_t task, task_policy_flavor_t flavor, task_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
-	dtape_stub_unsafe();
+ if (!task || !policy_info || !count || !get_default) return KERN_INVALID_ARGUMENT;
+ if (flavor != TASK_CATEGORY_POLICY) return KERN_NOT_SUPPORTED;
+ if (*count < TASK_CATEGORY_POLICY_COUNT) return KERN_INVALID_ARGUMENT;
+ task_lock(task);
+ if (!task->active) { task_unlock(task); return KERN_TERMINATED; }
+ ((task_category_policy_t)policy_info)->role = *get_default ? TASK_UNSPECIFIED : task->requested_policy.trp_role;
+ *count = TASK_CATEGORY_POLICY_COUNT;
+ task_unlock(task);
+ return KERN_SUCCESS;
 };
 
 void task_policy_get_deallocate(task_policy_get_t task_policy_get) {
-	dtape_stub_unsafe();
+ task_deallocate((task_t)task_policy_get);
 };
 
 kern_return_t task_policy_set(task_t task, task_policy_flavor_t flavor, task_policy_t policy_info, mach_msg_type_number_t count) {
@@ -2330,3 +2402,44 @@ bool dtape_watchports_has(dtape_task_t *task) {
  is_write_unlock(task->xnu_task.itk_space);
  return present;
 }
+
+/* Authenticated own-process RPC; called under the process generation lock. */
+int dtape_task_ui_spawn_metadata(dtape_task_t* task, uint32_t operation,
+ uint64_t flags, uint32_t apptype, int32_t role, uint64_t* value) {
+ int code = 0;
+ task_lock(&task->xnu_task);
+ if (operation == 6) {
+  if (task->spawn_metadata_pending) code = -16;
+  else if ((flags & ~UINT64_C(15)) ||
+           ((flags & 2) ? ((flags >> 2) > 2) : (flags & 12)) ||
+           (apptype != 0 && apptype != 0x100 && apptype != 0x400 && apptype != 0x300 && apptype != 0x600) ||
+           (role < 0 || role > 4)) code = -45;
+  else {
+   task->pending_nano = flags;
+   task->pending_apptype = apptype == 0x100 ? TASK_APPTYPE_APP_DEFAULT :
+     apptype == 0x400 ? TASK_APPTYPE_DAEMON_INTERACTIVE :
+     apptype == 0x600 ? TASK_APPTYPE_DAEMON_ADAPTIVE :
+     apptype == 0x300 ? TASK_APPTYPE_DAEMON_STANDARD : 0;
+   /* xnu-12377.1.9 task_policy.c:1984-1995. Only the role is
+    * reported; scheduler/coalition policy queries stay unsupported. */
+   task->pending_role = role == 1 ? TASK_FOREGROUND_APPLICATION :
+     role == 2 ? TASK_DEFAULT_APPLICATION :
+     role == 3 ? TASK_NONUI_APPLICATION :
+     role == 4 ? TASK_BACKGROUND_APPLICATION : 0;
+   task->spawn_metadata_pending = true;
+  }
+ } else if (operation == 7) task->spawn_metadata_pending = false;
+ else if (operation == 8) *value = task->exec_nano;
+ else if (operation == 9) *value = task->xnu_task.requested_policy.trp_apptype;
+ else if (operation == 10) {
+  ipc_importance_task_t imp = task->xnu_task.task_imp_base;
+  *value = ipc_importance_task_is_marked_donor(imp) |
+    ((uint64_t)ipc_importance_task_is_marked_live_donor(imp) << 1) |
+    ((uint64_t)ipc_importance_task_is_marked_receiver(imp) << 2) |
+    ((uint64_t)ipc_importance_task_is_marked_denap_receiver(imp) << 3);
+ }
+ else code = -22;
+ task_unlock(&task->xnu_task);
+ return code;
+}
+

@@ -57,6 +57,7 @@ int dtape_watchports_prepare(dtape_task_t*, const uint32_t*, uint32_t, struct dt
 void dtape_watchports_release(struct dtape_watchports*);
 int dtape_watchports_attach(dtape_task_t*, dtape_thread_t*, struct dtape_watchports*);
 void dtape_watchports_transfer(dtape_task_t*, dtape_task_t*, dtape_thread_t*);
+int dtape_task_ui_spawn_metadata(dtape_task_t*, uint32_t, uint64_t, uint32_t, int32_t, uint64_t*);
 uint32_t dtape_watchports_count(dtape_task_t*);
 bool dtape_watchports_has(dtape_task_t*);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
