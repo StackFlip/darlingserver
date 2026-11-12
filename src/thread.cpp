@@ -874,9 +874,12 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
 
 	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
 	kernelAsyncRunnerQueue.push(fn);
-	if (kernelAsyncRunnersAvailable == 0) {
-		// we need to get some work done, but there are no workers available.
-		// if we have less workers than the max permanent number of workers,
+	// Available includes signaled runners until they actually dequeue work.
+	// Pending jobs already reserve those runners; a later timer must not
+	// wait behind a job that can itself block awaiting a timer or another job.
+	if (kernelAsyncRunnerQueue.size() > kernelAsyncRunnersAvailable) {
+		// There is more pending work than the existing runners can accept.
+		// If we have less workers than the max permanent number of workers,
 		// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
 		auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
 		auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
