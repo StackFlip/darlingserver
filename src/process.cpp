@@ -1,3 +1,4 @@
+#include <process_signal.hpp>
 /**
  * This file is part of Darling.
  *
@@ -1265,3 +1266,159 @@ void DarlingServer::Process::_clearWatchTransactions() {
  _watchTransactions.clear();
 }
 
+
+#include <proc_terminate_backend.h>
+extern "C" int xsim_startup_audit(void*, uint32_t*, uint32_t*);
+#include <poll.h>
+extern "C" int xsim_terminate_task(dtape_task_t*, int, int (*)(void*, int), void*);
+namespace {
+int terminate_pidfd(void* context, int signal) {
+    int fd = *static_cast<int*>(context);
+    return Xsim::sendProcessSignal(fd, signal, signal, [](int) {});
+}
+}
+int DarlingServer::Process::terminateRegistered(void* context, int32_t pid,
+        const struct xsim_credential_subject* subject) {
+    if (pid <= 0) return -22;
+    auto caller = static_cast<Process*>(context);
+    if (!caller || !subject) return -3;
+    auto found = processRegistry().lookupEntryByNSID(pid);
+    if (!found) return -3;
+    auto target = *found;
+    if (target.get() == caller || pid == 1) return -1;
+    std::shared_lock callerLock(caller->_rwlock, std::defer_lock);
+    std::shared_lock targetLock(target->_rwlock, std::defer_lock);
+    std::lock(callerLock, targetLock);
+    if (caller->_dead || target->_dead || caller->_pendingReplacement ||
+        target->_pendingReplacement || !target->_dtapeTask || !caller->_dtapeTask)
+        return -3;
+    uint32_t actualPid=0, actualVersion=0;
+    if (xsim_startup_audit(caller->_dtapeTask, &actualPid, &actualVersion) ||
+        subject->pid != actualPid || subject->generation != actualVersion) return -3;
+    auto actualThread = Thread::currentThread();
+    if (!actualThread || actualThread->process().get() != caller ||
+        actualThread->nsid() != subject->thread_id) return -1;
+    struct xsim_credentials credentials{};
+    int result = dtape_task_credential_snapshot(target->_dtapeTask, &credentials);
+    if (result) return result;
+    result = xsim_terminate_permission(pid, false, caller->_sandboxNone && target->_sandboxNone,
+                                      &subject->subject, &credentials);
+    if (result) return result;
+    int lifetime = caller->_execWitness.checkLifetime();
+    if (!lifetime) lifetime = target->_execWitness.checkLifetime();
+    if (lifetime) return lifetime == ESRCH ? -3 : -45;
+    // Opening between two checks of the retained registration lifetime cannot
+    // select a recycled PID. Delivery itself uses this pidfd, never kill(pid).
+    int fd = syscall(SYS_pidfd_open, target->_pid, 0);
+    if (fd < 0) {
+        switch (errno) {
+        case ESRCH: return -3;
+        case EPERM: case EACCES: return -1;
+        case EMFILE: return -24;
+        case ENFILE: return -23;
+        case ENOMEM: return -12;
+        default: return -45;
+        }
+    }
+    lifetime = target->_execWitness.checkLifetime();
+    if (lifetime) { close(fd); return lifetime == ESRCH ? -3 : -45; }
+    std::unique_lock dirtyLock(target->_dirtyMutex);
+    result = xsim_terminate_task(target->_dtapeTask,
+        xsim_dirty_signal(&target->_dirtyState), terminate_pidfd, &fd);
+    if (result > 0) target->_dirtyState.terminated = 1;
+    close(fd);
+    dirtyLock.unlock();
+    callerLock.unlock(); targetLock.unlock();
+    if (result > 0) target->_notifyListeningKqchannels(NOTE_SIGNAL, result);
+    static Log log("proc-terminate");
+    log.info() << "caller " << caller->_pid << "/" << caller->_nspid
+        << " target " << target->_pid << "/" << target->_nspid
+        << " birth " << target->_watchBirthSequence << " result " << result;
+    return result;
+}
+extern "C" int xsim_registered_proc_terminate(void* context, int32_t pid,
+        const struct xsim_credential_subject* subject) {
+    try { return DarlingServer::Process::terminateRegistered(context, pid, subject); }
+    catch (const std::bad_alloc&) { return -12; }
+    catch (...) { return -45; }
+}
+
+#include <process_signal_numbers.h>
+int DarlingServer::Process::lifecycleRegistered(void* context, int32_t pid,
+        uint32_t operation, uint64_t argument, const struct xsim_credential_subject* subject) {
+    if (pid <= 0) return -22;
+    if (operation != 0x100 && (operation < 1 || operation > 4)) return -45;
+    if (operation == 0x100 && (argument > 31 ||
+        (argument && !xsim_linux_signal(argument)))) return -22;
+    auto caller = static_cast<Process*>(context);
+    if (!caller || !subject) return -3;
+    auto found = processRegistry().lookupEntryByNSID(pid);
+    if (!found) return -3;
+    auto target = *found;
+    const bool self = target.get() == caller;
+    std::shared_lock callerLock(caller->_rwlock, std::defer_lock);
+    std::shared_lock targetLock(target->_rwlock, std::defer_lock);
+    if (self) targetLock.lock();
+    else std::lock(callerLock, targetLock);
+    if (caller->_dead || target->_dead || caller->_pendingReplacement ||
+        target->_pendingReplacement || !target->_dtapeTask || !caller->_dtapeTask) return -3;
+    uint32_t actualPid=0, actualVersion=0;
+    if (xsim_startup_audit(caller->_dtapeTask, &actualPid, &actualVersion) ||
+        subject->pid != actualPid || subject->generation != actualVersion) return -3;
+    auto thread = Thread::currentThread();
+    if (!thread || thread->process().get() != caller || thread->nsid() != subject->thread_id) return -1;
+    struct xsim_credentials credentials{};
+    int result = dtape_task_credential_snapshot(target->_dtapeTask, &credentials);
+    if (result) return result;
+    if ((subject->subject.flags | credentials.flags) & XSIM_CRED_FORK_UNRESOLVED) return -45;
+    // No MAC-policy backend exists for a sandboxed subject or target.
+    if (!caller->_sandboxNone || !target->_sandboxNone) return -45;
+    if (operation == 1) {
+        if (!self && target->_parentProcess.lock().get() != caller &&
+            subject->subject.uid[XSIM_EFFECTIVE_ID]) return -1;
+    } else if (operation != 3) {
+        result = xsim_terminate_permission(pid, false, true, &subject->subject, &credentials);
+        if (result) return result;
+    }
+    int lifetime = caller->_execWitness.checkLifetime();
+    if (!lifetime) lifetime = target->_execWitness.checkLifetime();
+    if (lifetime) return lifetime == ESRCH ? -3 : -45;
+    std::unique_lock dirtyLock(target->_dirtyMutex);
+    auto candidate = target->_dirtyState;
+    int signal = 0;
+    if (operation == 0x100) signal = argument;
+    else {
+        result = xsim_dirty_control(&candidate, operation, (uint32_t)argument, self, &signal);
+        if (result < 0) return result;
+    }
+    // Signal zero still probes the Linux permission/lifetime backend.
+    if (signal || operation == 0x100) {
+        int fd = syscall(SYS_pidfd_open, target->_pid, 0);
+        if (fd < 0) return Xsim::signalErrno(errno);
+        lifetime = target->_execWitness.checkLifetime();
+        if (lifetime) { close(fd); return lifetime == ESRCH ? -3 : -45; }
+        const int sent = Xsim::sendProcessSignal(fd, signal,
+            xsim_linux_signal(signal), [](int) {});
+        close(fd);
+        if (sent) return sent;
+    }
+    if (operation != 0x100) target->_dirtyState = candidate;
+    dirtyLock.unlock();
+    if (callerLock.owns_lock()) callerLock.unlock();
+    targetLock.unlock();
+    // Publish before returning to userspace, outside process locks (kqchan's
+    // lock order forbids notification while holding _rwlock).
+    if (signal) target->_notifyListeningKqchannels(NOTE_SIGNAL, signal);
+    static Log log("proc-lifecycle");
+    log.info() << "caller " << actualPid << " target " << pid << " operation " << operation
+        << " argument " << argument << " flags " << candidate.flags
+        << " self_dirty " << candidate.self_dirty << " shutdown_dirty " << candidate.shutdown_dirty
+        << " terminating " << candidate.terminated << " signal " << signal << " result " << result;
+    return result;
+}
+extern "C" int xsim_registered_proc_lifecycle(void* context, int32_t pid,
+        uint32_t operation, uint64_t argument, const struct xsim_credential_subject* subject) {
+    try { return DarlingServer::Process::lifecycleRegistered(context, pid, operation, argument, subject); }
+    catch (const std::bad_alloc&) { return -12; }
+    catch (...) { return -45; }
+}

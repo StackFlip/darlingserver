@@ -129,4 +129,17 @@ routine xsim_thread_credentials(
     out result           : int32_t;
     out value            : uint32_t);
 
+/* Process-directed termination of an actual registered target. */
+routine xsim_proc_terminate(
+        task : task_t;
+        pid : int32_t;
+    out result : int32_t);
+
+routine xsim_proc_lifecycle(
+        task : task_t;
+        pid : int32_t;
+        operation : uint32_t;
+        argument : uint64_t;
+    out result : int32_t);
+
  /* vim: set ft=c : */

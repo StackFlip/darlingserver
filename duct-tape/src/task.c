@@ -2498,3 +2498,36 @@ int dtape_task_ui_spawn_metadata(dtape_task_t* task, uint32_t operation,
  return code;
 }
 
+
+/* Only the existing uniform, unthrottled task-policy model is admitted.
+ * XNU task_policy.c:1119-1140 removes exit throttles and sets terminated.
+ * Process owns dirty state and selects the termination signal
+ * (kern_memorystatus.c:3775-3807). Suspended targets and policy effects
+ * requiring missing scheduling/I/O backends stay unsupported.
+ */
+#include <proc_terminate_task.h>
+
+extern int xsim_registered_proc_terminate(void*, int32_t, const struct xsim_credential_subject*);
+kern_return_t xsim_proc_terminate(task_t task, int32_t pid, int32_t* result) {
+    if (!task || task != current_task()) return KERN_INVALID_ARGUMENT;
+    dtape_task_t* caller = dtape_task_for_xnu_task(task);
+    dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
+    struct xsim_credential_subject subject = {0};
+    *result = xsim_credential_subject_capture(caller, thread, &subject);
+    if (!*result) *result = xsim_registered_proc_terminate(caller->context, pid, &subject);
+    return KERN_SUCCESS;
+}
+
+extern int xsim_registered_proc_lifecycle(void*, int32_t, uint32_t, uint64_t,
+    const struct xsim_credential_subject*);
+kern_return_t xsim_proc_lifecycle(task_t task, int32_t pid, uint32_t operation,
+        uint64_t argument, int32_t* result) {
+    if (!task || task != current_task()) return KERN_INVALID_ARGUMENT;
+    dtape_task_t* caller = dtape_task_for_xnu_task(task);
+    dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
+    struct xsim_credential_subject subject = {0};
+    *result = xsim_credential_subject_capture(caller, thread, &subject);
+    if (!*result) *result = xsim_registered_proc_lifecycle(caller->context,
+        pid, operation, argument, &subject);
+    return KERN_SUCCESS;
+}

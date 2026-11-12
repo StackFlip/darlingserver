@@ -25,6 +25,8 @@
 #include <startup_binding.hpp>
 #include <springboard_load_validity.hpp>
 #include <xsim-credentials.h>
+#include <proc_dirty_state.h>
+#include <mutex>
 #include <memory>
 #include <atomic>
 #include <vector>
@@ -264,8 +266,14 @@ namespace DarlingServer {
         int commitMainImage(int fd, bool callerMain, uint64_t offset, uint64_t size,
             uintptr_t header, uint64_t& epoch, uint32_t& auditPid, uint32_t& auditVersion);
         static void seedSandboxRoot(pid_t pid);
+        static int terminateRegistered(void*, int32_t, const struct xsim_credential_subject*);
 
 		void logToStream(Log::Stream& stream) const;
+        static int lifecycleRegistered(void*, int32_t, uint32_t, uint64_t,
+            const struct xsim_credential_subject*);
+    private:
+        std::mutex _dirtyMutex;
+        struct xsim_dirty_state _dirtyState{};
 
 	};
 };
