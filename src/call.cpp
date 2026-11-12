@@ -214,6 +214,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	#undef CALL_CASE
 
+    result->_authenticatedProcess = process;
 	if (thread) {
 		thread->setPendingCall(result);
 		return result;
@@ -294,11 +295,12 @@ void DarlingServer::Call::Checkin::processCall() {
 
 	int code = 0;
 
-	if (auto thread = _thread.lock()) {
-		if (auto process = thread->process()) {
-			// the process needs to know when the checkin occurs, in case it has a pending replacement
-			// and also to notify its parent about when the fork is complete
-			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture));
+    if (auto thread = _thread.lock()) {
+        auto process = _authenticatedProcess.lock();
+        if (process && thread->process() == process && _header.pid == process->nsid()) {
+            // Only the SCM-authenticated owner can retire its old policy.
+            code = process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture),
+                _header.tid == _header.pid && thread->id() == process->id());
 		} else {
 			code = -ESRCH;
 		}
@@ -327,14 +329,17 @@ void DarlingServer::Call::Checkout::processCall() {
 					if (fcntl(_body.exec_listener_pipe, F_SETFL, flags) < 0) {
 						code = -errno;
 					} else {
-						// now monitor it
-						auto fd = std::make_shared<FD>(_body.exec_listener_pipe);
-						_body.exec_listener_pipe = -1; // the FD instance now owns the descriptor
-
-						auto replacingWithDarlingProcess = _body.executing_macho;
+                        auto fd = std::make_shared<FD>(_body.exec_listener_pipe);
+                        _body.exec_listener_pipe = -1; // shared FD owns the incoming descriptor
+                        uint64_t transaction = 0;
+                        struct xsim_credentials execCredential{};
+                        bool execOverride = dtape_thread_credential_override(thread->_dtapeThread, &execCredential);
+                        code = process->prepareExec(_body.executing_macho, transaction, fd,
+                                                    execOverride ? &execCredential : nullptr);
+                        if (code == 0) {
 
 						std::weak_ptr<Process> weakProcess = process;
-						Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, [fd, weakProcess, replacingWithDarlingProcess](std::shared_ptr<Monitor> monitor, Monitor::Event events) {
+						Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, [fd, weakProcess, transaction](std::shared_ptr<Monitor> monitor, Monitor::Event events) {
 							Server::sharedInstance().removeMonitor(monitor);
 
 							auto process = weakProcess.lock();
@@ -344,28 +349,11 @@ void DarlingServer::Call::Checkout::processCall() {
 								return;
 							}
 
-							char tmp;
-							int result = read(fd->fd(), &tmp, sizeof(tmp));
-
-							if (result < 0) {
-								// we shouldn't even get EAGAIN
-								throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
-							}
-
-							if (result == 0) {
-								// the execve succeeded
-								if (replacingWithDarlingProcess) {
-									process->setPendingReplacement();
-								} else {
-									// the Darling process was replaced with a non-Darling process
-									// treat it like death
-									process->notifyDead();
-								}
-							} else {
-								// the execve failed
-								// do nothing in this case
-							}
+                            // Checkin/Checkout can drain the same retained FD first.
+                            // A stale callback only carries its old transaction ID.
+                            process->execListenerResult(transaction);
 						}));
+                        }
 					}
 				}
 			} else {

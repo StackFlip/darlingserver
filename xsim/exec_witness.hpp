@@ -1,0 +1,142 @@
+/* Linux exec observation only. This grants no executable or signing authority.
+ * The owning Process serializes every operation under its lifecycle lock.
+ * A retained /proc/PID/mem refers to the old mm: an inactive mm reads zero,
+ * while an unmapped address reports EIO. A real live pidfd excludes death.
+ */
+#ifndef XSIM_EXEC_WITNESS_HPP
+#define XSIM_EXEC_WITNESS_HPP
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <system_error>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+namespace Xsim {
+class ExecWitness {
+    int pidfd_ = -1, memory_ = -1;
+    pid_t pid_ = -1;
+    uint64_t start_ = 0, serial_ = 0, active_ = 0;
+    uintptr_t address_ = 0;
+
+    static void closeFd(int& fd) { if (fd >= 0) ::close(fd); fd = -1; }
+public:
+    enum class State { Stale, OldMmActive, Replaced, Unavailable };
+    struct Observation { State state; int error; };
+    ExecWitness() = default;
+    ExecWitness(const ExecWitness&) = delete;
+    ExecWitness& operator=(const ExecWitness&) = delete;
+    ~ExecWitness() { reset(); }
+
+    static int starttime(pid_t pid, uint64_t& result) {
+        std::ifstream file("/proc/" + std::to_string(pid) + "/stat");
+        std::string line;
+        if (!std::getline(file, line)) return ESRCH;
+        auto end = line.rfind(')');
+        if (end == std::string::npos) return EIO;
+        std::istringstream fields(line.substr(end + 1));
+        std::string field;
+        for (unsigned i = 0; i <= 19; ++i) if (!(fields >> field)) return EIO;
+        try {
+            size_t used = 0;
+            result = std::stoull(field, &used);
+            if (used != field.size() || !result) return EIO;
+        } catch (...) { return EIO; }
+        return 0;
+    }
+
+    int initialize(pid_t pid) {
+        if (pidfd_ >= 0 || pid <= 0) return EINVAL;
+        pid_ = pid;
+        pidfd_ = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+        if (pidfd_ < 0) return errno;
+        int error = starttime(pid, start_);
+        if (!error) error = checkLifetime();
+        if (error) reset();
+        return error;
+    }
+
+    int checkLifetime() const {
+        if (pidfd_ < 0) return ESRCH;
+        struct pollfd entry{pidfd_, POLLIN, 0};
+        int count;
+        do { count = ::poll(&entry, 1, 0); } while (count < 0 && errno == EINTR);
+        if (count < 0) return errno;
+        if (count || entry.revents) return ESRCH;
+        uint64_t current = 0;
+        int error = starttime(pid_, current);
+        if (error) return error;
+        return current == start_ ? 0 : ESRCH;
+    }
+
+    int executableAddress(uintptr_t& address) const {
+        int error = checkLifetime();
+        if (error) return error;
+        struct stat executable{};
+        if (::stat(("/proc/" + std::to_string(pid_) + "/exe").c_str(), &executable)) return errno;
+        std::ifstream maps("/proc/" + std::to_string(pid_) + "/maps");
+        std::string line;
+        while (std::getline(maps, line)) {
+            unsigned long begin, end, offset;
+            unsigned deviceMajor, deviceMinor;
+            unsigned long long inode;
+            char permissions[5] = {};
+            if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu", &begin, &end,
+                    permissions, &offset, &deviceMajor, &deviceMinor, &inode) != 7) continue;
+            if (begin < end && permissions[0] == 'r' && permissions[2] == 'x' &&
+                    inode == executable.st_ino && deviceMajor == major(executable.st_dev) &&
+                    deviceMinor == minor(executable.st_dev)) { address = begin; return checkLifetime(); }
+        }
+        return ENOTSUP;
+    }
+
+    int prepare(uintptr_t address, uint64_t& transaction) {
+        if (active_) return EBUSY;
+        int error = checkLifetime();
+        if (error) return error;
+        if (!address || address > static_cast<uintptr_t>(std::numeric_limits<off_t>::max())) return EINVAL;
+        int memory = ::open(("/proc/" + std::to_string(pid_) + "/mem").c_str(), O_RDONLY | O_CLOEXEC);
+        if (memory < 0) return errno;
+        unsigned char byte;
+        ssize_t count;
+        do { count = ::pread(memory, &byte, 1, static_cast<off_t>(address)); } while (count < 0 && errno == EINTR);
+        error = count == 1 ? checkLifetime() : count < 0 ? errno : EAGAIN;
+        if (!error && serial_ == UINT64_MAX) error = EOVERFLOW;
+        if (error) { ::close(memory); return error; }
+        memory_ = memory; address_ = address; active_ = ++serial_; transaction = active_;
+        return 0;
+    }
+
+    Observation observe(uint64_t transaction) const {
+        if (!transaction || transaction != active_) return {State::Stale, ESTALE};
+        int error = checkLifetime();
+        if (error) return {State::Unavailable, error};
+        unsigned char byte;
+        ssize_t count;
+        do { count = ::pread(memory_, &byte, 1, static_cast<off_t>(address_)); } while (count < 0 && errno == EINTR);
+        int readError = count < 0 ? errno : 0;
+        error = checkLifetime();
+        if (error) return {State::Unavailable, error};
+        if (count == 0) return {State::Replaced, 0};
+        if (count == 1 || readError == EIO) return {State::OldMmActive, readError};
+        return {State::Unavailable, readError ? readError : EIO};
+    }
+
+    bool finish(uint64_t transaction) {
+        if (!transaction || transaction != active_) return false;
+        closeFd(memory_); active_ = 0; address_ = 0; return true;
+    }
+    uint64_t active() const { return active_; }
+    void reset() { closeFd(memory_); closeFd(pidfd_); active_ = 0; address_ = 0; }
+};
+}
+#endif

@@ -21,6 +21,7 @@
 #define _DARLINGSERVER_PROCESS_HPP_
 
 #include <sys/types.h>
+#include <exec_witness.hpp>
 #include <xsim-credentials.h>
 #include <memory>
 #include <atomic>
@@ -98,6 +99,18 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _parentProcess;
 		bool _startSuspended = false;
 		bool _pendingReplacement = false;
+        Xsim::ExecWitness _execWitness;
+        uint64_t _execTransaction = 0;
+        // The exec'ing thread's override, if any, becomes the new image's
+        // process credential (xnu kern_fork.c:1047-1053).
+        bool _execCredentialSet = false;
+        struct xsim_credentials _execCredential{};
+        std::shared_ptr<FD> _execListener;
+        bool _execFailureSeen = false;
+        bool _execDarling = false, _replacementInProgress = false;
+        bool _mainCheckinSeen = false, _execCheckinBlocked = false;
+        Xsim::ExecWitness::Observation _resolveExecLocked();
+        void _markExecReplacement(); // _rwlock held; only after actual old-mm retirement
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -186,8 +199,10 @@ namespace DarlingServer {
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 
-		void notifyCheckin(Architecture architecture);
-		void setPendingReplacement();
+		int notifyCheckin(Architecture architecture, bool mainThread);
+        int prepareExec(bool darling, uint64_t& transaction, std::shared_ptr<FD> listener,
+                        const struct xsim_credentials* execCredential);
+        void execListenerResult(uint64_t transaction);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);

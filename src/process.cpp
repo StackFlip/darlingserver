@@ -46,6 +46,9 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 	}
 
 	_pidfd = std::make_shared<FD>(pidfd);
+    // _pidfd can be a lifetime pipe. This separately owns a real Linux pidfd.
+    if (int error = _execWitness.initialize(id))
+        throw std::system_error(error, std::generic_category(), "Cannot retain actual process lifetime");
 
 	// we could use stat instead of status, but it's more complicated with comm potentially getting in the way of parsing (it can include whitespace and parentheses)
 	std::ifstream statusFile("/proc/" + std::to_string(id) + "/status");
@@ -289,10 +292,34 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
 };
 
-void DarlingServer::Process::notifyCheckin(Architecture architecture) {
+int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainThread) {
 	std::unique_lock lock(_rwlock);
+	if (_dead) {
+		return -ESRCH;
+	}
 
-	bool didExec = _pendingReplacement;
+    // This resolver runs before either replacement or fork notification. An EOF
+    // is only a listener event, and an active old mm never proves target equality.
+    if (_replacementInProgress) return -EAGAIN;
+    if (_execTransaction) {
+        processLog.debug() << *this << ": resolving exec before checkin transaction " << _execTransaction << processLog.endLog;
+        auto observed = _resolveExecLocked();
+        if (observed.state == Xsim::ExecWitness::State::Unavailable || observed.state == Xsim::ExecWitness::State::Stale)
+            return -(observed.error ? observed.error : EAGAIN);
+        if (observed.state != Xsim::ExecWitness::State::Replaced && _execTransaction) {
+            if (!mainThread) return architecture == _architecture ? 0 : -EINVAL;
+            return -EAGAIN;
+        }
+        if (_execTransaction && !_execDarling) return -ENOTSUP;
+    }
+    if (_execCheckinBlocked && mainThread && !_pendingReplacement) return -EAGAIN;
+    // Ordinary thread registration does not create a process or complete fork.
+    // A claimed main-thread header is only a dispatch/dedup hint, never trust.
+    if (!mainThread && !_pendingReplacement)
+        return architecture == _architecture ? 0 : -EINVAL;
+    if (mainThread && _mainCheckinSeen && !_pendingReplacement) return 0;
+    bool didExec = _pendingReplacement;
+    if (didExec) _replacementInProgress = true;
 
 	if (didExec) {
 		// exec case
@@ -304,6 +331,9 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
 		while (!_threads.empty()) {
 			auto it = _threads.begin();
 			auto thread = it->second.lock();
+            // registerWithProcess can insert/rehash while this lock is dropped.
+            // Remove the entry first; never retain an iterator across unlock.
+            _threads.erase(it);
 			lock.unlock();
 			if (thread) {
 				if (thread->_nstid == _nspid) {
@@ -314,7 +344,9 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
 				}
 			}
 			lock.lock();
-			_threads.erase(it);
+			if (_dead) {
+				return -ESRCH;
+			}
 		}
 		if (!mainThread) {
 			throw std::runtime_error("Main thread for process died?");
@@ -330,6 +362,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
 		auto oldTask = _dtapeTask;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 		_dtapeTask = newTask;
+		if (_execCredentialSet) dtape_task_exec_credentials(newTask, &_execCredential);
+		_execCredentialSet = false;
 
 		// now replace the main thread's duct-taped thread with a new one
 		auto oldThread = mainThread->_dtapeThread;
@@ -381,6 +415,17 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
 		}
 	}
 
+    if (didExec) {
+        _execWitness.finish(_execTransaction);
+        _execTransaction = 0;
+        _execListener.reset();
+        _execFailureSeen = false;
+        _replacementInProgress = false;
+        _execCheckinBlocked = false;
+    }
+    if (mainThread) {
+        _mainCheckinSeen = true;
+    }
 	_pendingReplacement = false;
 
 	lock.unlock();
@@ -405,15 +450,82 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
 			}
 		}
 	}
+	return 0;
 };
 
-void DarlingServer::Process::setPendingReplacement() {
-	std::unique_lock lock(_rwlock);
+void DarlingServer::Process::_markExecReplacement() {
+    if (_pendingReplacement) return;
+    _pendingReplacement = true;
+    processLog.debug() << *this << ": accepted witnessed exec transaction " << _execTransaction << processLog.endLog;
+}
 
-	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
+Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
+    auto observed = _execWitness.observe(_execTransaction);
+    if (_execListener && !_execFailureSeen) {
+        char byte;
+        ssize_t count;
+        do { count = read(_execListener->fd(), &byte, 1); } while (count < 0 && errno == EINTR);
+        if (count > 0) _execFailureSeen = true;
+        else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+            processLog.warning() << *this << ": cannot read exec listener: " << errno << processLog.endLog;
+    }
+    if (observed.state == Xsim::ExecWitness::State::Replaced) {
+        if (_execDarling) _markExecReplacement();
+    } else if (_execFailureSeen && observed.state == Xsim::ExecWitness::State::OldMmActive && !observed.error) {
+        // OldMmActive includes a genuine exec with a separate CLONE_VM retainer.
+        // Keep the actual task/version; never infer target-mm equality or trust.
+        _execWitness.finish(_execTransaction);
+        _execTransaction = 0;
+        _execListener.reset();
+        _execCheckinBlocked = true;
+    }
+    return observed;
+}
 
-	_pendingReplacement = true;
-};
+int DarlingServer::Process::prepareExec(bool darling, uint64_t& transaction, std::shared_ptr<FD> listener,
+        const struct xsim_credentials* execCredential) {
+    std::unique_lock lock(_rwlock);
+    if (_dead) return -ESRCH;
+    if (_replacementInProgress) return -EBUSY;
+    // A failed exec can return to its caller before the HangUp callback runs.
+    // Drain its available failure byte before admitting a subsequent Checkout.
+    if (_execTransaction) _resolveExecLocked();
+    if (_execTransaction || _pendingReplacement) return -EBUSY;
+    uintptr_t address = 0;
+    int error = _execWitness.executableAddress(address);
+    if (!error) error = _execWitness.prepare(address, transaction);
+    if (error) return -error;
+    // A prepared replacement has not executed. STATUS refuses while the
+    // transaction is unresolved; a proven failure preserves this old record.
+    _execTransaction = transaction;
+    _execDarling = darling;
+    _execCredentialSet = execCredential != nullptr;
+    if (execCredential) _execCredential = *execCredential;
+    _execListener = std::move(listener);
+    _execFailureSeen = false;
+    processLog.debug() << *this << ": prepared witnessed exec transaction " << transaction << processLog.endLog;
+    return 0;
+}
+
+void DarlingServer::Process::execListenerResult(uint64_t transaction) {
+    bool nonDarlingReplacement = false;
+    {
+        std::unique_lock lock(_rwlock);
+        if (_dead || _replacementInProgress) return;
+        if (!transaction || transaction != _execTransaction) {
+            processLog.debug() << *this << ": ignored stale exec listener transaction " << transaction
+                << " current=" << _execTransaction << processLog.endLog;
+            return;
+        }
+        auto observed = _resolveExecLocked();
+        if (observed.state == Xsim::ExecWitness::State::Replaced && !_execDarling)
+            nonDarlingReplacement = true;
+        processLog.debug() << *this << ": exec transaction " << transaction
+            << " listener_failure=" << _execFailureSeen << " witness=" << static_cast<int>(observed.state)
+            << " error=" << observed.error << processLog.endLog;
+    }
+    if (nonDarlingReplacement) notifyDead();
+}
 
 void DarlingServer::Process::registerKqchan(std::shared_ptr<Kqchan> kqchan) {
 	std::unique_lock lock(_rwlock);
@@ -754,6 +866,9 @@ void DarlingServer::Process::notifyDead() {
 
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
+        _execWitness.reset();
+        _execTransaction = 0;
+        _execListener.reset();
 		threads = _threads;
 
 		// clear out all kqchannels we own
