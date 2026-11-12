@@ -377,6 +377,11 @@ target_include_directories(darlingserver_duct_tape PUBLIC
 	include
 )
 
+# Headers shared by the duct-tape and C++ halves of the xsim additions.
+target_include_directories(darlingserver_duct_tape PRIVATE
+	../xsim
+)
+
 add_dependencies(darlingserver_duct_tape
 	kernel_mig_generate
 	generate_dserver_rpc_wrappers

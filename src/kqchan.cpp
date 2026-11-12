@@ -433,7 +433,7 @@ std::function<void()> DarlingServer::Kqchan::MachPort::_checkForEventsAsyncFacto
 //
 // process
 //
-// TODO: NOTE_REAP and NOTE_SIGNAL
+// TODO: NOTE_REAP
 //
 
 DarlingServer::Kqchan::Process::Process(std::shared_ptr<DarlingServer::Process> process, pid_t nspid, uint32_t flags):
@@ -470,6 +470,18 @@ int DarlingServer::Kqchan::Process::setup() {
 	}
 
 	auto targetProcess = *maybeTargetProcess;
+
+	// Signal subscriptions are in-process only. The low byte is the signal
+	// number in this internal channel mode, not EVFILT_PROC tracking flags.
+	if (_flags & NOTE_SIGNAL) {
+		if ((_flags & ~0x080000ffU) || !(_flags & 0xff) || (_flags & 0xff) >= 32) {
+			throw std::system_error(EINVAL, std::generic_category());
+		}
+		if (targetProcess != _process.lock()) {
+			throw std::system_error(EPERM, std::generic_category());
+		}
+	}
+
 
 	_targetProcess = targetProcess;
 
@@ -527,14 +539,15 @@ void DarlingServer::Kqchan::Process::_processMessages() {
 void DarlingServer::Kqchan::Process::_modify(uint32_t flags) {
 	std::unique_lock lock(_mutex);
 
-	_flags = flags;
+	const bool invalidSignalChange = ((flags | _flags) & NOTE_SIGNAL) && flags != _flags;
+	if (!invalidSignalChange) _flags = flags;
 
 	Message msg(sizeof(dserver_kqchan_reply_proc_modify_t), 0, _checkForEventsAsyncFactory());
 
 	auto reply = reinterpret_cast<dserver_kqchan_reply_proc_modify_t*>(msg.data().data());
 
 	reply->header.number = dserver_kqchan_msgnum_proc_modify;
-	reply->header.code = 0;
+	reply->header.code = invalidSignalChange ? -EINVAL : 0;
 
 	kqchanProcLog.debug() << *this << ": Sending modification reply/acknowledgement" << kqchanProcLog.endLog;
 
@@ -604,6 +617,12 @@ void DarlingServer::Kqchan::Process::_read() {
 				continue;
 			}
 
+			if (savedFlags & NOTE_SIGNAL) {
+				// The signal branch already validated the signal number and stores
+				// the real number of observations in data. No child tracking.
+				break;
+			}
+
 			if (savedFlags & NOTE_TRACK) {
 				if (event.newKqchan) {
 					try {
@@ -644,6 +663,26 @@ void DarlingServer::Kqchan::Process::_read() {
 };
 
 void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
+	// Each channel has an independent counter, including disabled notes. This
+	// preserves XNU's process-wide broadcast without changing signal masks.
+	{
+		std::unique_lock lock(_mutex);
+		if (_flags & NOTE_SIGNAL) {
+			if (event != NOTE_SIGNAL || data != (_flags & 0xff)) return;
+			if (!_events.empty()) {
+				++_events.back().data;
+			} else {
+				Event signalEvent;
+				signalEvent.events = NOTE_SIGNAL;
+				signalEvent.data = 1;
+				signalEvent.newKqchan = nullptr;
+				_events.push_back(std::move(signalEvent));
+			}
+			if (_socket) _sendNotification();
+			return;
+		}
+		if (event == NOTE_SIGNAL) return;
+	}
 	Event newEvent;
 
 	kqchanProcLog.debug() << *this << ": notified with {event=" << event << ",data=" << data << "}" << kqchanProcLog.endLog;
@@ -701,6 +740,8 @@ void DarlingServer::Kqchan::Process::_checkForEventsAsync() {
 		if (!self) {
 			return;
 		}
+		// Serialize readiness with signal publication and read/clear.
+		std::unique_lock lock(self->_mutex);
 		// if we have more events ready, tell our peer
 		if (!self->_events.empty()) {
 			self->_sendNotification();

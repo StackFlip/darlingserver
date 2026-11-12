@@ -1,3 +1,4 @@
+#include <process_signal.hpp>
 /**
  * This file is part of Darling.
  *
@@ -20,6 +21,7 @@
 #include "darlingserver/registry.hpp"
 #include <darlingserver/thread.hpp>
 #include <darlingserver/process.hpp>
+#include <darlingserver/kqchan.hpp>
 #include <darlingserver/call.hpp>
 #include <darlingserver/server.hpp>
 #include <darlingserver/logging.hpp>
@@ -962,13 +964,20 @@ int DarlingServer::Thread::setPendingSignal(int signal) {
 	return pendingSignal;
 };
 
-void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNumber, int code, uintptr_t signalAddress, uintptr_t threadStateAddress, uintptr_t floatStateAddress) {
+void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNumber, int senderPid, int code, uintptr_t signalAddress, uintptr_t threadStateAddress, uintptr_t floatStateAddress) {
 	loadStateFromUser(threadStateAddress, floatStateAddress);
 
 	{
 		std::unique_lock lock(_rwlock);
 		_interrupts.top().signal = 0;
 		_processingSignal = true;
+	}
+
+	// Server sends were published at generation, even if delivery was blocked
+	// or coalesced. External Linux senders retain the handler-time fallback.
+	// Thread-directed SI_TKILL is excluded as in XNU PSIG_THREAD.
+	if (Xsim::signalNeedsHandlerPublication(code, senderPid, getpid()) && bsdSignalNumber > 0 && bsdSignalNumber < 32) {
+		_process->_notifyListeningKqchannels(NOTE_SIGNAL, bsdSignalNumber);
 	}
 
 	dtape_thread_process_signal(_dtapeThread, bsdSignalNumber, linuxSignalNumber, code, signalAddress);

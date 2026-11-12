@@ -121,6 +121,10 @@ add_executable(darlingserver
 	src/proc-identity.cpp
 )
 
+target_include_directories(darlingserver PRIVATE
+	xsim
+)
+
 add_dependencies(darlingserver
 	generate_dserver_rpc_wrappers
 	rtsig_h

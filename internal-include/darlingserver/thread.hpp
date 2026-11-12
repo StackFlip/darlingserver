@@ -231,7 +231,7 @@ namespace DarlingServer {
 		 */
 		int setPendingSignal(int signal);
 
-		void processSignal(int bsdSignalNumber, int linuxSignalNumber, int code, uintptr_t signalAddress, uintptr_t threadStateAddress, uintptr_t floatStateAddress);
+		void processSignal(int bsdSignalNumber, int linuxSignalNumber, int senderPid, int code, uintptr_t signalAddress, uintptr_t threadStateAddress, uintptr_t floatStateAddress);
 
 		void handleSignal(int signal);
 
