@@ -196,14 +196,14 @@ void DarlingServer::Process::setStartSuspended(bool startSuspended) {
 	_startSuspended = startSuspended;
 };
 
-bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
+bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode, bool alreadyLocked, bool quiet) const {
 	struct iovec local;
 	struct iovec remote;
 	const auto func = isWrite ? process_vm_writev : process_vm_readv;
 	static DarlingServer::Log processMemoryAccessLog("procmem");
 
-	if (isDead()) {
-		processMemoryAccessLog.error()
+	if (alreadyLocked ? _dead : isDead()) {
+		if (!quiet) processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
 			<< length
@@ -227,9 +227,13 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (func(id(), &local, 1, &remote, 1, 0) < 0) {
-		int code = errno;
-		processMemoryAccessLog.error()
+    const auto transferred = func(id(), &local, 1, &remote, 1, 0);
+	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
+		// process_vm_readv/writev can stop at a remote page boundary after
+		// transferring a positive prefix. The bool contract requires every
+		// requested byte; a short copy must not become successful copyout.
+		int code = transferred < 0 ? errno : EFAULT;
+		if (!quiet) processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
 			<< length
