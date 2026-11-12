@@ -27,6 +27,7 @@
 
 #include <fstream>
 #include <regex>
+#include <cstdio>
 
 #include <sys/mman.h>
 
@@ -237,6 +238,10 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
+	if (isWrite) { _signedInstalldMain.invalidate(remoteAddress,length); _signedSpringBoardMain.invalidate(remoteAddress,length); }
+	if (isWrite && _signedLsdMain.invalidate(remoteAddress,length))
+        processLog.info() << "XSIM_LSD_INVALIDATE pid=" << id() << " reason=server-process-vm-writev address="
+            << remoteAddress << " length=" << length << processLog.endLog;
     const auto transferred = func(id(), &local, 1, &remote, 1, 0);
 	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
 		// process_vm_readv/writev can stop at a remote page boundary after
@@ -292,12 +297,313 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
 };
 
+
+#include <main_image_join.hpp>
+#include <production_apple_policy.hpp>
+#ifdef XSIM_MAIN_VERDICT_HEADER
+#include XSIM_MAIN_VERDICT_HEADER
+#else
+namespace Xsim { inline const ApprovedMainVerdict approvedStartupMain{}; inline const ApplePlatformProof approvedStartupPlatformProof{}; }
+#endif
+#ifndef XSIM_STARTUP_LOADER_SHA256
+#define XSIM_STARTUP_LOADER_SHA256 ""
+#endif
+extern "C" int xsim_startup_audit(void*, uint32_t*, uint32_t*);
+namespace {
+    Xsim::LoaderPin startupLoader;
+    std::unique_ptr<Xsim::ExecWitness> startupRoot;
+    uint64_t startupRootTransaction = 0;
+    pid_t startupRootPid = -1;
+    int startupRootError = ENOTSUP;
+    std::mutex startupRootMutex;
+}
+void DarlingServer::Process::seedStartupRoot(pid_t pid, const char* loaderPath) {
+    auto root = std::make_unique<Xsim::ExecWitness>();
+    int error = startupLoader.initialize(loaderPath, XSIM_STARTUP_LOADER_SHA256);
+    if (!error) error = root->initialize(pid);
+    if (!error) error = root->prepare(reinterpret_cast<uintptr_t>(&Process::seedStartupRoot), startupRootTransaction);
+    startupRootPid = pid; startupRootError = error;
+    if (!error) startupRoot = std::move(root);
+}
+Xsim::StartupIdentity DarlingServer::Process::_startupIdentityLocked() const {
+    uint32_t pid = 0, version = 0;
+    if (!_dtapeTask || xsim_startup_audit(_dtapeTask, &pid, &version)) return {};
+    return {static_cast<uint64_t>(_eid), _startupEpoch, reinterpret_cast<uintptr_t>(_dtapeTask), pid, version};
+}
+void DarlingServer::Process::_openStartupLocked(bool witnessedExec) {
+    bool witnessedRoot = false;
+    {
+        std::lock_guard rootLock(startupRootMutex);
+        if (startupRootPid == _pid) {
+            if (startupRoot) {
+                auto observation = startupRoot->observe(startupRootTransaction);
+                witnessedRoot = observation.state == Xsim::ExecWitness::State::Replaced;
+            }
+            processLog.info() << "XSIM_STARTUP_ROOT pid=" << _pid << " error=" << startupRootError
+                << " replaced=" << witnessedRoot << processLog.endLog;
+            startupRoot.reset(); startupRootPid = -1;
+        }
+    }
+    if (!witnessedExec && !witnessedRoot) return;
+    _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+    int error = EOVERFLOW;
+    if (_startupEpoch != UINT64_MAX) {
+        ++_startupEpoch;
+        error = _startupBinding.open(_pid, _startupIdentityLocked(), startupLoader);
+    }
+    auto identity = _startupIdentityLocked();
+    processLog.info() << "XSIM_STARTUP_OPEN pid=" << _pid << " nspid=" << _nspid
+        << " process=" << _eid << " epoch=" << _startupEpoch << " audit_pid=" << identity.auditPid
+        << " audit_version=" << identity.auditVersion << " error=" << error << processLog.endLog;
+}
+int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t offset, uint64_t size,
+        uintptr_t header, uint64_t& epoch, uint32_t& auditPid, uint32_t& auditVersion) {
+    Xsim::OwnedDescriptor owned(fd);
+    epoch = 0; auditPid = 0; auditVersion = 0;
+    std::unique_lock lock(_rwlock);
+    // A late mandatory commit after untracked same-loader exec cannot retain
+    // historical classification. Dropping one's own policy is always safe.
+    if (!_startupBinding.pending()) { _productionAppleMain = false; _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset(); }
+    int error = 0;
+    struct stat inputStat{};
+    int inputStatError = fd < 0 ? EBADF : fstat(fd, &inputStat) ? errno : 0;
+    processLog.info() << "XSIM_MAIN_INPUT pid=" << _pid << " nspid=" << _nspid
+        << " offset=" << offset << " size=" << size << " header=" << header
+        << " fd_error=" << inputStatError << " fd_device=" << inputStat.st_dev
+        << " fd_inode=" << inputStat.st_ino << " fd_size=" << inputStat.st_size << processLog.endLog;
+    Xsim::MainImageJoin joined;
+    if (_dead) error = ESRCH;
+    else if (!callerMain || _replacementInProgress || _execTransaction || !_mainCheckinSeen) error = EPERM;
+    if (error) _startupBinding.cancelPending();
+    else {
+        // consume adopts immediately and owns this FD on every return path.
+        owned.value = -1;
+        error = _startupBinding.consume(fd, _startupIdentityLocked(), startupLoader, offset, size, header,
+            [&](int actualFD, pid_t actualPID, uint64_t actualOffset, uint64_t actualSize, uintptr_t actualHeader) {
+                joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
+                    Xsim::approvedStartupMain);
+                auto springboard = Xsim::inspectMainImage(actualFD,actualPID,actualOffset,actualSize,actualHeader,Xsim::approvedSpringBoardLoadMain);
+                if (!springboard.error && springboard.verdictMatched && springboard.mountReadonly) {
+                    char path[4096]{};
+                    std::string fdPath="/proc/self/fd/"+std::to_string(actualFD);
+                    ssize_t n=readlink(fdPath.c_str(),path,sizeof(path)-1);
+                    const char* runtimeRoot=std::getenv("XSIM_LSD_RUNTIME_ROOT");
+                    const std::string canonical=runtimeRoot ? std::string(runtimeRoot)+"/System/Library/CoreServices/SpringBoard.app/SpringBoard" : "";
+                    int crypto=ENOTSUP; std::string output;
+                    if (runtimeRoot && runtimeRoot[0]=='/' && n>0 && std::string(path,n)==canonical)
+                        crypto=Xsim::verifySpringBoardLoad(actualFD,actualPID,_startupEpoch,output);
+                    if (!crypto) _signedSpringBoardMain.commit({{actualHeader,actualHeader+90368}});
+                    processLog.info() << "XSIM_SPRINGBOARD_LOAD_VALID pid=" << actualPID << " nspid=" << _nspid
+                        << " epoch=" << _startupEpoch << " crypto_error=" << crypto << " valid=" << _signedSpringBoardMain.valid()
+                        << " proof=" << Xsim::approvedSpringBoardLoadMain.verdictHash << " output=" << output << processLog.endLog;
+                }
+                auto installd = Xsim::inspectMainImage(actualFD,actualPID,actualOffset,actualSize,actualHeader,Xsim::approvedInstalldLoadMain);
+                if (!installd.error && installd.verdictMatched && installd.mountReadonly) {
+                    char path[4096]{};
+                    std::string fdPath="/proc/self/fd/"+std::to_string(actualFD);
+                    ssize_t n=readlink(fdPath.c_str(),path,sizeof(path)-1);
+                    const char* runtimeRoot=std::getenv("XSIM_LSD_RUNTIME_ROOT");
+                    const std::string canonical=runtimeRoot ? std::string(runtimeRoot)+"/usr/libexec/installd" : "";
+                    int crypto=ENOTSUP; std::string output;
+                    if (runtimeRoot && runtimeRoot[0]=='/' && n>0 && std::string(path,n)==canonical)
+                        crypto=Xsim::verifyLsdLoad(actualFD,actualPID,_startupEpoch,output);
+                    if (!crypto) _signedInstalldMain.commit({{actualHeader,actualHeader+692480}});
+                    processLog.info() << "XSIM_INSTALLD_LOAD_VALID pid=" << actualPID << " nspid=" << _nspid
+                        << " epoch=" << _startupEpoch << " crypto_error=" << crypto << " valid=" << _signedInstalldMain.valid()
+                        << " proof=" << Xsim::approvedInstalldLoadMain.verdictHash << " output=" << output << processLog.endLog;
+                }
+                auto lsd = Xsim::inspectMainImage(actualFD,actualPID,actualOffset,actualSize,actualHeader,Xsim::approvedLsdLoadMain);
+                if (!lsd.error && lsd.verdictMatched && lsd.mountReadonly) {
+                    char path[4096]{};
+                    std::string fdPath="/proc/self/fd/"+std::to_string(actualFD);
+                    ssize_t n=readlink(fdPath.c_str(),path,sizeof(path)-1);
+                    const char* runtimeRoot=std::getenv("XSIM_LSD_RUNTIME_ROOT");
+                    const std::string canonical=runtimeRoot ? std::string(runtimeRoot)+"/usr/libexec/lsd" : "";
+                    int crypto=ENOTSUP; std::string output;
+                    if (runtimeRoot && runtimeRoot[0]=='/' && n>0 && std::string(path,n)==canonical)
+                        crypto=Xsim::verifyLsdLoad(actualFD,actualPID,_startupEpoch,output);
+                    if (!crypto) {
+                        // Frozen lsd's signed interval is [0,16640). The loader
+                        // maps TEXT, DATA_CONST and LINKEDIT contiguously here.
+                        _signedLsdMain.commit({{actualHeader,actualHeader+16640}});
+                    }
+                    processLog.info() << "XSIM_LSD_LOAD_VALID pid=" << actualPID << " nspid=" << _nspid
+                        << " epoch=" << _startupEpoch << " crypto_error=" << crypto << " valid=" << _signedLsdMain.valid()
+                        << " ro_mount=" << lsd.mountReadonly << " segments=" << lsd.segments << " bytes=" << lsd.fileBytes
+                        << " proof=" << Xsim::approvedLsdLoadMain.verdictHash << " output=" << output << processLog.endLog;
+                }
+            });
+    }
+    if (error) { _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); }
+    uint32_t proposed = 0;
+    _productionAppleMain = !error && joined.verdictMatched &&
+        Xsim::productionApplePlatformStatus(Xsim::approvedStartupPlatformProof, true, proposed);
+    if (!error) {
+        auto identity = _startupIdentityLocked();
+        epoch = identity.epoch; auditPid = identity.auditPid; auditVersion = identity.auditVersion;
+    }
+    auto receipt = _startupBinding.receipt();
+    processLog.info() << "XSIM_MAIN_RECEIPT pid=" << _pid << " nspid=" << _nspid
+        << " process=" << _eid << " epoch=" << epoch << " audit_pid=" << auditPid
+        << " audit_version=" << auditVersion << " error=" << error
+        << " device=" << receipt.device << " inode=" << receipt.inode << " file_size=" << receipt.fileSize
+        << " offset=" << receipt.offset << " size=" << receipt.size << " header=" << receipt.header
+        << " bind_stage=" << _startupBinding.stage() << " status_authority=0" << processLog.endLog;
+    processLog.info() << "XSIM_MAIN_JOIN pid=" << _pid << " nspid=" << _nspid
+        << " process=" << _eid << " epoch=" << epoch << " audit_pid=" << auditPid
+        << " audit_version=" << auditVersion << " receipt_error=" << error
+        << " join_error=" << joined.error << " segments=" << joined.segments
+        << " file_bytes=" << joined.fileBytes << " readonly_mount=" << joined.mountReadonly
+        << " backing_guard_proven=" << joined.backingProven
+        << " full_image_verdict_match=" << (!error && joined.verdictMatched)
+        << " verdict_sha=" << Xsim::approvedStartupMain.verdictHash
+        << " policy_sha=" << Xsim::approvedStartupMain.policyHash
+        << " validator_sha=" << Xsim::approvedStartupMain.validatorHash
+        << " status_authority=0" << processLog.endLog;
+    return -error;
+}
+
+
+int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, int32_t pid,
+        uint32_t operation, uint64_t output, uint64_t usersize, uint64_t audit, bool withAudit) {
+    processLog.info() << "XSIM_CSOPS_REQUEST caller=" << (caller ? caller->id() : -1)
+        << " target=" << pid << " op=" << operation << " output=" << output << " usersize=" << usersize
+        << " audit=" << audit << " with_audit=" << withAudit << processLog.endLog;
+    (void)usersize; // XNU STATUS copies exactly four bytes, independent of this size.
+    if (withAudit && !audit) return -22;
+    if (!caller) return -3;
+    if (operation == Xsim::signingPrepareWritable) {
+        if (pid || withAudit) return -22;
+        caller->_signedInstalldMain.prepareWritable(caller->id(),output,usersize);
+        caller->_signedSpringBoardMain.prepareWritable(caller->id(),output,usersize);
+        if (caller->_signedLsdMain.prepareWritable(caller->id(),output,usersize))
+            processLog.info() << "XSIM_LSD_INVALIDATE pid=" << caller->id() << " reason=prepare-writable address="
+                << output << " length=" << usersize << processLog.endLog;
+        return 0;
+    }
+    if (operation != 0 && operation != 11 && operation != 14 && operation != 5 && operation != 1) return -45;
+    if (!pid) pid = caller->nsid();
+    if (pid <= 0) return -3;
+    auto found = processRegistry().lookupEntryByNSID(pid);
+    if (!found) return -3;
+    auto target = *found;
+    Xsim::StartupIdentity callerIdentity{};
+    uint32_t token[8]{};
+    {
+        std::unique_lock lock(caller->_rwlock);
+        if (caller->_dead) return -3;
+        if (caller->_execTransaction) caller->_resolveExecLocked();
+        callerIdentity = caller->_startupIdentityLocked();
+        int currentError = caller->_startupBinding.validateCurrent(callerIdentity, startupLoader);
+        processLog.info() << "XSIM_CSOPS_CALLER pid=" << caller->id() << " bound=" << caller->_startupBinding.bound()
+            << " current_error=" << currentError << " bind_stage=" << caller->_startupBinding.stage()
+            << " loader_error=" << startupLoader.matches(caller->id()) << processLog.endLog;
+        if (caller->_replacementInProgress || caller->_execTransaction || caller->_pendingReplacement || currentError) return -45;
+        if (withAudit && !caller->_readOrWriteMemory(false, audit, token, sizeof(token), nullptr, true)) return -14;
+    }
+    uint32_t flags = 0;
+    std::vector<unsigned char> identityOutput; int operationError=0;
+    Xsim::StartupIdentity targetIdentity{};
+    {
+        std::unique_lock lock(target->_rwlock);
+        if (target->_dead) return -3;
+        if (target->_execTransaction) target->_resolveExecLocked();
+        targetIdentity = target->_startupIdentityLocked();
+        if (!targetIdentity.task) return -3;
+        if (withAudit && (token[5] != targetIdentity.auditPid || token[7] != targetIdentity.auditVersion)) return -3;
+        if (target->_replacementInProgress || target->_execTransaction || target->_pendingReplacement ||
+                target->_startupBinding.validateCurrent(targetIdentity, startupLoader)) return -45;
+        if (!(targetIdentity == target->_startupIdentityLocked())) return -45;
+        if (operation == 1) {
+            if (target != caller) return -45;
+            target->_signedLsdMain.invalidate(); target->_signedInstalldMain.invalidate(); target->_signedSpringBoardMain.invalidate(); return 0;
+        }
+        const bool installdValid=target->_signedInstalldMain.valid();
+        const bool lsdValid=target->_signedLsdMain.valid();
+        const bool springboardValid=target->_signedSpringBoardMain.valid();
+        const bool signedValid=lsdValid || installdValid || springboardValid;
+        if (operation == 11 || operation == 14) {
+            // XNU kern_proc.c:3936-3984: IDENTITY and TEAMID share one case.
+            // ERANGE under the 8-byte fake header first, then the CS_VALID or
+            // CS_DEBUGGED gate at kern_proc.c:3954-3957, then ENOENT for an
+            // absent string at kern_proc.c:3966-3969. The scoped load-verified
+            // VALID state supplies the gate. The verified CodeDirectory has
+            // identifier com.apple.lsd and teamOffset 0, so TEAMID answers
+            // ENOENT instead of inventing a team id.
+            operationError=Xsim::identityBytes(signedValid,
+                springboardValid ? (operation == 11 ? Xsim::springboardIdentifier : nullptr) :
+                installdValid ? (operation == 11 ? Xsim::installdIdentifier : nullptr) :
+                (lsdValid ? (operation == 11 ? Xsim::lsdIdentifier : Xsim::lsdTeamId) : nullptr),
+                usersize,identityOutput);
+            if (operationError && identityOutput.empty()) return -operationError;
+        } else if (operation == 5) {
+            // XNU kern_proc.c:3706-3722: CS_OPS_CDHASH needs an exact
+            // CS_CDHASH_LEN (20) byte buffer, else EINVAL. Only the scoped
+            // verified mapping backs real cdhash bytes; any other target keeps
+            // the truthful unsupported answer instead of a fabricated hash.
+            operationError=springboardValid ? Xsim::springboardCdhashBytes(true,usersize,identityOutput) :
+                installdValid ? Xsim::installdCdhashBytes(true,usersize,identityOutput) :
+                Xsim::cdhashBytes(lsdValid,usersize,identityOutput);
+            if (operationError) return -operationError;
+        } else if (signedValid) flags=0x20000001U; // Actual signed and load-valid, no new PLATFORM claim.
+        else if (!target->_productionAppleMain ||
+                !Xsim::productionApplePlatformStatus(Xsim::approvedStartupPlatformProof,true,flags)) return -45;
+    }
+    {
+        // Never hold caller and target locks together. This avoids symmetric
+        // cross-task query deadlocks. The target state above is the snapshot.
+        std::unique_lock lock(caller->_rwlock);
+        if (caller->_dead) return -3;
+        if (!(callerIdentity == caller->_startupIdentityLocked()) || caller->_replacementInProgress ||
+                caller->_execTransaction || caller->_pendingReplacement ||
+                caller->_startupBinding.validateCurrent(callerIdentity, startupLoader)) return -45;
+        if (operation == 11 || operation == 14) {
+            if (!caller->_readOrWriteMemory(true,output,identityOutput.data(),identityOutput.size(),nullptr,true)) return -14;
+        } else if (operation == 5) {
+            if (!caller->_readOrWriteMemory(true,output,identityOutput.data(),identityOutput.size(),nullptr,true)) return -14;
+        } else if (output && !caller->_readOrWriteMemory(true, output, &flags, sizeof(flags), nullptr, true)) return -14;
+    }
+    if (operation == 11 || operation == 14) {
+        processLog.info() << "XSIM_CSOPS_IDENTITY caller=" << caller->id() << " target=" << target->id()
+            << " target_nspid=" << target->nsid() << " audit_pid=" << targetIdentity.auditPid
+            << " audit_version=" << targetIdentity.auditVersion << " op=" << operation
+            << " bytes=" << identityOutput.size() << " result=" << -operationError
+            << " identity=" << (identityOutput.size() > 8 ?
+                std::string(reinterpret_cast<const char*>(identityOutput.data()+8)) : std::string("absent"))
+            << processLog.endLog;
+        return -operationError;
+    }
+    if (operation == 5) {
+        char cdhashHex[41]{}; for (size_t i=0;i<identityOutput.size()&&i<20;i++)
+            snprintf(cdhashHex+2*i,3,"%02x",identityOutput[i]);
+        processLog.info() << "XSIM_CSOPS_CDHASH caller=" << caller->id() << " target=" << target->id()
+            << " target_nspid=" << target->nsid() << " audit_pid=" << targetIdentity.auditPid
+            << " audit_version=" << targetIdentity.auditVersion << " bytes=" << identityOutput.size()
+            << " cdhash=" << cdhashHex << " result=" << -operationError << processLog.endLog;
+        return -operationError;
+    }
+    processLog.info() << "XSIM_CSOPS_STATUS caller=" << caller->id() << " caller_nspid=" << caller->nsid()
+        << " target=" << target->id() << " target_nspid=" << target->nsid()
+        << " process=" << targetIdentity.process << " epoch=" << targetIdentity.epoch
+        << " audit_pid=" << targetIdentity.auditPid << " audit_version=" << targetIdentity.auditVersion
+        << " flags=" << flags << " with_audit=" << withAudit << " output=" << output
+        << " policy=darling-apple-production-platform-v1-or-scoped-lsd-load-v1 revocation=UNKNOWN valid=" << (flags&1) << " enforcement=0 entitlements=0"
+        << processLog.endLog;
+    return 0;
+}
+
 int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainThread) {
 	std::unique_lock lock(_rwlock);
 	if (_dead) {
 		return -ESRCH;
 	}
 
+    // Exact static loader Checkin precedes every next main mapping. Retire
+    // historical policy before duplicate dedup, including raw same-loader exec.
+    if (mainThread && _mainCheckinSeen) {
+        _productionAppleMain = false;
+        _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+    }
     // This resolver runs before either replacement or fork notification. An EOF
     // is only a listener event, and an active old mm never proves target equality.
     if (_replacementInProgress) return -EAGAIN;
@@ -425,6 +731,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
     }
     if (mainThread) {
         _mainCheckinSeen = true;
+        _openStartupLocked(didExec);
     }
 	_pendingReplacement = false;
 
@@ -470,6 +777,8 @@ Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
             processLog.warning() << *this << ": cannot read exec listener: " << errno << processLog.endLog;
     }
     if (observed.state == Xsim::ExecWitness::State::Replaced) {
+        _productionAppleMain = false;
+        _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
         if (_execDarling) _markExecReplacement();
     } else if (_execFailureSeen && observed.state == Xsim::ExecWitness::State::OldMmActive && !observed.error) {
         // OldMmActive includes a genuine exec with a separate CLONE_VM retainer.
@@ -866,6 +1175,8 @@ void DarlingServer::Process::notifyDead() {
 
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
+        _productionAppleMain = false;
+        _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
         _execWitness.reset();
         _execTransaction = 0;
         _execListener.reset();

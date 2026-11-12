@@ -127,6 +127,16 @@ target_include_directories(darlingserver PRIVATE
 	xsim
 )
 
+# Optional build inputs. Both are facts about files outside this repository:
+# the SHA-256 of the loader the server may start, and a generated header that
+# lists approved main images.
+if(DEFINED XSIM_STARTUP_LOADER_SHA256)
+	target_compile_definitions(darlingserver PRIVATE XSIM_STARTUP_LOADER_SHA256="${XSIM_STARTUP_LOADER_SHA256}")
+endif()
+if(DEFINED XSIM_MAIN_VERDICT_HEADER)
+	target_compile_definitions(darlingserver PRIVATE XSIM_MAIN_VERDICT_HEADER="${XSIM_MAIN_VERDICT_HEADER}")
+endif()
+
 add_dependencies(darlingserver
 	generate_dserver_rpc_wrappers
 	rtsig_h

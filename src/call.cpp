@@ -123,6 +123,23 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		}
 	}
 
+    // Startup commit never creates a Process/Thread from caller-controlled IDs.
+    // SCM_CREDENTIALS selects the actual existing process. Header TID remains
+    // only a hint; the exact pinned preguest loader has one authorized main.
+    if (header->number == dserver_callnum_main_image_commit || header->number == dserver_callnum_csops_status) {
+        auto actual = processRegistry().lookupEntryByID(requestMessage.pid());
+        if (actual) process = *actual;
+        if (process) {
+            if (header->number == dserver_callnum_main_image_commit) {
+                auto main = threadRegistry().lookupEntryByID(process->id());
+                if (main) thread = *main;
+            } else {
+                auto member = threadRegistry().lookupEntryByNSID(header->tid);
+                if (member && (*member)->process() == process && header->pid == process->nsid()) thread = *member;
+            }
+        }
+    }
+
 	auto pidString = (process) ? (std::to_string(process->id()) + " (" + std::to_string(process->nsid()) + ")") : (std::to_string(header->pid) + " (-1)");
 	auto tidString = (thread) ? (std::to_string(thread->id()) + " (" + std::to_string(thread->nsid()) + ")") : (std::to_string(header->tid) + " (-1)");
 	callLog.debug() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from PID " << pidString << ", TID " << tidString << callLog.endLog;
@@ -197,6 +214,29 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	// finally, let's construct the call class
 
+    const bool isCsopsStatus = header->number == dserver_callnum_csops_status;
+    const bool statusShape = isCsopsStatus && requestMessage.data().size() == sizeof(dserver_rpc_call_csops_status_t) &&
+        requestMessage.descriptors().empty();
+    if (isCsopsStatus && requestMessage.data().size() < sizeof(dserver_rpc_call_csops_status_t)) {
+        auto savedHeader = *header;
+        requestMessage.data().resize(sizeof(dserver_rpc_call_csops_status_t), 0);
+        header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+        *header = savedHeader;
+    }
+    const bool isMainImageCommit = header->number == dserver_callnum_main_image_commit;
+    if (isMainImageCommit && requestMessage.data().size() < sizeof(dserver_rpc_call_main_image_commit_t)) {
+        auto savedHeader = *header;
+        requestMessage.data().resize(sizeof(dserver_rpc_call_main_image_commit_t), 0);
+        header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+        *header = savedHeader;
+        reinterpret_cast<dserver_rpc_call_main_image_commit_t*>(header)->body.image = -1;
+    }
+    bool mainDescriptorShape = false;
+    if (header->number == dserver_callnum_main_image_commit &&
+            requestMessage.data().size() == sizeof(dserver_rpc_call_main_image_commit_t)) {
+        auto body = reinterpret_cast<dserver_rpc_call_main_image_commit_t*>(header);
+        mainDescriptorShape = requestMessage.descriptors().size() == 1 && body->body.image == 0;
+    }
 	#define CALL_CASE(_callName, _className) \
 		case dserver_callnum_ ## _callName: { \
 			if (requestMessage.data().size() < sizeof(dserver_rpc_call_ ## _callName ## _t)) { \
@@ -215,6 +255,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	#undef CALL_CASE
 
     result->_authenticatedProcess = process;
+    result->_requestShapeValid = statusShape;
+    if (isMainImageCommit) {
+        result->_descriptorShapeValid = mainDescriptorShape;
+    }
 	if (thread) {
 		thread->setPendingCall(result);
 		return result;
@@ -289,6 +333,35 @@ void DarlingServer::Call::sendReply(Message&& reply) {
  * would like to retain ownership, it should `dup()` the descriptor and pass the `dup()`ed descriptor to `_sendReply` instead.
  *
  */
+
+void DarlingServer::Call::CsopsStatus::processCall() {
+    int code = -3;
+    auto caller = _authenticatedProcess.lock();
+    auto thread = _thread.lock();
+    if (!_requestShapeValid) code = -22;
+    else if (caller && thread && thread->process() == caller && _header.pid == caller->nsid())
+        code = Process::codeSigningStatus(caller, _body.pid, _body.operation, _body.output,
+            _body.usersize, _body.audit, _body.with_audit);
+    _sendReply(code);
+}
+
+void DarlingServer::Call::MainImageCommit::processCall() {
+    FD descriptor(_body.image);
+    _body.image = -1;
+    uint64_t epoch = 0;
+    uint32_t pid = 0, version = 0;
+    int code = -ESRCH;
+    uint32_t closed = 0;
+    if (auto process = _authenticatedProcess.lock()) {
+        auto thread = _thread.lock();
+        bool callerMain = thread && thread->process() == process && thread->id() == process->id() &&
+            _header.pid == process->nsid() && _header.tid == _header.pid && _descriptorShapeValid;
+        code = process->commitMainImage(descriptor.extract(), callerMain,
+            _body.offset, _body.size, _body.header, epoch, pid, version);
+        closed = 1;
+    }
+    _sendReply(code, epoch, pid, version, closed);
+}
 
 void DarlingServer::Call::Checkin::processCall() {
 	// the Call instance creation already took care of registering the process and thread.

@@ -761,6 +761,9 @@ int main(int argc, char** argv) {
 	// this is the parent
 	close(childWaitFDs[0]);
 
+	// Capture the actual waiting root child and old mm before dropping privilege.
+	DarlingServer::Process::seedStartupRoot(launchdGlobalPID, DarlingServer::Config::defaultMldrPath.data());
+
 	// drop our privileges
 	perma_drop_privileges(originalUID, originalGID);
 	prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);

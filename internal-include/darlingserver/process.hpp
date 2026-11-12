@@ -22,6 +22,8 @@
 
 #include <sys/types.h>
 #include <exec_witness.hpp>
+#include <startup_binding.hpp>
+#include <springboard_load_validity.hpp>
 #include <xsim-credentials.h>
 #include <memory>
 #include <atomic>
@@ -99,6 +101,14 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _parentProcess;
 		bool _startSuspended = false;
 		bool _pendingReplacement = false;
+        Xsim::StartupBinding _startupBinding;
+        uint64_t _startupEpoch = 0;
+        bool _productionAppleMain = false;
+        mutable Xsim::SignedMainValidity _signedLsdMain;
+        mutable Xsim::SignedMainValidity _signedInstalldMain;
+        mutable Xsim::SignedMainValidity _signedSpringBoardMain;
+        Xsim::StartupIdentity _startupIdentityLocked() const;
+        void _openStartupLocked(bool witnessedExec);
         Xsim::ExecWitness _execWitness;
         uint64_t _execTransaction = 0;
         // The exec'ing thread's override, if any, becomes the new image's
@@ -243,6 +253,11 @@ namespace DarlingServer {
 
 		static std::shared_ptr<Process> currentProcess();
 		static std::shared_ptr<Process> kernelProcess();
+		static int codeSigningStatus(std::shared_ptr<Process> caller, int32_t pid, uint32_t operation,
+            uint64_t output, uint64_t usersize, uint64_t audit, bool withAudit);
+        static void seedStartupRoot(pid_t pid, const char* loaderPath);
+        int commitMainImage(int fd, bool callerMain, uint64_t offset, uint64_t size,
+            uintptr_t header, uint64_t& epoch, uint32_t& auditPid, uint32_t& auditVersion);
 
 		void logToStream(Log::Stream& stream) const;
 

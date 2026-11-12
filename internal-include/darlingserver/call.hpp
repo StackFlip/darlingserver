@@ -48,6 +48,8 @@ namespace DarlingServer {
 	protected:
 		std::weak_ptr<Thread> _thread;
         std::weak_ptr<Process> _authenticatedProcess;
+        bool _descriptorShapeValid = false;
+        bool _requestShapeValid = false;
 		Address _replyAddress;
 		dserver_rpc_callhdr_t _header;
 
