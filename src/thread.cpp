@@ -27,6 +27,7 @@
 #include <darlingserver/logging.hpp>
 #include <filesystem>
 #include <fstream>
+#include <unistd.h>
 
 #include <sys/mman.h>
 #include <signal.h>
@@ -469,6 +470,7 @@ void DarlingServer::Thread::doWork() {
 			_continuationCallback = nullptr;
 			_interrupts.top().interruptedCall = _activeCall;
 			_activeCall = nullptr;
+            _recordReply("interrupt-push");
 		}
 
 		if (_continuationCallback && _pendingCall && !_activeCall && !_pendingCallOverride) {
@@ -1168,6 +1170,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 		if (_deferReplyForS2C) {
 			_deferReplyForS2C = false;
 			if (_deferredReply) {
+				_recordReply("send-deferred", &*_deferredReply);
 				Server::sharedInstance().sendMessage(std::move(*_deferredReply));
 				_deferredReply = std::nullopt;
 			}
@@ -1459,10 +1462,12 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 			throw std::runtime_error("New reply would overwrite existing saved reply");
 		}
 
+		_recordReply("save-normal", &reply);
 		_interrupts.top().savedReply = std::move(reply);
 	} else if (_deferReplyForS2C) {
 		_deferredReply = std::move(reply);
 	} else if (!_dead) {
+		_recordReply("send", &reply);
 		Server::sharedInstance().sendMessage(std::move(reply));
 	}
 };
@@ -1620,6 +1625,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
 				throw std::runtime_error("Pending saved reply would overwrite saved reply");
 			}
 
+			currentThreadVar->_recordReply("pending-transfer", &*currentThreadVar->_pendingSavedReply);
 			currentThreadVar->_interrupts.top().savedReply = std::move(*currentThreadVar->_pendingSavedReply);
 			currentThreadVar->_pendingSavedReply = std::nullopt;
 		}
@@ -1669,3 +1675,58 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
 
 	dtape_thread_sigexc_enter2(currentThreadVar->_dtapeThread);
 };
+
+// Called only while this thread's _rwlock is held.
+void DarlingServer::Thread::_recordReply(const char* kind, const Message* message) {
+ SavedReplyCapture::Event e;
+ e.kind=kind; e.lifetime=_eid; e.pid=_process->id(); e.darwinPid=_process->nsid();
+ e.tid=_tid; e.darwinTid=_nstid; e.depth=_interrupts.size(); e.pending=_pendingInterrupts.size();
+ e.active=_activeCall?int(_activeCall->number()):-1;
+ e.call=_pendingCall?int(_pendingCall->number()):-1;
+ e.interrupted=(!_interrupts.empty() && _interrupts.top().interruptedCall)?int(_interrupts.top().interruptedCall->number()):-1;
+ if(message) {
+  e.length=message->data().size(); e.descriptors=message->descriptors().size();
+  if(e.length>=8) {e.header=true; memcpy(&e.number,message->data().data(),4); memcpy(&e.code,message->data().data()+4,4);}
+  auto address=message->address(); e.addressSize=address.rawSize();
+  memcpy(e.address.data(),&address.raw(),std::min(e.addressSize,e.address.size()));
+ }
+ _replyEvents.record(e);
+}
+void DarlingServer::Thread::_dumpReplyCollision(const Message& incoming) {
+ static Log captureLog("saved-reply-capture");
+ _recordReply("collision-existing", &*_interrupts.top().savedReply);
+ _recordReply("collision-incoming", &incoming);
+ if(_pendingSavedReply) _recordReply("collision-pending", &*_pendingSavedReply);
+ _replyEvents.dump([&](const std::string& line){captureLog.warning()<<line<<captureLog.endLog;});
+ SavedReplyCapture::dumpUnowned([&](const std::string& line){captureLog.warning()<<line<<captureLog.endLog;});
+ // Resolve address to inode and sender FD only on collision, never on the hot path.
+ auto address=incoming.address();
+ auto size=address.rawSize();
+ std::string path;
+ if(size>offsetof(sockaddr_un,sun_path)) {
+  auto n=std::min(size- offsetof(sockaddr_un,sun_path),sizeof(address.raw().sun_path));
+  path.assign(address.raw().sun_path,n);
+  if(!path.empty() && path[0]=='\0')path[0]='@';
+  while(!path.empty() && path.back()=='\0')path.pop_back();
+ }
+ bool found=false;
+ std::ifstream unixTable("/proc/"+std::to_string(_process->id())+"/net/unix");
+ std::string line;
+ while(std::getline(unixTable,line)) {
+  std::istringstream row(line);std::string f,inode,socketPath;
+  for(int i=0;i<6;++i)row>>f;
+  row>>inode;std::getline(row,socketPath);
+  auto first=socketPath.find_first_not_of(' ');
+  if(first==std::string::npos || socketPath.substr(first)!=path)continue;
+  found=true;
+  captureLog.warning()<<"sender_socket inode="<<inode<<" path="<<path<<captureLog.endLog;
+  std::error_code ec;
+  auto directory="/proc/"+std::to_string(_process->id())+"/fd";
+  for(auto it=std::filesystem::directory_iterator(directory,ec);!ec && it!=std::filesystem::directory_iterator();it.increment(ec)) {
+   auto target=std::filesystem::read_symlink(it->path(),ec);
+   if(!ec && target.string()=="socket:["+inode+"]")captureLog.warning()<<"sender_socket fd="<<it->path().filename().string()<<" inode="<<inode<<captureLog.endLog;
+   ec.clear();
+  }
+ }
+ if(!found)captureLog.warning()<<"sender_socket unresolved (no matching live /proc socket)"<<captureLog.endLog;
+}

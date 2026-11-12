@@ -21,6 +21,7 @@
 #define _DARLINGSERVER_THREAD_HPP_
 
 #include <memory>
+#include <darlingserver/saved_reply_ring.hpp>
 #include <sys/types.h>
 #include <mutex>
 #include <shared_mutex>
@@ -72,6 +73,9 @@ namespace DarlingServer {
 			DeferredPending,
 		};
 
+		SavedReplyCapture::Ring _replyEvents;
+        void _recordReply(const char* kind, const Message* message = nullptr);
+        void _dumpReplyCollision(const Message& incoming);
 		pid_t _tid;
 		pid_t _nstid;
 		EternalID _eid;

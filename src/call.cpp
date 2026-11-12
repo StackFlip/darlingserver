@@ -211,14 +211,17 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 				// this means the client got interrupted after we had already sent a reply for the interrupted call,
 				// the client saw this unexpected reply while waiting for interrupt_enter to respond and sent it back to us,
 				// and we received both calls (interrupt_enter and push_reply) at the same time
+				thread->_recordReply("save-pending", &replyToSave);
 				thread->_pendingSavedReply = std::move(replyToSave);
 			} else {
 				if (thread->_interrupts.empty()) {
 					throw std::runtime_error("Client tried to push reply outside of interrupt");
 				}
 				if (thread->_interrupts.top().savedReply) {
+					thread->_dumpReplyCollision(replyToSave);
 					throw std::runtime_error("Client-pushed reply overwriting existing saved reply");
 				}
+				thread->_recordReply("save-client", &replyToSave);
 				thread->_interrupts.top().savedReply = std::move(replyToSave);
 			}
 		}
@@ -322,6 +325,7 @@ bool DarlingServer::Call::isBSDTrap() const {
 };
 
 void DarlingServer::Call::sendReply(Message&& reply) {
+    SavedReplyCapture::recordUnowned(reply);
 	Server::sharedInstance().sendMessage(std::move(reply));
 };
 
@@ -851,10 +855,12 @@ void DarlingServer::Call::InterruptExit::processCall() {
 
 		auto tmp = std::move(thread->_interrupts.top());
 
+		thread->_recordReply("interrupt-pop");
 		thread->_interrupts.pop();
 
 		if (tmp.savedReply) {
 			callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
+			thread->_recordReply("send-saved", &*tmp.savedReply);
 			Server::sharedInstance().sendMessage(std::move(*tmp.savedReply));
 			tmp.savedReply = std::nullopt;
 		}
