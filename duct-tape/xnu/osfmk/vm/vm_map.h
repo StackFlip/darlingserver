@@ -201,6 +201,7 @@ struct vm_named_entry {
 #ifdef __DARLING__
 	/* xsim v40: the actual Linux file behind a shared mapping (MAP_MEM_VM_SHARE).
 	 * -1 for entries without a Darling backing descriptor. */
+	int                     dtape_purgable_state; /* initial state; controls unsupported */
 	int                     dtape_backing_fd;
 	uint64_t                dtape_backing_offset;   /* byte offset of this entry within that file */
 #endif /* __DARLING__ */

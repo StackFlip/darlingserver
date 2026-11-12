@@ -672,6 +672,7 @@ static int dtape_linux_protection(vm_prot_t protection) {
 };
 
 #include "named-copy.h"
+#include "named-create.h"
 
 static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, memory_object_size_t* size, memory_object_offset_t offset, vm_prot_t permission, ipc_port_t* object_handle, ipc_port_t parent_entry) {
 	memory_object_size_t requested = *size;
@@ -691,6 +692,11 @@ static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, 
 
 	if (target_map == VM_MAP_NULL || target_map == kernel_map) {
 		return KERN_INVALID_TASK;
+	}
+
+	if (permission & MAP_MEM_NAMED_CREATE) {
+		if (parent_entry != IPC_PORT_NULL) return KERN_NOT_SUPPORTED;
+		return dtape_named_create(requested, offset, permission, size, object_handle);
 	}
 
 	/* Only the share flavour on an existing mapping has a backend: no parent
@@ -754,6 +760,7 @@ static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, 
 	entry->protection = protections;
 	entry->size = map_size;
 	entry->ref_count = 1;
+	entry->dtape_purgable_state = VM_PURGABLE_DENY;
 	entry->dtape_backing_fd = fd;
 	entry->dtape_backing_offset = make_copy ? 0 : region.map_offset + (map_start - region.start_address);
 
@@ -784,7 +791,7 @@ kern_return_t mach_memory_entry_ownership(ipc_port_t entry_port, task_t owner, i
 };
 
 kern_return_t mach_memory_entry_purgable_control(ipc_port_t entry_port, vm_purgable_t control, int* state) {
-	dtape_stub_unsafe();
+	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t mach_memory_info(host_priv_t host, mach_zone_name_array_t* namesp, mach_msg_type_number_t* namesCntp, mach_zone_info_array_t* infop, mach_msg_type_number_t* infoCntp, mach_memory_info_array_t* memoryInfop, mach_msg_type_number_t* memoryInfoCntp) {
@@ -1024,7 +1031,7 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 };
 
 kern_return_t mach_vm_purgable_control(vm_map_t map, mach_vm_offset_t address, vm_purgable_t control, int* state) {
-	dtape_stub_unsafe();
+	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t mach_vm_read_list(vm_map_t map, mach_vm_read_entry_t data_list, natural_t count) {
