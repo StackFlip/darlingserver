@@ -664,6 +664,18 @@ int main(int argc, char** argv) {
 
 	mount_ok:
 		free(opts);
+
+		// xsim: AF_UNIX names are limited to 104 bytes, but guest paths expand
+		// below a long prefix. Expose this prefix at the short alias /v in the
+		// server-private mount namespace only ("/" is a slave mount here, so
+		// nothing propagates to the container). libxsim_kernel authenticates the
+		// alias by device and inode before using it; without it, unrepresentable
+		// names are rejected rather than truncated.
+		if (mkdir("/v", 0755) != 0 && errno != EEXIST) {
+			fprintf(stderr, "Warning: cannot create AF_UNIX prefix alias /v: %s\n", strerror(errno));
+		} else if (mount(prefix, "/v", NULL, MS_BIND, NULL) != 0) {
+			fprintf(stderr, "Warning: cannot bind AF_UNIX prefix alias /v: %s\n", strerror(errno));
+		}
 	} else {
 		std::string fromPath = LIBEXEC_PATH;
 		std::string toPath = prefix;
