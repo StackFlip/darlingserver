@@ -28,6 +28,7 @@
 #include <darlingserver/logging.hpp>
 
 #include <memory>
+#include <chrono>
 
 #include <unistd.h>
 
@@ -54,6 +55,7 @@ namespace DarlingServer {
         bool _requestShapeValid = false;
 		Address _replyAddress;
 		dserver_rpc_callhdr_t _header;
+        const std::chrono::steady_clock::time_point _diagnosticCreated = std::chrono::steady_clock::now();
 
 		static DarlingServer::Log rpcReplyLog;
 
@@ -66,6 +68,9 @@ namespace DarlingServer {
 		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
 
 		virtual Number number() const = 0;
+        // Diagnostic-only immutable metadata: never participates in call routing.
+        auto diagnosticCreated() const { return _diagnosticCreated; }
+        const dserver_rpc_callhdr_t& diagnosticHeader() const { return _header; }
 		std::shared_ptr<Thread> thread() const;
 
 		virtual void processCall() = 0;

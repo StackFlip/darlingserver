@@ -277,6 +277,33 @@ void DarlingServer::Thread::setPendingCall(std::shared_ptr<Call> newPendingCall)
 			_pendingInterrupts.push(newPendingCall);
 			return;
 		} else {
+            // Hold _rwlock throughout: neither call nor interrupt state may change.
+            const auto now = std::chrono::steady_clock::now();
+            threadLog.warning() << "pending-call-overwrite pid=" << _process->id()
+                << " darwin_pid=" << _process->nsid() << " tid=" << _tid
+                << " darwin_tid=" << _nstid << " lifetime=" << _eid
+                << " interrupt_active=" << !_interrupts.empty()
+                << " interrupt_depth=" << _interrupts.size()
+                << " interrupted_for_signal=" << _interruptedForSignal
+                << " pending_interrupts=" << _pendingInterrupts.size()
+                << " running=" << _running << " suspended=" << _suspended
+                << " dead=" << _dead << " terminating=" << _terminating
+                << " active_call=" << (_activeCall ? static_cast<int>(_activeCall->number()) : -1)
+                << threadLog.endLog;
+            const auto emit = [&](const char* role, const std::shared_ptr<Call>& call) {
+                const auto& header = call->diagnosticHeader();
+                threadLog.warning() << "pending-call-overwrite " << role
+                    << " number=" << static_cast<unsigned>(call->number())
+                    << " name=" << Call::callNumberToString(call->number())
+                    << " age_us=" << std::chrono::duration_cast<std::chrono::microseconds>(now - call->diagnosticCreated()).count()
+                    << " request_pid=" << header.pid << " request_tid=" << header.tid
+                    << " object=" << call.get() << threadLog.endLog;
+            };
+            emit("existing", _pendingCall);
+            emit("incoming", newPendingCall);
+            _recordReply("pending-call-overwrite");
+            _replyEvents.dump([&](const std::string& line){threadLog.warning()<<line<<threadLog.endLog;});
+            SavedReplyCapture::dumpUnowned([&](const std::string& line){threadLog.warning()<<line<<threadLog.endLog;});
 			throw std::runtime_error("Thread's pending call overwritten while active");
 		}
 	}
