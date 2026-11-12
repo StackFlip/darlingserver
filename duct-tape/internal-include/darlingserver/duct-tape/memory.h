@@ -26,6 +26,12 @@ typedef struct dtape_map_shared_entry {
 
 typedef RB_HEAD(dtape_map_shared_entry_head, dtape_map_shared_entry) dtape_map_shared_entry_head_t;
 
+typedef struct dtape_named_mapping {
+ struct dtape_named_mapping* next;
+ uint64_t address, size;
+ int maximum;
+} dtape_named_mapping_t;
+
 struct _vm_map {
 	uint32_t dtape_page_shift;
 	uint64_t max_offset;
@@ -33,6 +39,8 @@ struct _vm_map {
 	struct dtape_task* dtape_task;
 	dtape_map_shared_entry_head_t shared_entries;
 	dtape_mutex_t shared_entry_lock;
+ dtape_mutex_t named_vm_lock;
+ dtape_named_mapping_t* named_mappings;
 };
 
 typedef struct _vm_map dtape_map_t;

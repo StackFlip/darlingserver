@@ -356,6 +356,10 @@ struct DTapeHooks {
 		static_cast<DarlingServer::Process*>(task_context)->_dispose();
 	};
 
+	static int dtape_hook_task_linux_pid(void* task_context) {
+		return static_cast<DarlingServer::Process*>(task_context)->id();
+	};
+
 	static dtape_eternal_id_t dtape_hook_task_eternal_id(void* task_context) {
 		if (!task_context) {
 			return DarlingServer::EternalIDInvalid;
@@ -427,6 +431,7 @@ struct DTapeHooks {
 		.task_sync_memory = dtape_hook_task_sync_memory,
 		.task_context_dispose = dtape_hook_task_context_dispose,
 		.task_eternal_id = dtape_hook_task_eternal_id,
+		.task_linux_pid = dtape_hook_task_linux_pid,
 
 #if DSERVER_EXTENDED_DEBUG
 		.task_register_name = dtape_hook_task_register_name,
