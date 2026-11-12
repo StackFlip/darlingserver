@@ -54,7 +54,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			throw std::invalid_argument("Invalid call number");
 	}
 
-	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
+	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0 && header->number != dserver_callnum_main_image_commit && header->number != dserver_callnum_csops_status && header->number != dserver_callnum_filesystem_identity) {
 		// now let's lookup (and possibly create) the process and thread making this call
 		process = processRegistry().registerIfAbsent(header->pid, [&]() {
 			std::shared_ptr<Process> tmp = nullptr;
@@ -137,6 +137,27 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
                 auto member = threadRegistry().lookupEntryByNSID(header->tid);
                 if (member && (*member)->process() == process && header->pid == process->nsid()) thread = *member;
             }
+        }
+    }
+
+
+    bool filesystemShape = false;
+    if (header->number == dserver_callnum_filesystem_identity) {
+        auto actual = processRegistry().lookupEntryByID(requestMessage.pid());
+        if (actual) process = *actual;
+        if (process && header->pid == process->nsid()) {
+            auto member = threadRegistry().lookupEntryByNSID(header->tid);
+            if (member && (*member)->process() == process) thread = *member;
+        }
+        filesystemShape = requestMessage.data().size() == sizeof(dserver_rpc_call_filesystem_identity_t) &&
+            requestMessage.descriptors().size() == 1 &&
+            reinterpret_cast<dserver_rpc_call_filesystem_identity_t*>(header)->body.fd == 0;
+        if (!filesystemShape) {
+            auto saved = *header;
+            requestMessage.data().resize(sizeof(dserver_rpc_call_filesystem_identity_t), 0);
+            header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+            *header = saved;
+            reinterpret_cast<dserver_rpc_call_filesystem_identity_t*>(header)->body.fd = -1;
         }
     }
 
@@ -253,6 +274,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	#undef CALL_CASE
+    result->_filesystemCaller = process;
+    result->_filesystemShape = filesystemShape;
 
     result->_authenticatedProcess = process;
     result->_requestShapeValid = statusShape;
@@ -1443,4 +1466,29 @@ void DarlingServer::Call::WorkloopSyncIpc::processCall() {
  int result = dtape_workloop_sync_ipc_validate(task, _body.name, &state);
  dtape_task_release(task);
  _sendReply(0, -result, state);
+}
+
+#include <filesystem-identity.hpp>
+namespace { Xsim::FilesystemIdentity filesystemRegistry; }
+void DarlingServer::Call::FilesystemIdentity::processCall() {
+    uint64_t epoch=0; uint32_t low=0, high=0;
+    auto caller=_filesystemCaller.lock(); auto thread=_thread.lock();
+    bool admitted=_filesystemShape && caller && thread && thread->process()==caller &&
+        caller->id()>0 && caller->nsid()==_header.pid && !caller->isDead();
+    int fd=_body.fd; _body.fd=-1;
+    int error=filesystemRegistry.lookup(fd,admitted,_body.expected_epoch,epoch,low,high);
+    // This registry returns Linux errors; the RPC wire uses Darwin errno.
+    if(error==ESTALE)error=70;
+    else if(error==EOPNOTSUPP)error=45;
+    else if(error==EOVERFLOW)error=84;
+    else if(error==ENOTCONN)error=57;
+    else if(error==ECONNABORTED)error=53;
+    else if(error==ECONNRESET)error=54;
+    else if(error==ETIMEDOUT)error=60;
+    else if(error==EAGAIN)error=35;
+    else if(error==ENAMETOOLONG)error=63;
+    else if(error==ELOOP)error=62;
+    else if(error==ENOSYS)error=78;
+    else if(error==EMFILE)error=23;
+    _sendReply(-error,epoch,low,high);
 }

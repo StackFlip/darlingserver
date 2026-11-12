@@ -47,6 +47,8 @@ namespace DarlingServer {
 
 	protected:
 		std::weak_ptr<Thread> _thread;
+        std::weak_ptr<Process> _filesystemCaller;
+        bool _filesystemShape = false;
         std::weak_ptr<Process> _authenticatedProcess;
         bool _descriptorShapeValid = false;
         bool _requestShapeValid = false;

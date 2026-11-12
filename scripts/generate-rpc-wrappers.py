@@ -664,6 +664,7 @@ calls = [
 
  ('main_image_commit', [('image', '@fd'), ('offset', 'uint64_t'), ('size', 'uint64_t'), ('header', 'uint64_t')], [('epoch', 'uint64_t'), ('audit_pid', 'uint32_t'), ('audit_version', 'uint32_t'), ('closed', 'uint32_t')]),
  ('csops_status', [('pid', 'int32_t'), ('operation', 'uint32_t'), ('output', 'uint64_t'), ('usersize', 'uint64_t'), ('audit', 'uint64_t'), ('with_audit', 'bool')], []),
+ ('filesystem_identity', [('fd', '@fd'), ('expected_epoch', 'uint64_t')], [('epoch', 'uint64_t'), ('low', 'uint32_t'), ('high', 'uint32_t')]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
