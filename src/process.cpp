@@ -405,9 +405,9 @@ void DarlingServer::Process::unregisterKqchan(std::shared_ptr<Kqchan> kqchan) {
 	_kqchannels.erase(kqchan->_idForProcess());
 };
 
-void DarlingServer::Process::waitForChildAfterFork() {
-	// this function is always called within a microthread
-	dtape_semaphore_down_simple(_dtapeForkWaitSemaphore);
+bool DarlingServer::Process::waitForChildAfterFork() {
+	// An interrupted wait did not consume a child-arrival notification.
+	return dtape_semaphore_down_simple(_dtapeForkWaitSemaphore);
 };
 
 void DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {

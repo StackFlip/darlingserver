@@ -699,7 +699,9 @@ void DarlingServer::Call::ForkWaitForChild::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			process->waitForChildAfterFork();
+			if (!process->waitForChildAfterFork()) {
+				code = -EINTR;
+			}
 		} else {
 			code = -ESRCH;
 		}
