@@ -1251,6 +1251,7 @@ kern_return_t thread_depress_abort_from_user(thread_t thread) {
 };
 
 kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_t thread_info_out, mach_msg_type_number_t* thread_info_count) {
+	if (!xthread || !thread_info_out || !thread_info_count) return KERN_INVALID_ARGUMENT;
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 
 	switch (flavor) {
@@ -1334,8 +1335,29 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			return KERN_SUCCESS;
 		};
 
-		default:
-			dtape_stub_unsafe("Unimplemented flavor");
+        case THREAD_SCHED_FIFO_INFO:
+            /* XNU rejects FIFO even when the buffer is large enough. */
+            if (*thread_info_count < POLICY_FIFO_INFO_COUNT) return KERN_INVALID_ARGUMENT;
+            return KERN_INVALID_POLICY;
+        case THREAD_SCHED_TIMESHARE_INFO:
+            if (*thread_info_count < POLICY_TIMESHARE_INFO_COUNT) return KERN_INVALID_ARGUMENT;
+            /* No Darwin priority/scheduler accounting backend is installed. */
+            dtape_log_warning("thread_info flavor=%d has no scheduling backend", flavor);
+            return KERN_NOT_SUPPORTED;
+        case THREAD_SCHED_RR_INFO:
+            if (*thread_info_count < POLICY_RR_INFO_COUNT) return KERN_INVALID_ARGUMENT;
+            dtape_log_warning("thread_info flavor=%d has no scheduling backend", flavor);
+            return KERN_NOT_SUPPORTED;
+        case THREAD_EXTENDED_INFO:
+            if (*thread_info_count < THREAD_EXTENDED_INFO_COUNT) return KERN_INVALID_ARGUMENT;
+            /* Do not expand BASIC_INFO's legacy zero accounting into more invented fields. */
+            dtape_log_warning("thread_info flavor=%d has no extended accounting backend", flavor);
+            return KERN_NOT_SUPPORTED;
+        case 6: /* THREAD_DEBUG_INFO_INTERNAL, unsupported by release XNU. */
+            return KERN_NOT_SUPPORTED;
+        default:
+            dtape_log_warning("thread_info unknown flavor=%d", flavor);
+            return KERN_INVALID_ARGUMENT;
 	}
 };
 
@@ -1345,7 +1367,79 @@ kern_return_t thread_policy(thread_t thread, policy_t policy, policy_base_t base
 };
 
 kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
-	dtape_stub_unsafe();
+    kern_return_t result = KERN_INVALID_ARGUMENT;
+    if (!thread || !policy_info || !count || !get_default) goto done;
+    thread_mtx_lock(thread);
+    if (!thread->active) {
+        result = KERN_TERMINATED;
+        goto unlock;
+    }
+    /* XNU thread_policy.c:1283-1582. The setter here does not retain
+     * policy state, so current-state queries require an absent backend.
+     * Only explicit, scheduler-independent XNU defaults are supplied. */
+    switch (flavor) {
+    case THREAD_EXTENDED_POLICY:
+        if (!*get_default) { result = KERN_NOT_SUPPORTED; break; }
+        /* XNU deliberately succeeds without a write for short counts. */
+        if (*count >= THREAD_EXTENDED_POLICY_COUNT)
+            ((thread_extended_policy_t)policy_info)->timeshare = TRUE;
+        result = KERN_SUCCESS;
+        break;
+    case THREAD_PRECEDENCE_POLICY:
+        if (*count < THREAD_PRECEDENCE_POLICY_COUNT) break;
+        if (!*get_default) { result = KERN_NOT_SUPPORTED; break; }
+        ((thread_precedence_policy_t)policy_info)->importance = 0;
+        result = KERN_SUCCESS;
+        break;
+    case THREAD_QOS_POLICY:
+        if (*count < THREAD_QOS_POLICY_COUNT) break;
+        if (!*get_default) { result = KERN_NOT_SUPPORTED; break; }
+        ((thread_qos_policy_t)policy_info)->qos_tier = THREAD_QOS_UNSPECIFIED;
+        ((thread_qos_policy_t)policy_info)->tier_importance = 0;
+        result = KERN_SUCCESS;
+        break;
+    case THREAD_LATENCY_QOS_POLICY:
+        if (*count < THREAD_LATENCY_QOS_POLICY_COUNT) break;
+        if (!*get_default) { result = KERN_NOT_SUPPORTED; break; }
+        ((thread_latency_qos_policy_t)policy_info)->thread_latency_qos_tier = LATENCY_QOS_TIER_UNSPECIFIED;
+        result = KERN_SUCCESS;
+        break;
+    case THREAD_THROUGHPUT_QOS_POLICY:
+        if (*count < THREAD_THROUGHPUT_QOS_POLICY_COUNT) break;
+        if (!*get_default) { result = KERN_NOT_SUPPORTED; break; }
+        ((thread_throughput_qos_policy_t)policy_info)->thread_throughput_qos_tier = THROUGHPUT_QOS_TIER_UNSPECIFIED;
+        result = KERN_SUCCESS;
+        break;
+    case THREAD_TIME_CONSTRAINT_POLICY:
+        if (*count < THREAD_TIME_CONSTRAINT_POLICY_COUNT) break;
+        /* Even defaults depend on XNU scheduler tunables we do not have. */
+        result = KERN_NOT_SUPPORTED;
+        break;
+    case THREAD_AFFINITY_POLICY:
+        /* Like XNU without affinity support, reject before count checks. */
+        result = KERN_NOT_SUPPORTED;
+        break;
+    case THREAD_POLICY_STATE:
+        if (*count < THREAD_POLICY_STATE_COUNT) break;
+        /* No trusted privilege/policy-state backend. */
+        result = KERN_NOT_SUPPORTED;
+        break;
+    case 10: /* XNU THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY (newer ABI). */
+        if (*count < 5) break;
+        result = KERN_NOT_SUPPORTED;
+        break;
+    case 11: /* XNU THREAD_REQUESTED_STATE_POLICY (seven integer fields). */
+        if (*count < 7) break;
+        result = KERN_NOT_SUPPORTED;
+        break;
+    default:
+        break;
+    }
+unlock:
+    thread_mtx_unlock(thread);
+done:
+    dtape_log_warning("thread_policy_get flavor=%d result=%d count=%u get_default=%d", flavor, result, count ? *count : 0, get_default ? *get_default : -1);
+    return result;
 };
 
 kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t count) {
