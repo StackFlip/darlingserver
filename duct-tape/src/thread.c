@@ -49,6 +49,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 		return NULL;
 	}
 
+	libsimple_lock_init(&thread->wait_publication_lock);
 	thread->context = context;
 	thread->mach_aux_context = NULL;
 	thread->processing_signal = false;
@@ -163,8 +164,9 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 };
 
 void dtape_thread_entering(dtape_thread_t* thread) {
-	// if the thread is entering, it cannot be waiting
-	thread->xnu_thread.state &= ~(TH_WAIT | TH_UNINT);
+	/* Entry also runs when resuming a parked microthread. Only a real
+	 * wake may clear TH_WAIT; otherwise the wait gate consumes the
+	 * still-pending THREAD_WAITING result as if it were complete. */
 	thread->xnu_thread.state |= TH_RUN;
 	thread->xnu_thread.block_hint = kThreadWaitNone;
 };
@@ -471,6 +473,22 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	thread_unlock(&thread->xnu_thread);
 };
 
+void dtape_thread_abort_wait(dtape_thread_t* thread) {
+	/* XNU thread_terminate_internal (osfmk/kern/thread_act.c:253-288)
+	 * aborts a started thread's wait with THREAD_INTERRUPTED. A
+	 * duct-taped waiter parked in thread_block_parameter() must be
+	 * unblocked the same way so it unwinds and observes termination
+	 * instead of staying parked on its semaphore. No-op when the thread
+	 * holds no registered wait. */
+	thread_lock(&thread->xnu_thread);
+	if (thread->xnu_thread.state & TH_WAIT) {
+		thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
+		thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
+		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
+	}
+	thread_unlock(&thread->xnu_thread);
+};
+
 thread_t current_thread(void) {
 	dtape_thread_t* thread = dtape_hooks->current_thread();
 	return thread ? &thread->xnu_thread : NULL;
@@ -505,9 +523,11 @@ static void thread_continuation_callback(void* context) {
 	parameter = thread->xnu_thread.parameter;
 	thread->xnu_thread.parameter = NULL;
 
-	wait_result = thread->xnu_thread.wait_result;
 	thread_unlock(&thread->xnu_thread);
 
+	/* A scheduler resume is not necessarily an XNU wake. The callback
+	 * must use the same wait gate as a stack-preserving block. */
+	wait_result = thread_block_parameter(NULL, NULL);
 	continuation(parameter, wait_result);
 
 	thread_terminate_self();
@@ -521,15 +541,19 @@ wait_result_t thread_block_parameter(thread_continue_t continuation, void* param
 	thread->xnu_thread.continuation = continuation;
 	thread->xnu_thread.parameter = parameter;
 
-	bool waiting = thread->xnu_thread.state & TH_WAIT;
-
-	thread_unlock(&thread->xnu_thread);
-
-	if (waiting) {
-		dtape_hooks->thread_suspend(thread->context, continuation ? thread_continuation_callback : NULL, thread, NULL);
+	/* Interrupt delivery and deferred scheduling can resume a microthread
+	 * without completing its registered XNU wait. Keep the wait and its
+	 * deadline intact until a real wake clears TH_WAIT. XNU's scheduler
+	 * enforces this before returning from thread_block_reason(). */
+	while (thread->xnu_thread.state & TH_WAIT) {
+		/* Publish each park under the same lock used by thread_unblock,
+		 * including a second park after an unrelated scheduler resume. */
+		libsimple_lock_lock(&thread->wait_publication_lock);
+		thread_unlock(&thread->xnu_thread);
+		dtape_hooks->thread_suspend(thread->context, continuation ? thread_continuation_callback : NULL, thread, &thread->wait_publication_lock);
+		thread_lock(&thread->xnu_thread);
 	}
 
-	thread_lock(&thread->xnu_thread);
 	wait_result_t wait_result = thread->xnu_thread.wait_result;
 	thread_unlock(&thread->xnu_thread);
 
@@ -550,7 +574,22 @@ wait_result_t thread_block(thread_continue_t continuation) {
 boolean_t thread_unblock(thread_t xthread, wait_result_t wresult) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	thread->xnu_thread.wait_result = wresult;
+
+	/* Preserve the pinned XNU thread_unblock wait lifecycle under the
+	 * caller's thread lock. A successful wake must cancel its finite
+	 * deadline before this thread can start another, infinite wait. */
+	if (xthread->wait_timer_is_set) {
+		if (timer_call_cancel(&xthread->wait_timer)) {
+			xthread->wait_timer_active--;
+		}
+		xthread->wait_timer_is_set = FALSE;
+	}
+	xthread->state = (xthread->state | TH_RUN) &
+	    ~(TH_WAIT | TH_UNINT | TH_WAIT_REPORT);
+
+	libsimple_lock_lock(&thread->wait_publication_lock);
 	dtape_hooks->thread_resume(thread->context);
+	libsimple_lock_unlock(&thread->wait_publication_lock);
 	return TRUE;
 };
 
@@ -1366,7 +1405,22 @@ void thread_hold(thread_t xthread) {
 void thread_release(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	dtape_log_debug("sigexc: thread_release(%p)\n", xthread);
-	xthread->suspend_count--;
+	if (xthread->suspend_count > 0) {
+		xthread->suspend_count--;
+	}
+	/* XNU wakes a released thread from its suspension park only
+	 * (osfmk/kern/thread_act.c:396-414); a suspended thread is never
+	 * simultaneously in a semaphore wait there. A duct-taped microthread
+	 * reuses one park for both, so if the thread is still inside a
+	 * registered wait, that wait was aborted by the suspension and must
+	 * end interrupted; otherwise the stale THREAD_WAITING (-1) published
+	 * at registration would reach a wait-result conversion. */
+	thread_lock(&thread->xnu_thread);
+	if (xthread->state & TH_WAIT) {
+		xthread->wait_result = THREAD_INTERRUPTED;
+		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
+	}
+	thread_unlock(&thread->xnu_thread);
 	dtape_hooks->thread_resume(thread->context);
 };
 

@@ -58,6 +58,16 @@ dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore)
 			return dtape_semaphore_wait_result_ok;
 		case KERN_ABORTED:
 			return dtape_semaphore_wait_result_interrupted;
+		case KERN_TERMINATED:
+			// The semaphore was destroyed under the waiter (XNU semaphore_destroy_internal
+			// wakes it with THREAD_RESTART). Report the destruction truthfully and
+			// distinctly from an abort; callers that only need "the wait ended" use
+			// dtape_semaphore_down_simple().
+			return dtape_semaphore_wait_result_terminated;
+		case KERN_OPERATION_TIMED_OUT:
+			// No internal waiter arms a deadline today; if one ever does, the
+			// timeout is reported instead of being masked as an error.
+			return dtape_semaphore_wait_result_timed_out;
 		default:
 			return dtape_semaphore_wait_result_error;
 	}
@@ -68,6 +78,9 @@ bool dtape_semaphore_down_simple(dtape_semaphore_t* semaphore) {
 		case dtape_semaphore_wait_result_ok:
 			return true;
 		case dtape_semaphore_wait_result_interrupted:
+		case dtape_semaphore_wait_result_terminated:
+			// An aborted wait ends without the count; a destroyed semaphore can
+			// never be waited on again. Both mean the waiter must unwind.
 			return false;
 		default:
 			panic("Failed to lower up-count of duct-taped XNU semaphore");

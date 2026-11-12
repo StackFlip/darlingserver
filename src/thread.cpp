@@ -555,11 +555,11 @@ doneWorking:
 		_terminating = true;
 		canRelease = true;
 	}
-	if (_terminating && !_dead) {
+	bool notifyDeadAfterUnlock = _terminating && !_dead;
+	if (notifyDeadAfterUnlock) {
 		// this will not destroy our thread immediately;
 		// the worker thread invoker still holds a reference on us
 		_rwlock.unlock();
-		notifyDead();
 	} else {
 		// if we have any pending interrupts, schedule them to be processed now
 		// (we've just finished or suspended a call, so now's the time to handle interrupts)
@@ -579,6 +579,11 @@ doneWorking:
 	if (unlockMeWhenSuspending) {
 		libsimple_lock_unlock(unlockMeWhenSuspending);
 		unlockMeWhenSuspending = nullptr;
+	}
+	/* A waker can hold the XNU thread lock while awaiting the handed-off
+	 * publication lock. Release that lock before death takes the XNU lock. */
+	if (notifyDeadAfterUnlock) {
+		notifyDead();
 	}
 	_runningCondvar.notify_all();
 	if (canRelease) {
@@ -677,7 +682,20 @@ void DarlingServer::Thread::terminate() {
 			notifyDead();
 		} else {
 			// otherwise, if it IS running, once it returns to the microthread "top" and sees `_terminating = true`, it'll unregister itself
+			//
+			// if it is currently parked in a duct-taped wait, XNU
+			// thread_terminate_internal (osfmk/kern/thread_act.c:260-266)
+			// aborts that wait with THREAD_INTERRUPTED; do the same and
+			// resume the microthread so it can unwind to the "top" and
+			// observe `_terminating` instead of staying parked (or being
+			// resumed later without a published wait result).
+			bool parkedInWait = _suspended && _dtapeThread;
 			_rwlock.unlock();
+
+			if (parkedInWait) {
+				dtape_thread_abort_wait(_dtapeThread);
+				resume();
+			}
 		}
 	}
 };

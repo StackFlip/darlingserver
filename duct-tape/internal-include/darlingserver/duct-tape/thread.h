@@ -68,6 +68,9 @@ struct dtape_thread {
 	const char* uu_wmesg;
 
 	struct thread xnu_thread;
+
+	/* Publish a wait atomically with the server microthread suspension. */
+	libsimple_lock_t wait_publication_lock;
 };
 
 __attribute__((always_inline))
