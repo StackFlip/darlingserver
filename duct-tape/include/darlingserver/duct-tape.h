@@ -52,6 +52,13 @@ typedef void (*dtape_kqchan_mach_port_notification_callback_f)(void* context);
  * An @p nsid value of `0` indicates the task being created is the kernel task.
  */
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
+struct dtape_watchports;
+int dtape_watchports_prepare(dtape_task_t*, const uint32_t*, uint32_t, struct dtape_watchports**);
+void dtape_watchports_release(struct dtape_watchports*);
+int dtape_watchports_attach(dtape_task_t*, dtape_thread_t*, struct dtape_watchports*);
+void dtape_watchports_transfer(dtape_task_t*, dtape_task_t*, dtape_thread_t*);
+uint32_t dtape_watchports_count(dtape_task_t*);
+bool dtape_watchports_has(dtape_task_t*);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);

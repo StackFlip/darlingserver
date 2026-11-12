@@ -99,7 +99,8 @@
 
 #include <string.h>
 
-static TUNABLE(bool, prioritize_launch, "prioritize_launch", true);
+/* This backend deliberately implements the prioritize_launch=0 contract. */
+static const bool prioritize_launch = false;
 TUNABLE_WRITEABLE(int, ipc_portbt, "ipc_portbt", false);
 
 LCK_SPIN_DECLARE_ATTR(ipc_port_multiple_lock_data, &ipc_lck_grp, &ipc_lck_attr);

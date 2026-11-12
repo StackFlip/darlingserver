@@ -1189,3 +1189,122 @@ void DarlingServer::Call::DebugListMessages::processCall() {
 };
 
 DSERVER_CLASS_SOURCE_DEFS;
+
+// Narrow ordinary-spawn contract. The token identifies a transaction; it is
+// never authority by itself. Call::create verifies SCM_CREDENTIALS against
+// Process::id(), and this call also excludes a forged cross-process tid.
+void DarlingServer::Call::Watchports::processCall() {
+ int code = -3;
+ uint64_t value = 0;
+ auto thread = _thread.lock();
+ auto process = thread ? thread->process() : nullptr;
+ if (!process || process->nsid() != _header.pid) {
+  _sendReply(-1, 0); return;
+ }
+ if (_body.operation == 1) {
+  uint32_t names[128];
+  if (!_body.count || _body.count > 128) { _sendReply(-22, 0); return; }
+  dtape_task_t* generation = nullptr;
+  {
+   std::shared_lock lock(process->_rwlock);
+   if (!process->_dead && !process->_pendingReplacement && process->_dtapeTask) {
+    generation = process->_dtapeTask;
+    dtape_task_retain(generation);
+   }
+  }
+  if (!generation) { _sendReply(-3, 0); return; }
+  // readMemory takes _rwlock internally. Recheck the retained task generation
+  // after this unlocked user-memory access, before interpreting any name.
+  bool copied = process->readMemory(_body.names, names, _body.count * sizeof(uint32_t));
+  {
+   std::unique_lock lock(process->_rwlock);
+   if (!copied) code = -14;
+   else if (process->_dead || process->_pendingReplacement || process->_dtapeTask != generation) code = -3;
+   else {
+    static std::atomic<uint64_t> nextToken{0};
+    Process::WatchTransaction transaction;
+    code = dtape_watchports_prepare(generation, names, _body.count, &transaction.ports);
+    if (!code) {
+     value = ++nextToken;
+     transaction.parentTask = generation;
+     dtape_task_retain(generation);
+     transaction.bornAfter = Process::_watchBirthCounter.load();
+     if (!value) { process->_releaseWatchTransaction(transaction); code = -12; }
+     else try {
+      if (!process->_watchTransactions.emplace(value, transaction).second) {
+       process->_releaseWatchTransaction(transaction); code = -12;
+      }
+     } catch (const std::bad_alloc&) {
+      process->_releaseWatchTransaction(transaction); code = -12;
+     }
+    }
+   }
+  }
+  dtape_task_release(generation);
+ } else if (_body.operation == 2) {
+  auto found = processRegistry().lookupEntryByNSID(_body.child_pid);
+  auto child = found ? *found : nullptr;
+  if (!child || child == process || child->parentProcess() != process) {
+   _sendReply(-1, 0); return;
+  }
+  std::unique_lock parentLock(process->_rwlock);
+  std::shared_lock childLock(child->_rwlock);
+  auto it = process->_watchTransactions.find(_body.token);
+  if (it == process->_watchTransactions.end()) code = -22;
+  else if (process->_dead || process->_pendingReplacement || child->_dead || !child->_dtapeTask ||
+           child->_watchBirthSequence <= it->second.bornAfter ||
+           child->_pendingSpawnWatches || dtape_watchports_has(child->_dtapeTask) ||
+           it->second.parentTask != process->_dtapeTask ||
+           it->second.childTask || child->_pendingReplacement) code = -1;
+  else {
+   it->second.child = child;
+   it->second.childTask = child->_dtapeTask;
+   dtape_task_retain(it->second.childTask);
+   code = 0;
+  }
+ } else if (_body.operation == 3) {
+  auto parent = process->parentProcess();
+  if (!parent || thread->nsid() != process->nsid()) { _sendReply(-1, 0); return; }
+  std::unique_lock parentLock(parent->_rwlock);
+  std::unique_lock childLock(process->_rwlock);
+  auto it = parent->_watchTransactions.find(_body.token);
+  if (it == parent->_watchTransactions.end()) code = -22;
+  else if (!it->second.childTask) code = -35; // bind has not arrived; do not consume
+  else if (parent->_dead || parent->_pendingReplacement || process->_dead ||
+           !process->_dtapeTask || dtape_watchports_has(process->_dtapeTask) ||
+           it->second.parentTask != parent->_dtapeTask ||
+           it->second.child.lock() != process ||
+           it->second.childTask != process->_dtapeTask ||
+           process->_pendingReplacement) code = -1;
+  else {
+   if (process->_pendingSpawnWatches) code = -22;
+   else {
+    // All allocations and authentication finish before the exec error pipe
+    // closes. Port linkage changes only at successful exec check-in.
+    process->_pendingSpawnWatches = it->second.ports;
+    it->second.ports = nullptr;
+    code = 0;
+   }
+   parent->_releaseWatchTransaction(it->second);
+   parent->_watchTransactions.erase(it);
+  }
+ } else if (_body.operation == 4) {
+  std::unique_lock lock(process->_rwlock);
+  auto it = process->_watchTransactions.find(_body.token);
+  if (it == process->_watchTransactions.end()) code = -22;
+  else if (it->second.parentTask != process->_dtapeTask) code = -1;
+  else {
+   process->_releaseWatchTransaction(it->second);
+   process->_watchTransactions.erase(it);
+   code = 0;
+  }
+ } else if (_body.operation == 5) {
+  std::shared_lock lock(process->_rwlock);
+  if (!process->_dead && process->_dtapeTask) {
+   value = (uint64_t(process->_watchTransactions.size()) << 32) |
+           dtape_watchports_count(process->_dtapeTask);
+   code = 0;
+  }
+ } else code = -22;
+ _sendReply(code, value);
+}

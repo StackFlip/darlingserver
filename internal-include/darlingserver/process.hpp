@@ -22,6 +22,7 @@
 
 #include <sys/types.h>
 #include <memory>
+#include <atomic>
 #include <vector>
 #include <mutex>
 #include <shared_mutex>
@@ -105,6 +106,20 @@ namespace DarlingServer {
 		bool _dead = false;
 		std::shared_ptr<Process> _selfReference = nullptr;
 		std::vector<uint32_t> _groups;
+
+  static std::atomic<uint64_t> _watchBirthCounter;
+  uint64_t _watchBirthSequence = ++_watchBirthCounter;
+  dtape_watchports* _pendingSpawnWatches = nullptr;
+  struct WatchTransaction {
+   uint64_t bornAfter = 0;
+   dtape_watchports* ports = nullptr;
+   dtape_task_t* parentTask = nullptr;
+   dtape_task_t* childTask = nullptr;
+   std::weak_ptr<Process> child;
+  };
+  std::unordered_map<uint64_t, WatchTransaction> _watchTransactions;
+  void _clearWatchTransactions(); // caller holds _rwlock; kernel context required
+  void _releaseWatchTransaction(WatchTransaction& transaction);
 
 #if DSERVER_EXTENDED_DEBUG
 		std::unordered_map<uint32_t, uintptr_t> _registeredNames;

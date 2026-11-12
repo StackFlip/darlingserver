@@ -30,6 +30,7 @@
 #include <sys/mman.h>
 
 static DarlingServer::Log processLog("process");
+std::atomic<uint64_t> DarlingServer::Process::_watchBirthCounter{0};
 
 DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int pipe):
 	_pid(id),
@@ -317,6 +318,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
 		// update the process architecture
 		_architecture = architecture;
 
+		_clearWatchTransactions();
+
 		// replace the old task with a new task that inherits from it
 		auto oldTask = _dtapeTask;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
@@ -326,6 +329,15 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
 		auto oldThread = mainThread->_dtapeThread;
 		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
 		mainThread->_dtapeThread = newThread;
+		dtape_watchports_transfer(oldTask, newTask, newThread);
+  if (_pendingSpawnWatches) {
+   // This is the actual exec replacement main thread. Preparation reserved
+   // storage before fork; the remaining valid inactive ports are skipped.
+   if (dtape_watchports_attach(newTask, newThread, _pendingSpawnWatches))
+    throw std::runtime_error("Cannot install authenticated spawn watchports");
+   dtape_watchports_release(_pendingSpawnWatches);
+   _pendingSpawnWatches = nullptr;
+  }
 
 		// destroy the main thread's old S2C semaphores
 		dtape_semaphore_destroy(mainThread->_s2cPerformSempahore);
@@ -744,6 +756,9 @@ void DarlingServer::Process::notifyDead() {
 		{
 			std::unique_lock lock(self->_rwlock);
 			forkWaitSemaphore = self->_dtapeForkWaitSemaphore;
+			self->_clearWatchTransactions();
+   dtape_watchports_release(self->_pendingSpawnWatches);
+   self->_pendingSpawnWatches = nullptr;
 			task = self->_dtapeTask;
 			self->_dtapeForkWaitSemaphore = nullptr;
 			self->_dtapeTask = nullptr;
@@ -751,6 +766,18 @@ void DarlingServer::Process::notifyDead() {
 		if (forkWaitSemaphore) {
 			dtape_semaphore_destroy(forkWaitSemaphore);
 		}
+
+  // A dead child cannot claim a pending transfer. Release its parent's
+  // retained set even if the parent never returns to the spawn wrapper.
+  if (auto parent = self->_parentProcess.lock()) {
+   std::unique_lock parentLock(parent->_rwlock);
+   for (auto it = parent->_watchTransactions.begin(); it != parent->_watchTransactions.end();) {
+    if (it->second.child.lock() == self) {
+     parent->_releaseWatchTransaction(it->second);
+     it = parent->_watchTransactions.erase(it);
+    } else ++it;
+   }
+  }
 		// IPC/task locks need a duct-taped kernel microthread context.
 		dtape_task_dying(task);
 		dtape_task_release(task);
@@ -777,3 +804,14 @@ void DarlingServer::Process::setGroups(const std::vector<uint32_t>& groups) {
 	std::unique_lock lock(_rwlock);
 	_groups = groups;
 };
+void DarlingServer::Process::_releaseWatchTransaction(WatchTransaction& value) {
+ dtape_watchports_release(value.ports);
+ if (value.parentTask) dtape_task_release(value.parentTask);
+ if (value.childTask) dtape_task_release(value.childTask);
+ value = {};
+}
+void DarlingServer::Process::_clearWatchTransactions() {
+ for (auto& [token, value] : _watchTransactions) _releaseWatchTransaction(value);
+ _watchTransactions.clear();
+}
+

@@ -643,6 +643,12 @@ calls = [
 		('message_count', 'uint64_t'),
 		('fd', '@fd'),
 	], UNMANAGED_CALL),
+ # Appended: preserve every existing call number. Results are Darwin errno.
+ ('watchports', [
+  ('operation', 'uint32_t'), ('token', 'uint64_t'),
+  ('names', 'const uint32_t*', 'uint64_t'), ('count', 'uint32_t'),
+  ('child_pid', 'int32_t'),
+ ], [('value', 'uint64_t')]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
