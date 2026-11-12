@@ -53,6 +53,8 @@
 #include <kern/clock.h>
 #include <ipc/ipc_port.h>
 #include <ipc/ipc_space.h>
+#include <darlingserver/duct-tape/thread.h>
+#include <darlingserver/duct-tape/log.h>
 #include <kern/host.h>
 #include <kern/waitq.h>
 #include <kern/zalloc.h>
@@ -107,7 +109,7 @@ semaphore_signal_internal(
 
 kern_return_t
 semaphore_convert_wait_result(
-	int                             wait_result);
+	int wait_result, semaphore_t semaphore, const char* site);
 
 void
 semaphore_wait_continue(void *arg __unused, wait_result_t wr);
@@ -616,7 +618,7 @@ semaphore_signal_all_trap(
  *	appropriate result.
  */
 kern_return_t
-semaphore_convert_wait_result(int wait_result)
+semaphore_convert_wait_result(int wait_result, semaphore_t semaphore, const char* site)
 {
 	switch (wait_result) {
 	case THREAD_AWAKENED:
@@ -632,6 +634,15 @@ semaphore_convert_wait_result(int wait_result)
 		return KERN_TERMINATED;
 
 	default:
+		/* The caller holds a live reference on this semaphore at every
+		 * conversion site; the pointer itself is printed, never its
+		 * contents. XNU (osfmk/kern/sync_sema.c:604-624) maps only
+		 * 0..3 and panics otherwise; record the offending value and
+		 * site so the producer can be identified, then keep the panic
+		 * because an unexplained wait result is a real invariant
+		 * failure. */
+		dtape_log_error("XSIM_SEMAPHORE_WAIT_RESULT_V90 raw=%d site=%s semaphore=%p waiter=%p\n",
+		    wait_result, site, semaphore, current_thread());
 		panic("semaphore_block\n");
 		return KERN_FAILURE;
 	}
@@ -657,7 +668,7 @@ semaphore_wait_continue(void *arg __unused, wait_result_t wr)
 
 	assert(self->handoff_thread == THREAD_NULL);
 	assert(caller_cont != (void (*)(kern_return_t))0);
-	(*caller_cont)(semaphore_convert_wait_result(wr));
+	(*caller_cont)(semaphore_convert_wait_result(wr, self->sth_waitsemaphore, "continuation"));
 }
 
 /*
@@ -748,7 +759,7 @@ semaphore_wait_internal(
 			 */
 			assert(self->handoff_thread == THREAD_NULL);
 			clear_wait(self, THREAD_INTERRUPTED);
-			kr = semaphore_convert_wait_result(self->wait_result);
+			kr = semaphore_convert_wait_result(self->wait_result, wait_semaphore, "signal-semaphore-died");
 			if (kr == KERN_ABORTED) {
 				kr = KERN_TERMINATED;
 			}
@@ -788,7 +799,7 @@ semaphore_wait_internal(
 	}
 
 	assert(self->handoff_thread == THREAD_NULL);
-	return semaphore_convert_wait_result(wait_result);
+	return semaphore_convert_wait_result(wait_result, wait_semaphore, "blocking-handoff");
 }
 
 
