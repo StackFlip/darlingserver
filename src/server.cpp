@@ -40,6 +40,8 @@
 
 #include <darlingserver/logging.hpp>
 
+#include "remap_linux.hpp"
+
 static DarlingServer::Server* sharedInstancePointer = nullptr;
 
 struct DTapeHooks {
@@ -308,6 +310,32 @@ struct DTapeHooks {
 		return true;
 	};
 
+	static int dtape_hook_task_remap_info(void* context, uintptr_t address,
+            dtape_memory_region_info_t* region, int* maximum, int* inheritance) {
+        if (!dtape_hook_task_get_memory_region_info(context, address, region)) return 1;
+        auto process = static_cast<DarlingServer::Process*>(context);
+        std::ifstream stream("/proc/" + std::to_string(process->id()) + "/smaps");
+        return xsim_remap_smaps(stream, address, *maximum, *inheritance) ? 0 : 46;
+    }
+    static int dtape_hook_task_remap_file(void* context, int fd, size_t pages,
+            int protection, uintptr_t address, size_t offset, int flags,
+            int copy, int inheritance, uintptr_t* result) {
+        try {
+            if (copy && inheritance != 0) protection |= 0x20000000;
+            if (inheritance == 2) protection |= 0x40000000;
+            *result = static_cast<DarlingServer::Process*>(context)->mapFile(fd, pages,
+                protection, address, offset, flags & dtape_memory_flag_fixed,
+                flags & dtape_memory_flag_overwrite);
+            if ((flags & dtape_memory_flag_fixed) && *result != address) {
+                static_cast<DarlingServer::Process*>(context)->freePages(*result, pages);
+                return 3;
+            }
+            return 0;
+        } catch (const std::system_error& error) {
+            return xsim_remap_errno(error.code().value());
+        }
+    }
+
 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
 		try {
 			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
@@ -435,6 +463,8 @@ struct DTapeHooks {
 		.task_context_dispose = dtape_hook_task_context_dispose,
 		.task_eternal_id = dtape_hook_task_eternal_id,
 		.task_linux_pid = dtape_hook_task_linux_pid,
+        .task_remap_info = dtape_hook_task_remap_info,
+        .task_remap_file = dtape_hook_task_remap_file,
 
 #if DSERVER_EXTENDED_DEBUG
 		.task_register_name = dtape_hook_task_register_name,

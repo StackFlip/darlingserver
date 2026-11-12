@@ -1189,231 +1189,24 @@ out:
 	return kr;
 };
 
-static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t size, mach_vm_offset_t mask, int flags, vm_map_t src_map, mach_vm_offset_t memory_address, vm_prot_t* cur_protection, vm_prot_t* max_protection, vm_inherit_t inheritance) {
-	kern_return_t kr = KERN_SUCCESS;
-	int memfd = -1;
-	void* mapped_addr = NULL;
-	dtape_memory_region_info_t region_info;
-	int prot = 0;
-	vm_map_address_t target_addr = 0;
-	vm_prot_t vm_prot = VM_PROT_NONE;
-	dtape_map_shared_descriptor_t* descriptor = NULL;
-	dtape_map_shared_entry_t* src_shared_entry = NULL;
-	dtape_map_shared_entry_t* target_shared_entry = NULL;
-	dtape_map_shared_entry_t* src_existing_entries[8];
-	size_t src_existing_entry_count = 0;
-
-	uintptr_t end_memaddr = mach_vm_round_page(memory_address + size);
-	uintptr_t start_memaddr = mach_vm_trunc_page(memory_address);
-	size_t map_size = end_memaddr - start_memaddr;
-
-	if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, memory_address, &region_info)) {
-		kr = KERN_FAILURE;
-		goto out;
-	}
-
-	if (region_info.protection & dtape_memory_protection_read) {
-		prot |= PROT_READ;
-		vm_prot |= VM_PROT_READ;
-	}
-	if (region_info.protection & dtape_memory_protection_write) {
-		prot |= PROT_WRITE;
-		vm_prot |= VM_PROT_WRITE;
-	}
-	if (region_info.protection & dtape_memory_protection_execute) {
-		prot |= PROT_EXEC;
-		vm_prot |= VM_PROT_EXECUTE;
-	}
-
-	dtape_mutex_lock(&src_map->shared_entry_lock);
-
-	src_existing_entry_count = dtape_map_find_shared_entries_locked(src_map, start_memaddr, map_size, src_existing_entries, sizeof(src_existing_entries) / sizeof(*src_existing_entries));
-
-	if (src_existing_entry_count == 1 && src_existing_entries[0]->address == start_memaddr && src_existing_entries[0]->size >= map_size) {
-		// special case for what LLDB does with dyld info
-		dtape_map_shared_descriptor_retain(src_existing_entries[0]->descriptor);
-		descriptor = src_existing_entries[0]->descriptor;
-		dtape_mutex_unlock(&src_map->shared_entry_lock);
-		goto src_setup_done;
-	} else if (src_existing_entry_count != 0) {
-		// TODO: handle this case gracefully
-		dtape_stub_unsafe("Cannot complexly remap existing shared regions yet");
-	}
-
-	dtape_mutex_unlock(&src_map->shared_entry_lock);
-
-	memfd = memfd_create("darling-remapped", MFD_CLOEXEC);
-	if (memfd < 0) {
-		kr = KERN_RESOURCE_SHORTAGE;
-		goto out;
-	}
-
-	if (ftruncate(memfd, map_size) < 0) {
-		kr = KERN_RESOURCE_SHORTAGE;
-		goto out;
-	}
-
-	mapped_addr = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
-	if (mapped_addr == MAP_FAILED) {
-		mapped_addr = NULL;
-		kr = KERN_RESOURCE_SHORTAGE;
-		goto out;
-	}
-
-	descriptor = dtape_map_shared_descriptor_create(memfd, map_size);
-	if (!descriptor) {
-		kr = KERN_RESOURCE_SHORTAGE;
-		goto out;
-	}
-	memfd = -1; // the descriptor now owns the memfd
-
-	// FIXME: there's a race here between us reading the memory from the source process into the memfd and
-	//        when we actually replace the mapping in the source process with our shared version.
-	//        in that short window, other threads in the source process may be modifying the region
-	//        and any changes they make during that time will be lost when we replace it with our shared version.
-	//
-	//        even if we refactor this code to perform the memfd creation and setup within the source process,
-	//        there would still be a race since we can't actually prevent other threads from accessing that memory.
-
-	kr = copyinmap(src_map, start_memaddr, mapped_addr, map_size);
-	if (kr != KERN_SUCCESS) {
-		goto out;
-	}
-
-	if (dtape_hooks->task_map_file(src_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, start_memaddr, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != start_memaddr) {
-		kr = KERN_FAILURE;
-		goto out;
-	}
-
-	src_shared_entry = dtape_map_shared_entry_create(start_memaddr, map_size, 0, descriptor);
-	if (!src_shared_entry) {
-		kr = KERN_RESOURCE_SHORTAGE;
-		goto out;
-	}
-
-	dtape_map_insert_shared_entry(src_map, src_shared_entry);
-	src_shared_entry = NULL; // the map now owns the shared entry
-
-src_setup_done:
-	target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, 0, 0, dtape_memory_flag_none);
-	if (!target_addr) {
-		kr = KERN_FAILURE;
-		goto out;
-	}
-
-	target_shared_entry = dtape_map_shared_entry_create(target_addr, map_size, 0, descriptor);
-	if (!target_shared_entry) {
-		kr = KERN_RESOURCE_SHORTAGE;
-		goto out;
-	}
-
-	dtape_map_insert_shared_entry(target_map, target_shared_entry);
-	target_shared_entry = NULL; // the map now owns the shared entry
-
-	*max_protection = VM_PROT_ALL;
-	*cur_protection = vm_prot;
-	*address = target_addr;
-
-	if (flags & VM_FLAGS_RETURN_DATA_ADDR) {
-		*address += memory_address - start_memaddr;
-	}
-
-out:
-	if (mapped_addr) {
-		if (munmap(mapped_addr, map_size) < 0) {
-			dtape_log_error("failed to unmap memfd");
-		}
-	}
-
-	if (descriptor) {
-		dtape_map_shared_descriptor_release(descriptor);
-	}
-
-	if (src_shared_entry) {
-		dtape_map_shared_entry_destroy(src_shared_entry);
-	}
-
-	if (target_shared_entry) {
-		dtape_map_shared_entry_destroy(target_shared_entry);
-	}
-
-	if (memfd >= 0) {
-		close(memfd);
-	}
-
-	return kr;
-};
+#include "vm_remap.h"
 
 kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t size, mach_vm_offset_t mask, int flags, vm_map_t src_map, mach_vm_offset_t memory_address, boolean_t copy, vm_prot_t* cur_protection, vm_prot_t* max_protection, vm_inherit_t inheritance) {
-	kern_return_t kr = KERN_SUCCESS;
-	vm_map_copy_t mem_copy = NULL;
-	vm_map_address_t addr = 0;
-	bool dealloc = false;
-
-	if (!copy) {
-		return mach_vm_remap_external_shared(target_map, address, size, mask, flags, src_map, memory_address, cur_protection, max_protection, inheritance);
-	}
-
-	kr = vm_map_copyin(src_map, memory_address, size, FALSE, &mem_copy);
-	if (kr != KERN_SUCCESS) {
-		goto out;
-	}
-
-	dtape_memory_flags_t memflags = 0;
-	if (!(flags & VM_FLAGS_ANYWHERE)) {
-		memflags |= dtape_memory_flag_fixed;
-	}
-	if (flags & VM_FLAGS_OVERWRITE) {
-		memflags |= dtape_memory_flag_overwrite;
-	}
-
-	int prot = PROT_READ | PROT_WRITE;
-
-	// TODO: properly determine when to make memory executable by looking at the protection of the source region;
-	//       for now, we just always make it executable for compatibility with libobjc's trampolines
-	prot |= PROT_EXEC;
-
-	addr = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size), prot, (flags & VM_FLAGS_ANYWHERE) ? 0 : *address, memflags);
-	if (!addr) {
-		kr = KERN_RESOURCE_SHORTAGE;
-		goto out;
-	}
-
-	dealloc = true;
-
-	kr = vm_map_copy_overwrite(target_map, addr, mem_copy, mem_copy->size, TRUE);
-	if (kr != KERN_SUCCESS) {
-		goto out;
-	}
-
-	dealloc = false;
-
-	// a successful copy-out consumes the copy
-	mem_copy = NULL;
-
-	dtape_stub_safe("Determine correct protections for copied memory");
-	*max_protection = VM_PROT_ALL;
-	// LLDB doesn't like it when we tell it that memory is executable;
-	// so don't tell it that it's executable, even if it is
-	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
-	*address = addr;
-
-out:
-	if (mem_copy) {
-		vm_map_copy_discard(mem_copy);
-	}
-	if (dealloc) {
-		dtape_hooks->task_free_pages(target_map->dtape_task->context, addr, dtape_byte_count_to_page_count_round_up(size));
-	}
-	return kr;
+ if (!target_map || !src_map || !address || !cur_protection || !max_protection) return KERN_INVALID_ARGUMENT;
+ vm_map_t first = (uintptr_t)target_map < (uintptr_t)src_map ? target_map : src_map;
+ vm_map_t second = first == target_map ? src_map : target_map;
+ dtape_named_vm_lock(first);
+ if (second != first) dtape_named_vm_lock(second);
+ kern_return_t result;
+ if (dtape_named_overlap(src_map, memory_address, size) || (!(flags & VM_FLAGS_ANYWHERE) && dtape_named_overlap(target_map, *address, size))) result = KERN_NOT_SUPPORTED;
+ else result = mach_vm_remap_external_xsim_unlocked(target_map, address, size, mask, flags, src_map, memory_address, copy, cur_protection, max_protection, inheritance);
+ if (second != first) dtape_named_vm_unlock(second);
+ dtape_named_vm_unlock(first); return result;
 };
 
 // Code copied from xnu/osfmk/vm/vm_user.c
 kern_return_t mach_vm_remap_new_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t size, mach_vm_offset_t mask, int flags, mach_port_t src_tport, mach_vm_offset_t memory_address, boolean_t copy, vm_prot_t* cur_protection, vm_prot_t* max_protection, vm_inherit_t inheritance) {
 	vm_tag_t tag;
-	vm_map_offset_t         map_addr;
-	kern_return_t           kr;
-	vm_map_t src_map;
 
 	flags |= VM_FLAGS_RETURN_DATA_ADDR;
 	VM_GET_FLAGS_ALIAS(flags, tag);
@@ -1441,39 +1234,8 @@ kern_return_t mach_vm_remap_new_external(vm_map_t target_map, mach_vm_offset_t* 
 		return KERN_PROTECTION_FAILURE;
 	}
 
-	if (copy || *max_protection == VM_PROT_READ || *max_protection == VM_PROT_NONE) {
-		src_map = convert_port_to_map_read(src_tport);
-	} else {
-		src_map = convert_port_to_map(src_tport);
-	}
-
-	if (src_map == VM_MAP_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	map_addr = (vm_map_offset_t)*address;
-	
-	// I wasn't able to find an reimplementation of vm_map_remap in darlingserver,
-	// so we will use mach_vm_remap_external for the time being.
-	kr = mach_vm_remap_external(target_map,
-	    &map_addr,
-	    size,
-	    mask,
-	    flags,
-	    src_map,
-	    memory_address,
-	    copy,
-	    cur_protection,    /* IN/OUT */
-	    max_protection,    /* IN/OUT */
-	    inheritance);
-
-	*address = map_addr;
-	vm_map_deallocate(src_map);
-
-	if (kr == KERN_SUCCESS) {
-		ipc_port_release_send(src_tport);  /* consume on success */
-	}
-	return kr;
+	/* This API takes protection inputs, unlike legacy remap. */
+	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t mach_vm_wire_external(host_priv_t host_priv, vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, vm_prot_t access) {
