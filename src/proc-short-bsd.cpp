@@ -198,3 +198,19 @@ int xsim_linux_initial_credentials(pid_t pid,struct xsim_credentials* out)
     actual.group_origin=XSIM_GROUPS_UNKNOWN_AT_ENTRY;actual.gmuid=XSIM_KAUTH_UID_NONE;
     *out=actual;return 0;
 }
+
+/* XNU proc_info.c:2141-2161,2198-2212,2515-2522: no same-UID gate. */
+extern "C" int xsim_registered_platform_info(void* context,int32_t pid,uint64_t address,int32_t size) {
+    try {
+        if(size<4)return -12;
+        auto caller=static_cast<DarlingServer::Process*>(context);
+        if(!caller || caller->isDead() || pid<=0)return -3;
+        auto found=DarlingServer::processRegistry().lookupEntryByNSID(pid);
+        if(!found)return -3;
+        uint32_t value=0;
+        int error=(*found)->platformInfo(value);
+        if(error)return error;
+        return caller->writeMemory(address,&value,sizeof(value)) ? 4 : -14;
+    } catch(const std::bad_alloc&) {return -12;}
+    catch(...) {return -45;}
+}

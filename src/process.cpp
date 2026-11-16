@@ -1422,3 +1422,13 @@ extern "C" int xsim_registered_proc_lifecycle(void* context, int32_t pid,
     catch (const std::bad_alloc&) { return -12; }
     catch (...) { return -45; }
 }
+
+int DarlingServer::Process::platformInfo(uint32_t& value) {
+    std::unique_lock lock(_rwlock);
+    if (_dead) return -3;
+    if (_execTransaction) _resolveExecLocked();
+    if (_replacementInProgress || _execTransaction || _pendingReplacement) return -45;
+    auto identity=_startupIdentityLocked();
+    if (_startupBinding.validateCurrent(identity,startupLoader)) return -45;
+    return _startupBinding.platform(value) ? -45 : 0;
+}

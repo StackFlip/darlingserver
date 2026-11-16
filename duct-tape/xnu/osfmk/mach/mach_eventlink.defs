@@ -142,4 +142,11 @@ routine xsim_proc_lifecycle(
         argument : uint64_t;
     out result : int32_t);
 
+routine xsim_proc_platform_info(
+        task : task_t;
+        pid : int32_t;
+        address : uint64_t;
+        size : int32_t;
+    out result : int32_t);
+
  /* vim: set ft=c : */

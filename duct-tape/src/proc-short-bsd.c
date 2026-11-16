@@ -25,3 +25,11 @@ kern_return_t xsim_task_credentials(task_t task,uint32_t operation,uint32_t firs
     *result=xsim_thread_credential_typed(dtape_task_for_xnu_task(task),thread,operation,first,second,value);
     return KERN_SUCCESS;
 }
+
+extern int xsim_registered_platform_info(void *,int32_t,uint64_t,int32_t);
+kern_return_t xsim_proc_platform_info(task_t task,int32_t pid,uint64_t address,int32_t size,int32_t *result)
+{
+    if(task==TASK_NULL||task!=current_task())return KERN_INVALID_ARGUMENT;
+    *result=xsim_registered_platform_info(dtape_task_for_xnu_task(task)->context,pid,address,size);
+    return KERN_SUCCESS;
+}

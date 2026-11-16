@@ -6,6 +6,7 @@
 #define XSIM_STARTUP_BINDING_HPP
 #include "exec_witness.hpp"
 #include "loader_sha256.hpp"
+#include "proc_platform.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -194,6 +195,15 @@ public:
         state = current_->observe(current_->active());
         return state.state == ExecWitness::State::OldMmActive && !state.error ? 0 :
             state.error ? state.error : ESTALE;
+    }
+    int platform(uint32_t& value) const {
+        if (!main_) return ENOTSUP;
+        uint32_t header[8]{};
+        if (readExact(main_->value, header, sizeof(header), receipt_.offset)) return ENOTSUP;
+        if (header[5]>1024*1024 || receipt_.size<32 || header[5]>receipt_.size-32) return ENOTSUP;
+        std::vector<unsigned char> bytes(32+header[5]);
+        if (readExact(main_->value,bytes.data(),bytes.size(),receipt_.offset)) return ENOTSUP;
+        return mainPlatform(bytes,value) ? 0 : ENOTSUP;
     }
     // All owner attempts consume the slot, including malformed/unsupported images.
     // The FD is adopted before any checks, and retained only after full matching.
