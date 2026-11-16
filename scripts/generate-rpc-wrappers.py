@@ -777,6 +777,21 @@ extern "C" {
 """)
 
 public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
+# Private protocol IDs are explicit and never derived from upstream list order.
+XSIM_CALL_IDS = {
+    'watchports': 0x58530001,
+    'fileport': 0x58530002,
+    'workloop_sync_ipc': 0x58530003,
+    'workloop_sync_ipc_backend': 0x58530004,
+    'sandbox': 0x58530005,
+    'main_image_commit': 0x58530006,
+    'csops_status': 0x58530007,
+    'filesystem_identity': 0x58530008,
+    'mk_timer_arm_leeway': 0x58530009,
+}
+assert len(set(XSIM_CALL_IDS.values())) == len(XSIM_CALL_IDS)
+assert all(0 < value < 0x80000000 for value in XSIM_CALL_IDS.values())
+
 public_header.write("enum dserver_callnum {\n")
 # "52ccall" -> "s2c call"
 public_header.write("\tdserver_callnum_s2c = 0x52cca11,\n")
@@ -794,9 +809,10 @@ for call in calls:
 	if (flags & UNMANAGED_CALL) != 0:
 		debug_flag = "DSERVER_CALL_UNMANAGED_FLAG | "
 
-	public_header.write("\tdserver_callnum_" + call_name + " = " + debug_flag + str(idx) + "U,\n")
+	public_header.write("\tdserver_callnum_" + call_name + " = " + debug_flag + str(XSIM_CALL_IDS.get(call_name, idx)) + "U,\n")
 
-	idx += 1
+	if call_name not in XSIM_CALL_IDS:
+		idx += 1
 public_header.write("};\n")
 
 public_header.write("""\
