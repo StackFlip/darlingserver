@@ -206,6 +206,7 @@ function(xsim_pin_startup_loader)
             -P ${CMAKE_SOURCE_DIR}/src/external/darlingserver/xsim/pin_loader.cmake
         DEPENDS mldr ${CMAKE_SOURCE_DIR}/src/external/darlingserver/xsim/pin_loader.cmake
         VERBATIM)
-    target_sources(darlingserver PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/startup-loader-pin.h)
+    add_custom_target(xsim_startup_loader_pin DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/startup-loader-pin.h)
+    add_dependencies(darlingserver xsim_startup_loader_pin)
     target_compile_options(darlingserver PRIVATE -include ${CMAKE_CURRENT_BINARY_DIR}/startup-loader-pin.h)
 endfunction()
