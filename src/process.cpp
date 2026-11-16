@@ -468,6 +468,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
 
 int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, int32_t pid,
         uint32_t operation, uint64_t output, uint64_t usersize, uint64_t audit, bool withAudit) {
+    auto perform = [&]() -> int {
     processLog.info() << "XSIM_CSOPS_REQUEST caller=" << (caller ? caller->id() : -1)
         << " target=" << pid << " op=" << operation << " output=" << output << " usersize=" << usersize
         << " audit=" << audit << " with_audit=" << withAudit << processLog.endLog;
@@ -607,6 +608,13 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         << " policy=darling-apple-production-platform-v1-or-scoped-lsd-load-v1 revocation=UNKNOWN valid=" << (flags&1) << " enforcement=0 entitlements=0"
         << processLog.endLog;
     return 0;
+    };
+    const int rawResult = perform();
+    if (operation == 11)
+        processLog.warning() << "XSIM_CSOPS_RAW caller=" << (caller ? caller->id() : -1)
+            << " target_nspid=" << pid << " op=" << operation << " usersize=" << usersize
+            << " with_audit=" << withAudit << " result=" << rawResult << processLog.endLog;
+    return rawResult;
 }
 
 int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainThread) {
