@@ -1423,12 +1423,31 @@ extern "C" int xsim_registered_proc_lifecycle(void* context, int32_t pid,
     catch (...) { return -45; }
 }
 
+extern "C" int xsim_registered_executable_header(void*,int32_t,uint64_t*);
 int DarlingServer::Process::platformInfo(uint32_t& value) {
+    Xsim::StartupIdentity identity;
+    {
+        std::unique_lock lock(_rwlock);
+        if (_dead) return -3;
+        if (_execTransaction) _resolveExecLocked();
+        if (_replacementInProgress || _execTransaction || _pendingReplacement) return -45;
+        identity=_startupIdentityLocked();
+        if (!_startupBinding.validateCurrent(identity,startupLoader))
+            return _startupBinding.platform(value) ? -45 : 0;
+    }
+    // The clean build has no pinned startup loader. Use the same unique,
+    // file-backed MH_EXECUTE discovery as PROC_PIDUNIQIDENTIFIERINFO.
+    uint64_t address=0, again=0;
+    if(xsim_registered_executable_header(this,nsid(),&address))return -45;
+    uint32_t header[8]{};
+    if(!readMemory(address,header,sizeof(header)) || header[5]>1048576)return -45;
+    std::vector<unsigned char> bytes(32+header[5]), verify(bytes.size());
+    if(!readMemory(address,bytes.data(),bytes.size()) || !Xsim::mainPlatform(bytes,value))return -45;
+    if(xsim_registered_executable_header(this,nsid(),&again) || again!=address ||
+       !readMemory(address,verify.data(),verify.size()) || verify!=bytes)return -45;
     std::unique_lock lock(_rwlock);
-    if (_dead) return -3;
-    if (_execTransaction) _resolveExecLocked();
-    if (_replacementInProgress || _execTransaction || _pendingReplacement) return -45;
-    auto identity=_startupIdentityLocked();
-    if (_startupBinding.validateCurrent(identity,startupLoader)) return -45;
-    return _startupBinding.platform(value) ? -45 : 0;
+    if(_dead)return -3;
+    if(_execTransaction) _resolveExecLocked();
+    return !_replacementInProgress && !_execTransaction && !_pendingReplacement &&
+        identity==_startupIdentityLocked() ? 0 : -45;
 }
