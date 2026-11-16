@@ -196,3 +196,16 @@ if (NOT "${DARLINGSERVER_XDG_USER_DIR_CMD}" STREQUAL "")
 		DARLINGSERVER_XDG_USER_DIR_CMD="${DARLINGSERVER_XDG_USER_DIR_CMD}"
 	)
 endif()
+
+# Bind startup evidence to the exact loader produced by this build graph.
+# mldr only depends on RPC generation, not on darlingserver itself.
+function(xsim_pin_startup_loader)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/startup-loader-pin.h
+        COMMAND ${CMAKE_COMMAND} -DLOADER=$<TARGET_FILE:mldr>
+            -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/startup-loader-pin.h
+            -P ${CMAKE_SOURCE_DIR}/src/external/darlingserver/xsim/pin_loader.cmake
+        DEPENDS mldr ${CMAKE_SOURCE_DIR}/src/external/darlingserver/xsim/pin_loader.cmake
+        VERBATIM)
+    target_sources(darlingserver PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/startup-loader-pin.h)
+    target_compile_options(darlingserver PRIVATE -include ${CMAKE_CURRENT_BINARY_DIR}/startup-loader-pin.h)
+endfunction()

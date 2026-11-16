@@ -544,7 +544,15 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                 installdValid ? (operation == 11 ? Xsim::installdIdentifier : nullptr) :
                 (lsdValid ? (operation == 11 ? Xsim::lsdIdentifier : Xsim::lsdTeamId) : nullptr),
                 usersize,identityOutput);
-            if (operationError && identityOutput.empty()) return -operationError;
+            if (operationError && identityOutput.empty()) {
+                processLog.warning() << "XSIM_CSOPS_IDENTITY_REFUSAL caller=" << caller->id()
+                    << " target=" << target->id() << " target_nspid=" << target->nsid()
+                    << " audit_pid=" << targetIdentity.auditPid << " audit_version=" << targetIdentity.auditVersion
+                    << " op=" << operation << " usersize=" << usersize << " with_audit=" << withAudit
+                    << " lsd_valid=" << lsdValid << " installd_valid=" << installdValid
+                    << " springboard_valid=" << springboardValid << " result=" << -operationError << processLog.endLog;
+                return -operationError;
+            }
         } else if (operation == 5) {
             // XNU kern_proc.c:3706-3722: CS_OPS_CDHASH needs an exact
             // CS_CDHASH_LEN (20) byte buffer, else EINVAL. Only the scoped
