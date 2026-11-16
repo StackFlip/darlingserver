@@ -500,7 +500,14 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         processLog.info() << "XSIM_CSOPS_CALLER pid=" << caller->id() << " bound=" << caller->_startupBinding.bound()
             << " current_error=" << currentError << " bind_stage=" << caller->_startupBinding.stage()
             << " loader_error=" << startupLoader.matches(caller->id()) << processLog.endLog;
-        if (caller->_replacementInProgress || caller->_execTransaction || caller->_pendingReplacement || currentError) return -45;
+        if (caller->_replacementInProgress || caller->_execTransaction || caller->_pendingReplacement || currentError) {
+            if (operation == 11) processLog.warning() << "XSIM_CSOPS_BINDING_REFUSAL caller=" << caller->id()
+                << " target_nspid=" << pid << " current_error=" << currentError
+                << " stage=" << caller->_startupBinding.stage() << " replacement=" << caller->_replacementInProgress
+                << " transaction=" << bool(caller->_execTransaction) << " pending=" << bool(caller->_pendingReplacement)
+                << processLog.endLog;
+            return -45;
+        }
         if (withAudit && !caller->_readOrWriteMemory(false, audit, token, sizeof(token), nullptr, true)) return -14;
     }
     uint32_t flags = 0;
