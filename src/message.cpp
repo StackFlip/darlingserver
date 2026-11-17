@@ -25,6 +25,13 @@
 #include <mutex>
 #include <system_error>
 
+// First used after main's clone and permanent credential drop. The serving
+// parent never changes credentials or forks again; the clone child execs mldr.
+static const struct ucred& serverCredentials() {
+    static const struct ucred credentials = {getpid(), getuid(), getgid()};
+    return credentials;
+}
+
 DarlingServer::Address::Address() {
 	_address.sun_family = AF_UNIX;
 	memset(_address.sun_path, 0, sizeof(_address.sun_path));
@@ -65,10 +72,7 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
 	_controlHeader->cmsg_len = CMSG_LEN(sizeof(struct ucred));
 	_controlHeader->cmsg_level = SOL_SOCKET;
 	_controlHeader->cmsg_type = SCM_CREDENTIALS;
-	struct ucred ourCreds;
-	ourCreds.pid = getpid();
-	ourCreds.uid = getuid();
-	ourCreds.gid = getgid();
+	const auto& ourCreds = serverCredentials();
 	// the cmsg man page says memcpy should be used with CMSG_DATA instead of direct pointer access
 	memcpy(CMSG_DATA(_controlHeader), &ourCreds, sizeof(ourCreds));
 
@@ -348,10 +352,7 @@ void DarlingServer::Message::_ensureCredentialsHeader() {
 	credHeader->cmsg_level = SOL_SOCKET;
 	credHeader->cmsg_type = SCM_CREDENTIALS;
 
-	struct ucred creds;
-	creds.pid = getpid();
-	creds.uid = getuid();
-	creds.gid = getgid();
+	const auto& creds = serverCredentials();
 	memcpy(CMSG_DATA(credHeader), &creds, sizeof(struct ucred));
 };
 
