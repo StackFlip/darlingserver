@@ -383,7 +383,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         error = _startupBinding.consume(fd, _startupIdentityLocked(), startupLoader, offset, size, header,
             [&](int actualFD, pid_t actualPID, uint64_t actualOffset, uint64_t actualSize, uintptr_t actualHeader) {
                 _catalogMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked());
-                processLog.info() << "XSIM_CATALOG_BIND pid=" << actualPID << " nspid=" << _nspid
+                processLog.warning() << "XSIM_CATALOG_BIND pid=" << actualPID << " nspid=" << _nspid
                     << " epoch=" << _startupEpoch << " valid=" << bool(_catalogMain.current(_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation)) << processLog.endLog;
                 joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
                     Xsim::approvedStartupMain);
@@ -523,7 +523,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                 else for(size_t i=0;i<40;i+=2)bytes.push_back(std::stoul(r->cdhash.substr(i,2),nullptr,16));
             } else {uint32_t flags=0x20000001U;bytes.resize(4);std::memcpy(bytes.data(),&flags,4);}
             if(!bytes.empty() && (output||operation!=0) && !caller->_readOrWriteMemory(true,output,bytes.data(),bytes.size(),nullptr,true)) return -14;
-            processLog.info()<<"XSIM_CATALOG_REPLY caller="<<caller->id()<<" target="<<target->id()
+            processLog.warning()<<"XSIM_CATALOG_REPLY caller="<<caller->id()<<" target="<<target->id()
                 <<" audit_pid="<<current.auditPid<<" audit_version="<<current.auditVersion<<" op="<<operation
                 <<" result="<<-result<<" bytes="<<bytes.size()<<" image="<<r->image<<" identity="<<r->identifier<<processLog.endLog;
             return -result;
@@ -579,7 +579,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             (operation==11 ? catalogRecord->identifier.c_str() : (catalogRecord->team.empty()?nullptr:catalogRecord->team.c_str())):nullptr,usersize,predicted);
         else if(operation==5) shadowError=usersize!=20 ? 22 : catalogRecord ? 0 : 45;
         else if(operation==0) shadowError=catalogRecord ? 0 : 45;
-        processLog.info() << "XSIM_CATALOG_SHADOW caller=" << caller->id() << " target=" << target->id()
+        processLog.warning() << "XSIM_CATALOG_SHADOW caller=" << caller->id() << " target=" << target->id()
             << " target_nspid=" << target->nsid() << " audit_pid=" << targetIdentity.auditPid << " audit_version=" << targetIdentity.auditVersion
             << " op=" << operation << " size=" << usersize << " shadow_result=" << -shadowError
             << " catalog_valid=" << bool(catalogRecord) << " publish=" << catalogPublish
