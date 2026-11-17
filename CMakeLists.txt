@@ -2,6 +2,8 @@ project(darlingserver)
 
 cmake_minimum_required(VERSION 3.13)
 
+option(DSERVER_OPTIMIZE "Compile the server target with -O2" ON)
+
 option(DSERVER_TOOLS "Build darlingserver tools (for debugging)" OFF)
 option(DSERVER_ASAN "Build darlingserver with ASAN" OFF)
 option(DSERVER_UBSAN "Build darlingserver with UBSAN" OFF)
@@ -152,6 +154,10 @@ target_compile_options(darlingserver PRIVATE
 	-pthread
 	-std=c++17
 )
+if (DSERVER_OPTIMIZE)
+	target_compile_options(darlingserver PRIVATE -O2)
+endif()
+
 target_link_options(darlingserver PRIVATE
 	-pthread
 	-Wl,--gc-sections
