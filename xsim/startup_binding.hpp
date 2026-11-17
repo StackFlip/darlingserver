@@ -35,10 +35,10 @@ inline int readExact(int fd, void* bytes, size_t size, uint64_t offset) {
 }
 class LoaderPin {
     std::unique_ptr<OwnedDescriptor> file_;
-    struct stat identity_{};
+    struct stat identity_{}, hashedIdentity_{};
     std::array<unsigned char, 32> hash_{};
 public:
-    static int digest(int fd, std::array<unsigned char, 32>& result) {
+    static int digest(int fd, std::array<unsigned char, 32>& result, struct stat* hashedIdentity = nullptr) {
         struct stat before{}, after{};
         if (::fstat(fd, &before)) return errno;
         if (!S_ISREG(before.st_mode) || before.st_size < static_cast<off_t>(sizeof(Elf64_Ehdr)) ||
@@ -58,6 +58,7 @@ public:
                 before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
                 before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
                 before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) return ESTALE;
+        if (hashedIdentity) *hashedIdentity = after;
         LoaderHash::sha256_finish(&state, result.data());
         return 0;
     }
@@ -73,7 +74,7 @@ public:
             if (a < 0 || b < 0) return EINVAL;
             expected[i] = (a << 4) | b;
         }
-        int error = digest(file->value, hash_);
+        int error = digest(file->value, hash_, &hashedIdentity_);
         if (error) return error;
         if (hash_ != expected) return ESTALE;
         Elf64_Ehdr header{};
@@ -101,6 +102,18 @@ public:
         if (::fstat(actual.value, &identity)) return errno;
         if (identity.st_dev != identity_.st_dev || identity.st_ino != identity_.st_ino ||
                 identity.st_size != identity_.st_size) return ESTALE;
+        // Same inode identifies the pinned bytes. An in-place write since the
+        // initialize-time hash changes ctime, which an unprivileged writer cannot
+        // restore. Compare both timestamp components and size to that hash's
+        // snapshot (not the later ELF-validation stat). Root resetting the clock
+        // or writing the block device remains outside this guarantee. Initialize
+        // always hashes; differing metadata takes the original full-hash path.
+        if (identity.st_dev == hashedIdentity_.st_dev && identity.st_ino == hashedIdentity_.st_ino &&
+                identity.st_size == hashedIdentity_.st_size &&
+                identity.st_mtim.tv_sec == hashedIdentity_.st_mtim.tv_sec &&
+                identity.st_mtim.tv_nsec == hashedIdentity_.st_mtim.tv_nsec &&
+                identity.st_ctim.tv_sec == hashedIdentity_.st_ctim.tv_sec &&
+                identity.st_ctim.tv_nsec == hashedIdentity_.st_ctim.tv_nsec) return 0;
         std::array<unsigned char,32> hash;
         int error = digest(actual.value, hash);
         return error ? error : hash == hash_ ? 0 : ESTALE;

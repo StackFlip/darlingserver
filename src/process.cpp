@@ -499,8 +499,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         callerIdentity = caller->_startupIdentityLocked();
         int currentError = caller->_startupBinding.validateCurrent(callerIdentity, startupLoader);
         processLog.info() << "XSIM_CSOPS_CALLER pid=" << caller->id() << " bound=" << caller->_startupBinding.bound()
-            << " current_error=" << currentError << " bind_stage=" << caller->_startupBinding.stage()
-            << " loader_error=" << startupLoader.matches(caller->id()) << processLog.endLog;
+            << " current_error=" << currentError << " bind_stage=" << caller->_startupBinding.stage() << processLog.endLog;
         if (caller->_replacementInProgress || caller->_execTransaction || caller->_pendingReplacement || currentError) {
             if (operation == 11) processLog.warning() << "XSIM_CSOPS_BINDING_REFUSAL caller=" << caller->id()
                 << " target_nspid=" << pid << " current_error=" << currentError
