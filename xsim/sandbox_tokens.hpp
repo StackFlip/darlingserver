@@ -51,7 +51,7 @@ public:
   if(!authority) return -13;
   if(klass!="com.apple.sandbox.system-group" || (flags!=0 && flags!=0x30000) ||
      targeted!=(flags==0x30000) || path.empty() || path[0]!='/') return -13;
-  size_t count=0;for(const auto& item:records_)if(item.second.issuer==issuer)++count;
+  size_t count=0;for(const auto& item:records_)if(item.second.issuer.birth==issuer.birth)++count;
   if(count>=per_ || records_.size()>=total_ || !epoch_)return -12;
   std::array<unsigned char,32> secret{};if(!random(secret))return -12;
   static const char hex[]="0123456789abcdef";

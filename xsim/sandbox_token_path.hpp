@@ -1,6 +1,8 @@
 #pragma once
 #include "darlingserver/sandbox-call12.hpp"
 #include <string>
+#include <fstream>
+#include <sstream>
 namespace XsimTokens {
 // Conservative read/traverse subset using the issuer's real filesystem IDs
 // and groups, not the server's authority. ACLs and symlink paths refuse.
@@ -11,10 +13,22 @@ inline int pathPermission(const XsimSandboxCall12::OperatingCredential& c,const 
  unsigned bits=(st.st_mode>>(c.uid[3]==st.st_uid?6:group?3:0))&7;
  return (bits&needed)==unsigned(needed)?0:-13;
 }
+inline bool completeGroups(long pid,long tid,const XsimSandboxCall12::OperatingCredential& c) {
+ std::ifstream status("/proc/"+std::to_string(pid)+"/task/"+std::to_string(tid)+"/status");
+ std::string line;
+ while(std::getline(status,line))if(line.compare(0,7,"Groups:")==0) {
+  std::istringstream values(line.substr(7));uint64_t group;unsigned count=0;
+  while(values>>group) {
+   if(count>=64 || group>UINT32_MAX || c.groups[count++]!=group)return false;
+  }
+  return values.eof() && count==c.groupCount;
+ }
+ return false;
+}
 inline int authorizePath(long pid,long tid,const std::string& vroot,const std::string& path,std::string& normalized) {
  using namespace XsimSandboxCall12;
  OperatingCredential before{},after{};
- if(captureOperating(pid,tid,before))return -45;
+ if(captureOperating(pid,tid,before) || !completeGroups(pid,tid,before))return -45;
  std::string host;
  const std::string escape="/Volumes/SystemRoot/";
  if(path.compare(0,escape.size(),escape)==0)host=path.substr(escape.size()-1);
@@ -44,7 +58,7 @@ inline int authorizePath(long pid,long tid,const std::string& vroot,const std::s
  if(!code && flistxattr(fd,nullptr,0)!=0)code=-45;
  if(!code)code=pathPermission(before,st,S_ISDIR(st.st_mode)?5:4);
  close(fd);
- if(captureOperating(pid,tid,after)||!sameOperating(before,after))return -35;
+ if(captureOperating(pid,tid,after)||!completeGroups(pid,tid,after)||!sameOperating(before,after))return -35;
  return code;
 }
 }
