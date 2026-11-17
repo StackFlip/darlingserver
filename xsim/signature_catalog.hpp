@@ -53,7 +53,14 @@ public:
                 r.fileSize=number(f[2]);r.offset=number(f[3]);r.size=number(f[4]);r.codeLimit=number(f[5]);
             } catch(...) {generation.clear();return;}
             if(r.offset>r.fileSize||r.size>r.fileSize-r.offset||!r.codeLimit||r.codeLimit>r.size) {generation.clear();return;}
-            for(const auto& prior:parsed) if(prior.image==r.image) {generation.clear();return;}
+            bool duplicate=false;
+            for(const auto& prior:parsed) if(prior.image==r.image) {
+                if(prior.slice!=r.slice||prior.cdhash!=r.cdhash||prior.identifier!=r.identifier||prior.team!=r.team||
+                    prior.fileSize!=r.fileSize||prior.offset!=r.offset||prior.size!=r.size||prior.codeLimit!=r.codeLimit||
+                    prior.policy!=r.policy||prior.validator!=r.validator) {generation.clear();return;}
+                duplicate=true;
+            }
+            if(duplicate) continue;
             parsed.push_back(std::move(r));
         }
         records=std::move(parsed);
