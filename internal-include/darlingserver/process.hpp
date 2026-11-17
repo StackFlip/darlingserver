@@ -23,6 +23,7 @@
 #include <sys/types.h>
 #include <exec_witness.hpp>
 #include <startup_binding.hpp>
+#include <signature_catalog.hpp>
 #include <springboard_load_validity.hpp>
 #include <xsim-credentials.h>
 #include <proc_dirty_state.h>
@@ -107,6 +108,7 @@ namespace DarlingServer {
         uint64_t _startupEpoch = 0;
         bool _productionAppleMain = false;
         mutable Xsim::SignedMainValidity _signedLsdMain;
+        mutable Xsim::CatalogBinding _catalogMain;
         mutable Xsim::SignedMainValidity _signedInstalldMain;
         mutable Xsim::SignedMainValidity _signedSpringBoardMain;
         Xsim::StartupIdentity _startupIdentityLocked() const;
