@@ -1,3 +1,4 @@
+#include <sandbox_tokens.hpp>
 #include <process_signal.hpp>
 /**
  * This file is part of Darling.
@@ -846,6 +847,7 @@ void DarlingServer::Process::_markExecReplacement() {
     _pendingReplacement = true;
     processLog.debug() << *this << ": accepted witnessed exec transaction " << _execTransaction << processLog.endLog;
     _sandboxForks.clear();
+    XsimTokens::Service::get().retire(_watchBirthSequence);
     ++_sandboxGeneration;
 }
 
@@ -1264,6 +1266,7 @@ void DarlingServer::Process::notifyDead() {
         _execTransaction = 0;
         _execListener.reset();
 		_sandboxForks.clear();
+		XsimTokens::Service::get().retire(_watchBirthSequence);
 		++_sandboxGeneration;
 		threads = _threads;
 

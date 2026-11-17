@@ -2,6 +2,8 @@
  * restrictions are installed explicitly and inherited. XNU mac_base.c:1564
  * delegates policy calls; missing policy alone is never an access grant.
  * Unknown imports stay unknown. No profile installation is implemented. */
+#include <sandbox_tokens.hpp>
+#include <sandbox_token_path.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/call.hpp>
 #include <darlingserver/thread.hpp>
@@ -136,6 +138,74 @@ void DarlingServer::Call::Sandbox::processCall() {
    else if(afterStatus || after.thread_id!=subject.thread_id || after.pid!=subject.pid ||
            after.generation!=subject.generation || after.version!=subject.version) code=-35;
    send(code,0);return;
+  }
+  if(!code && policy=="Sandbox" && _body.request>=5 && _body.request<=7) {
+   using namespace XsimTokens;
+   static DarlingServer::Log tokenLog("sandbox-token");
+#ifdef XSIM_TOKEN_PUBLISH
+   const bool publish=true;
+#else
+   const bool publish=false;
+#endif
+   auto ident=[](const std::shared_ptr<Process>& p) {
+    auto id=p->_startupIdentityLocked();
+    return Identity{p->_watchBirthSequence,p->_sandboxGeneration,id.task,id.auditPid,id.auditVersion};
+   };
+   if(!registered){send(-3,0);return;}
+   auto owner=ident(process);
+   auto copy=[&](uint64_t at,const void* bytes,size_t size) {
+    return outputShape(at,size) && process->_readOrWriteMemory(true,at,const_cast<void*>(bytes),size,nullptr,true);
+   };
+   int result=-14;std::string klass,path;uint64_t flags=0,targetPid=0,targetVersion=0;
+   if(_body.request==5) {
+    IssueWire w{};
+    if(read(_body.address,&w,sizeof(w))) {
+     tokenLog.warning()<<"XSIM_TOKEN_WIRE call=5 bytes=56 class_ptr="<<w.klass<<" type="<<w.type<<" path_ptr="<<w.path
+       <<" flags="<<w.flags<<" output="<<w.output<<" pid="<<w.pid<<" version="<<w.version<<tokenLog.endLog;
+     flags=w.flags;targetPid=w.pid;targetVersion=w.version;
+     result=string(w.klass,klass,256);
+     if(!result)result=string(w.path,path,4096);
+     if(!result && (w.type || (flags!=0 && flags!=0x30000) ||
+          (flags==0 && (w.pid||w.version)) || (flags==0x30000 && (!w.pid||w.pid>INT32_MAX||w.version>UINT32_MAX))))result=-13;
+     Identity target{};std::shared_ptr<Process> targetProcess;
+     std::shared_lock<std::shared_mutex> targetLock;
+     if(!result && flags==0x30000) {
+      auto found=processRegistry().lookupEntryByNSID(w.pid);targetProcess=found?*found:nullptr;
+      if(!targetProcess)result=-3;
+      else {
+       if(targetProcess!=process)targetLock=std::shared_lock<std::shared_mutex>(targetProcess->_rwlock);
+       target=ident(targetProcess);
+       if(targetProcess->_dead||targetProcess->_pendingReplacement||target.pid!=w.pid||target.version!=w.version)result=-3;
+      }
+     }
+     std::string normalized;
+     if(!result)result=authorizePath(process->id(),thread->id(),process->_cachedVchrootPath,path,normalized);
+     // This checks the verified record, independently of its publication selector.
+     // Replace this authority rule with authenticated entitlement policy later.
+     bool authority=process->_catalogMain.current(process->_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation)!=nullptr;
+     if(!result)result=Service::get().issue(owner,target,flags==0x30000,klass,normalized,flags,now(),authority,
+       [&](const std::string& token){return !publish || copy(w.output,token.c_str(),token.size()+1);});
+    }
+   } else if(_body.request==6) {
+    ConsumeWire w{};std::string token;
+    if(read(_body.address,&w,sizeof(w))) {
+     tokenLog.warning()<<"XSIM_TOKEN_WIRE call=6 bytes=24 length="<<w.length<<" output="<<w.output<<tokenLog.endLog;
+     if(w.length<2 || w.length>0x800)result=-22;
+     else {
+      token.resize(w.length);
+      if(!read(w.token,token.data(),token.size()))result=-14;
+      else if(token.back()!=0 || token.find('\0')!=token.size()-1)result=-22;
+      else {token.pop_back();result=Service::get().consume(owner,token,now(),[&](uint64_t handle){return !publish || copy(w.output,&handle,8);});}
+     }
+    }
+   } else {
+    ReleaseWire w{};
+    if(read(_body.address,&w,sizeof(w)))result=(w.reserved1||w.reserved2)?-22:Service::get().release(owner,w.handle);
+   }
+   tokenLog.warning()<<"XSIM_TOKEN call="<<_body.request<<" pid="<<process->nsid()<<" birth="<<owner.birth
+     <<" generation="<<owner.generation<<" class="<<klass<<" path="<<path<<" flags="<<flags
+     <<" target="<<targetPid<<":"<<targetVersion<<" predicted="<<result<<" publish="<<publish<<tokenLog.endLog;
+   send(publish?result:-78,0);return;
   }
   if(!code && (policy!="Sandbox" || _body.request!=2))code=-78;
   struct Header {uint64_t result,pid,operation,filter,argument;uint8_t flags,reserved[7];} header{};
