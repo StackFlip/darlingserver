@@ -673,6 +673,7 @@ static int dtape_linux_protection(vm_prot_t protection) {
 
 #include "named-copy.h"
 #include "named-create.h"
+#include "memory-entry-share.h"
 
 static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, memory_object_size_t* size, memory_object_offset_t offset, vm_prot_t permission, ipc_port_t* object_handle, ipc_port_t parent_entry) {
 	memory_object_size_t requested = *size;
@@ -700,13 +701,13 @@ static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, 
 	}
 
 	/* Only the share flavour on an existing mapping has a backend: no parent
-	 * entry, no cache mode, no protection mask, no named create/copy/reuse
-	 * or 4K-data variant. USE_DATA_ADDR records the byte offset within the
+	 * entry, no cache mode, no named create/copy/reuse or 4K-data variant;
+	 * a protection mask narrows to the region's protections (memory-entry-share.h). USE_DATA_ADDR records the byte offset within the
 	 * same shared backing; it does not change the source mapping.
 	 * XNU xnu-12377.1.9 vm_memory_entry.c:88,101-107,848-855,903-904. */
 	if (parent_entry != IPC_PORT_NULL || protections == VM_PROT_NONE ||
 	    (make_copy ? (permission & ~(VM_PROT_ALL | VM_PROT_IS_MASK | MAP_MEM_USE_DATA_ADDR)) != MAP_MEM_VM_COPY :
-	     (permission & ~(VM_PROT_ALL | MAP_MEM_USE_DATA_ADDR)) != MAP_MEM_VM_SHARE)) {
+	     !xsim_share_flags_supported((unsigned int)permission))) {
 		return KERN_NOT_SUPPORTED;
 	}
 
@@ -736,7 +737,11 @@ static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, 
 		fd = dtape_named_copy_fd(target_map, map_start, map_size);
 		if (fd < 0) return KERN_RESOURCE_SHORTAGE;
 	} else {
-		if ((dtape_region_vm_protection(&region) & protections) != protections) return KERN_PROTECTION_FAILURE;
+		unsigned int granted;
+		/* VM_PROT_IS_MASK: libxpc's xpc_shmem_create_readonly asks READ|IS_MASK|VM_SHARE
+		 * (libxpc 0x18cc2); measured 2026-11-20 on the icon store mapping. */
+		if (!xsim_share_grant((unsigned int)permission, (unsigned int)dtape_region_vm_protection(&region), &granted)) return KERN_PROTECTION_FAILURE;
+		protections = (vm_prot_t)granted;
 		/* A COPY snapshot does not supply the missing private SHARE backend. */
 		if (!region.shared) return KERN_NOT_SUPPORTED;
 		fd = dtape_open_region_backing(target_map->dtape_task, &region, (protections & VM_PROT_WRITE) != 0);
