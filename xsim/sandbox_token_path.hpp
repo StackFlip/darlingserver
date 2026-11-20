@@ -3,9 +3,30 @@
 #include <string>
 #include <fstream>
 #include <sstream>
+#include <cerrno>
+#include <sys/xattr.h>
 namespace XsimTokens {
 // Conservative read/traverse subset using the issuer's real filesystem IDs
 // and groups, not the server's authority. ACLs and symlink paths refuse.
+// Visible extended attributes on fd: 0 none, 1 some, -1 unanswerable.
+// A size-only flistxattr(fd,NULL,0) is an upper bound, not the list: on
+// overlayfs it counts the layer's private trusted.overlay.* names, which the
+// buffered call filters out (measured 2026-11-20 on the container root: size
+// 44, list empty). Only the buffered list says whether metadata exists that
+// this walker does not model.
+template<class List>
+inline int visibleXattrs(int fd,List list) {
+ std::string names(256,'\0');
+ for(;;) {
+  ssize_t n=list(fd,names.data(),names.size());
+  if(n>=0)return n>0?1:0;
+  if(errno!=ERANGE || names.size()>=65536)return -1;
+  names.resize(names.size()*4);
+ }
+}
+inline int visibleXattrs(int fd) {
+ return visibleXattrs(fd,[](int f,char* b,size_t s){return flistxattr(f,b,s);});
+}
 inline int pathPermission(const XsimSandboxCall12::OperatingCredential& c,const struct stat& st,int needed) {
  if(c.uid[3]==0 && c.dacOverride)return 0;
  bool group=c.gid[3]==st.st_gid;
@@ -46,7 +67,7 @@ inline int authorizePath(long pid,long tid,const std::string& vroot,const std::s
   if(part==".."){code=-13;break;}
   struct stat st{};
   if(fstat(fd,&st)){code=error(errno);break;}
-  if(flistxattr(fd,nullptr,0)!=0){code=-45;break;}
+  if(visibleXattrs(fd)!=0){code=-45;break;}
   if((code=pathPermission(before,st,1)))break;
   int next=openat(fd,part.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
   if(next<0){code=error(errno);break;}
@@ -55,7 +76,7 @@ inline int authorizePath(long pid,long tid,const std::string& vroot,const std::s
  struct stat st{};
  if(!code && fstat(fd,&st))code=error(errno);
  if(!code && !(S_ISREG(st.st_mode)||S_ISDIR(st.st_mode)))code=-45;
- if(!code && flistxattr(fd,nullptr,0)!=0)code=-45;
+ if(!code && visibleXattrs(fd)!=0)code=-45;
  if(!code)code=pathPermission(before,st,S_ISDIR(st.st_mode)?5:4);
  close(fd);
  if(captureOperating(pid,tid,after)||!completeGroups(pid,tid,after)||!sameOperating(before,after))return -35;

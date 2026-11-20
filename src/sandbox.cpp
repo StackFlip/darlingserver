@@ -157,6 +157,7 @@ void DarlingServer::Call::Sandbox::processCall() {
     return outputShape(at,size) && process->_readOrWriteMemory(true,at,const_cast<void*>(bytes),size,nullptr,true);
    };
    int result=-14;std::string klass,path;uint64_t flags=0,targetPid=0,targetVersion=0;
+   int authorityBit=-1;Seen seen;
    if(_body.request==5) {
     IssueWire w{};
     if(read(_body.address,&w,sizeof(w))) {
@@ -183,6 +184,7 @@ void DarlingServer::Call::Sandbox::processCall() {
      // This checks the verified record, independently of its publication selector.
      // Replace this authority rule with authenticated entitlement policy later.
      bool authority=process->_catalogMain.current(process->_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation)!=nullptr;
+     authorityBit=authority;
      if(!result)result=Service::get().issue(owner,target,flags==0x30000,klass,normalized,flags,now(),authority,
        [&](const std::string& token){return !publish || copy(w.output,token.c_str(),token.size()+1);});
     }
@@ -195,16 +197,22 @@ void DarlingServer::Call::Sandbox::processCall() {
       token.resize(w.length);
       if(!read(w.token,token.data(),token.size()))result=-14;
       else if(token.back()!=0 || token.find('\0')!=token.size()-1)result=-22;
-      else {token.pop_back();result=Service::get().consume(owner,token,now(),[&](uint64_t handle){return !publish || copy(w.output,&handle,8);});}
+      else {token.pop_back();result=Service::get().consume(owner,token,now(),[&](uint64_t handle){return !publish || copy(w.output,&handle,8);},&seen);
+       klass=seen.klass;path=seen.path;}
      }
     }
    } else {
     ReleaseWire w{};
-    if(read(_body.address,&w,sizeof(w)))result=(w.reserved1||w.reserved2)?-22:Service::get().release(owner,w.handle);
+    if(read(_body.address,&w,sizeof(w))) {
+     tokenLog.warning()<<"XSIM_TOKEN_WIRE call=7 bytes=24 handle="<<w.handle<<" reserved="<<w.reserved1<<":"<<w.reserved2<<tokenLog.endLog;
+     result=(w.reserved1||w.reserved2)?-22:Service::get().release(owner,w.handle,&seen);
+     klass=seen.klass;path=seen.path;
+    }
    }
    tokenLog.warning()<<"XSIM_TOKEN call="<<_body.request<<" pid="<<process->nsid()<<" birth="<<owner.birth
      <<" generation="<<owner.generation<<" class="<<klass<<" path="<<path<<" flags="<<flags
-     <<" target="<<targetPid<<":"<<targetVersion<<" predicted="<<result<<" publish="<<publish<<tokenLog.endLog;
+     <<" target="<<targetPid<<":"<<targetVersion<<" predicted="<<result<<" publish="<<publish
+     <<" authority="<<authorityBit<<" handle="<<seen.handle<<tokenLog.endLog;
    send(publish?result:-78,0);return;
   }
   if(!code && (policy!="Sandbox" || _body.request!=2))code=-78;

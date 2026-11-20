@@ -2,6 +2,10 @@
  * These are our records, not Apple-authenticated tokens or entitlements.
  * Issuance authority is supplied by the catalog/path adapter; replace it with
  * entitlement authorization when authenticated entitlements are served.
+ * Classes: only those measured being requested in a boot. system-group was
+ * measured first; system-container was measured (containermanagerd_system
+ * for lsd's data container, shadow lifetime 2026-11-17 r1) and is the one
+ * further class the owner's issuing rule names.
  */
 #pragma once
 #include <array>
@@ -29,6 +33,11 @@ static_assert(sizeof(ConsumeWire)==24 && offsetof(ConsumeWire,output)==16 && siz
 inline bool outputShape(uint64_t at,size_t size) {
  return at && at<=UINT64_MAX-size && size<=4096 && (at&4095)+size<=4096;
 }
+inline bool supportedClass(const std::string& klass) {
+ return klass=="com.apple.sandbox.system-group" || klass=="com.apple.sandbox.system-container";
+}
+// What a consume or release touched, for diagnostics only; never the secret.
+struct Seen {std::string klass,path; uint64_t handle=0; bool targeted=false;};
 class Service {
  struct Record {std::string klass,path; Identity issuer,target; bool targeted; uint64_t flags,epoch,created,expires;};
  struct Reference {std::string token; Identity owner;};
@@ -49,7 +58,7 @@ public:
            const std::function<bool(const std::string&)>& copy) {
   std::lock_guard lock(mutex_);reap(now);
   if(!authority) return -13;
-  if(klass!="com.apple.sandbox.system-group" || (flags!=0 && flags!=0x30000) ||
+  if(!supportedClass(klass) || (flags!=0 && flags!=0x30000) ||
      targeted!=(flags==0x30000) || path.empty() || path[0]!='/') return -13;
   size_t count=0;for(const auto& item:records_)if(item.second.issuer.birth==issuer.birth)++count;
   if(count>=per_ || records_.size()>=total_ || !epoch_)return -12;
@@ -63,24 +72,28 @@ public:
   records_.emplace(token,Record{klass,path,issuer,target,targeted,flags,epoch_,now,now+600000});
   if(!copy(token)){records_.erase(token);return -14;}return 0;
  }
- int consume(const Identity& owner,const std::string& token,uint64_t now,const std::function<bool(uint64_t)>& copy) {
+ int consume(const Identity& owner,const std::string& token,uint64_t now,const std::function<bool(uint64_t)>& copy,Seen* seen=nullptr) {
   std::lock_guard lock(mutex_);reap(now);
   auto it=records_.find(token);if(it==records_.end() || it->second.epoch!=epoch_)return -22;
   auto& r=it->second;
+  if(seen){seen->klass=r.klass;seen->path=r.path;seen->targeted=r.targeted;}
   if(r.targeted && !(r.target==owner))return -13;
   size_t count=0;for(const auto& item:handles_)if(item.second.owner==owner)++count;
   if(count>=per_ || handles_.size()>=total_ || next_>INT64_MAX)return -12;
   uint64_t handle=next_++; // burned even on failed copyout, never reused
   handles_.emplace(handle,Reference{token,owner});
+  if(seen)seen->handle=handle;
   if(!copy(handle)){handles_.erase(handle);return -14;}
   // Untargeted tokens bind at first successful consume, preventing transfer
   // after exec or to another process. Repeated consumes are separate refs.
   if(!r.targeted){r.targeted=true;r.target=owner;}
   return 0;
  }
- int release(const Identity& owner,uint64_t handle) {
+ int release(const Identity& owner,uint64_t handle,Seen* seen=nullptr) {
   std::lock_guard lock(mutex_);auto it=handles_.find(handle);
+  if(seen)seen->handle=handle;
   if(it==handles_.end())return -22;
+  if(seen){auto r=records_.find(it->second.token);if(r!=records_.end()){seen->klass=r->second.klass;seen->path=r->second.path;}}
   if(!(it->second.owner==owner))return -13;
   handles_.erase(it);return 0;
  }
