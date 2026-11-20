@@ -847,7 +847,7 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
 	dtape_stub_unsafe();
 };
 
-static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance) {
+static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance, vm_prot_t* effective_max_out) {
 	/* A successful reply must describe an actual mapping. Only a named entry
 	 * with a Darling backing descriptor has one here; anonymous mappings
 	 * through the server and other memory objects stay unsupported. */
@@ -877,13 +877,22 @@ static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mac
 	if ((copy && !entry->is_copy) || mask > page_size - 1 || (mask & (mask + 1)) || (flags & ~(VM_FLAGS_ANYWHERE | VM_FLAGS_FIXED | VM_FLAGS_ALIAS_MASK | VM_FLAGS_RETURN_DATA_ADDR)) || inheritance != VM_INHERIT_SHARE) {
 		return KERN_NOT_SUPPORTED;
 	}
-	/* The original libxpc consumer uses paired RW protection masks and
-	 * copy=TRUE. Keep its actual ceiling expressible in the client ledger.
-	 * General masked mappings need a separate ceiling-query contract. */
-	if (cur_protection == (VM_PROT_IS_MASK | VM_PROT_READ | VM_PROT_WRITE) &&
-	    max_protection == cur_protection && copy && entry->is_copy && entry->protection == (VM_PROT_READ | VM_PROT_WRITE)) {
-		cur_protection = max_protection = VM_PROT_READ | VM_PROT_WRITE;
-	} else if ((cur_protection | max_protection) & VM_PROT_IS_MASK) return KERN_NOT_SUPPORTED;
+	/* XNU xnu-12377.1.9 vm_map.c:4142-4191: when both cur and max carry
+	 * VM_PROT_IS_MASK with the same mask (used by libxpc for both large
+	 * DATA copy=TRUE and xpc_shmem_map copy=FALSE), both resolve to
+	 * (requested & entry->protection), so the actual mapped protection
+	 * equals the ceiling tracked by server and client. Mixed mask shapes
+	 * still need a separate ceiling-query contract. */
+	if ((cur_protection | max_protection) & VM_PROT_IS_MASK) {
+		if (!(cur_protection & VM_PROT_IS_MASK) || cur_protection != max_protection) {
+			return KERN_NOT_SUPPORTED;
+		}
+		vm_prot_t requested = cur_protection & ~VM_PROT_IS_MASK;
+		if (requested & ~VM_PROT_ALL) {
+			return KERN_INVALID_ARGUMENT;
+		}
+		cur_protection = max_protection = requested & entry->protection;
+	}
 	if (initial_size == 0 || (cur_protection & ~VM_PROT_ALL) || (max_protection & ~VM_PROT_ALL) || (cur_protection & ~max_protection)) {
 		return KERN_INVALID_ARGUMENT;
 	}
@@ -937,6 +946,9 @@ static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mac
 	}
 
 	*address = result + within_page;
+	if (effective_max_out) {
+		*effective_max_out = max_protection;
+	}
 	/* The generated kernel stub (_Xmach_vm_map_external) releases the
 	 * request's copied send right itself after KERN_SUCCESS. */
 	return KERN_SUCCESS;
@@ -949,11 +961,12 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
  }
  dtape_named_mapping_t* tracking = calloc(1, sizeof(*tracking));
  if (!tracking) {dtape_named_vm_unlock(target_map); return KERN_RESOURCE_SHORTAGE;}
- kern_return_t result = mach_vm_map_external_xsim_unlocked(target_map, address, initial_size, mask, flags, port, offset, copy, cur_protection, max_protection, inheritance);
+ vm_prot_t effective_max = max_protection;
+ kern_return_t result = mach_vm_map_external_xsim_unlocked(target_map, address, initial_size, mask, flags, port, offset, copy, cur_protection, max_protection, inheritance, &effective_max);
  if (result == KERN_SUCCESS) {
   tracking->address = *address & ~4095ULL;
   tracking->size = (initial_size + (*address & 4095ULL) + 4095) & ~4095ULL;
-  tracking->maximum = max_protection;
+  tracking->maximum = effective_max;
   tracking->next = target_map->named_mappings;
   target_map->named_mappings = tracking;
  } else free(tracking);
