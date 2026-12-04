@@ -571,7 +571,16 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             else if(operation==5) {
                 if(usersize!=20) result=22;
                 else for(size_t i=0;i<40;i+=2)bytes.push_back(std::stoul(r->cdhash.substr(i,2),nullptr,16));
-            } else {uint32_t flags=0x20000001U;bytes.resize(4);std::memcpy(bytes.data(),&flags,4);}
+            } else {
+                uint32_t flags = 0x20000001U;
+                uint32_t platformFlags = 0;
+                if (target->_productionAppleMain &&
+                        Xsim::productionApplePlatformStatus(Xsim::approvedStartupPlatformProof, true, platformFlags)) {
+                    flags |= platformFlags;
+                }
+                bytes.resize(4);
+                std::memcpy(bytes.data(), &flags, 4);
+            }
             if(!bytes.empty() && (output||operation!=0) && !caller->_readOrWriteMemory(true,output,bytes.data(),bytes.size(),nullptr,true)) return -14;
             processLog.warning()<<"XSIM_CATALOG_REPLY caller="<<caller->id()<<" target="<<target->id()
                 <<" audit_pid="<<current.auditPid<<" audit_version="<<current.auditVersion<<" op="<<operation
@@ -669,8 +678,14 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                 installdValid ? Xsim::installdCdhashBytes(true,usersize,identityOutput) :
                 Xsim::cdhashBytes(lsdValid,usersize,identityOutput);
             if (operationError) return -operationError;
-        } else if (signedValid) flags=0x20000001U; // Actual signed and load-valid, no new PLATFORM claim.
-        else if (!target->_productionAppleMain ||
+        } else if (signedValid) {
+            flags = 0x20000001U; // Actual signed and load-valid, no new PLATFORM claim.
+            uint32_t platformFlags = 0;
+            if (target->_productionAppleMain &&
+                    Xsim::productionApplePlatformStatus(Xsim::approvedStartupPlatformProof, true, platformFlags)) {
+                flags |= platformFlags;
+            }
+        } else if (!target->_productionAppleMain ||
                 !Xsim::productionApplePlatformStatus(Xsim::approvedStartupPlatformProof,true,flags)) return -45;
     }
     {
