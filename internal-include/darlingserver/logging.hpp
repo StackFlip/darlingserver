@@ -24,16 +24,14 @@
 #include <string>
 #include <sstream>
 #include <memory>
+#include <optional>
 
 namespace DarlingServer {
 	class Thread;
 	class Process;
 
 	class Log {
-	private:
-		std::string _category;
-		bool _alwaysLog = false;
-
+	public:
 		enum class Type {
 			Debug = 1,
 			Info = 2,
@@ -41,8 +39,13 @@ namespace DarlingServer {
 			Error = 4,
 		};
 
+	private:
+		std::string _category;
+		bool _alwaysLog = false;
+
 		void _log(Type type, std::string message) const;
 		static std::string _typeToString(Type type);
+		static Type _minLevel();
 
 	public:
 		Log(std::string category);
@@ -51,6 +54,11 @@ namespace DarlingServer {
 		Log& operator=(const Log&) = delete;
 		Log(Log&&) = delete;
 		Log& operator=(Log&&) = delete;
+
+		static void ensureInitialized();
+		bool isEnabled(Type type) const {
+			return _alwaysLog || type >= _minLevel();
+		};
 
 		static const struct EndLog {} endLog;
 
@@ -74,7 +82,8 @@ namespace DarlingServer {
 	private:
 		Type _type;
 		const Log& _log;
-		std::ostringstream _buffer;
+		bool _enabled;
+		std::optional<std::ostringstream> _buffer;
 
 		Stream(Type type, const Log& log);
 
@@ -91,7 +100,9 @@ namespace DarlingServer {
 
 		template<class T>
 		std::enable_if_t<!std::is_base_of_v<Loggable, T>, Stream&> operator<<(const T& value) {
-			_buffer << value;
+			if (_enabled) {
+				*_buffer << value;
+			}
 			return *this;
 		};
 	};

@@ -22,6 +22,7 @@
 #include <darlingserver/thread.hpp>
 #include <darlingserver/process.hpp>
 #include <filesystem>
+#include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -31,6 +32,17 @@
 static const char* alwaysLoggedCategories[] = {
 	//"kprintf",
 };
+
+static int ensureLogFile() {
+	// NOTE: we use POSIX file APIs because we want to append each message to the log file atomically,
+	//       and as far as i can tell, C++ fstreams provide no such guarantee (that they won't write in chunks).
+	static int logFile = []() {
+		std::filesystem::path path(DarlingServer::Server::sharedInstance().prefix() + "/private/var/log/dserver.log");
+		std::filesystem::create_directories(path.parent_path());
+		return open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+	}();
+	return logFile;
+}
 
 DarlingServer::Log::Log(std::string category):
 	_category(category)
@@ -43,27 +55,64 @@ DarlingServer::Log::Log(std::string category):
 	}
 };
 
+DarlingServer::Log::Type DarlingServer::Log::_minLevel() {
+	static const Type logMinLevel = []() {
+		auto val = getenv("DSERVER_LOG_LEVEL");
+		Type level = DEFAULT_LOG_CUTOFF;
+		if (val) {
+			if (strncmp(val, "err", 3) == 0) {
+				level = Type::Error;
+			} else if (strncmp(val, "warn", 4) == 0) {
+				level = Type::Warning;
+			} else if (strncmp(val, "info", 4) == 0) {
+				level = Type::Info;
+			} else if (strncmp(val, "debug", 5) == 0) {
+				level = Type::Debug;
+			}
+		}
+		return level;
+	}();
+	return logMinLevel;
+};
+
+void DarlingServer::Log::ensureInitialized() {
+	(void)ensureLogFile();
+	(void)_minLevel();
+};
+
 DarlingServer::Log::Stream::Stream(Type type, const Log& log):
 	_type(type),
-	_log(log)
-	{};
+	_log(log),
+	_enabled(log.isEnabled(type))
+{
+	if (_enabled) {
+		_buffer.emplace();
+	}
+};
 
 DarlingServer::Log::Stream::~Stream() {
-	*this << endLog;
+	if (_enabled) {
+		*this << endLog;
+	}
 };
 
 DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(EndLog value) {
-	auto str = _buffer.str();
+	if (!_enabled) {
+		return *this;
+	}
+	auto str = _buffer->str();
 	if (!str.empty()) {
-		_log._log(_type, str);
-		_buffer.str(std::string());
-		_buffer.clear();
+		_log._log(_type, std::move(str));
+		_buffer->str(std::string());
+		_buffer->clear();
 	}
 	return *this;
 };
 
 DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(const Loggable& loggable) {
-	loggable.logToStream(*this);
+	if (_enabled) {
+		loggable.logToStream(*this);
+	}
 	return *this;
 };
 
@@ -99,37 +148,14 @@ std::string DarlingServer::Log::_typeToString(Type type) {
 };
 
 void DarlingServer::Log::_log(Type type, std::string message) const {
-	// NOTE: we use POSIX file APIs because we want to append each message to the log file atomically,
-	//       and as far as i can tell, C++ fstreams provide no such guarantee (that they won't write in chunks).
-	static int logFile = []() {
-		std::filesystem::path path(Server::sharedInstance().prefix() + "/private/var/log/dserver.log");
-		std::filesystem::create_directories(path.parent_path());
-		return open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-	}();
+	int logFile = ensureLogFile();
 
 	static bool logToStderr = []() {
 		auto val = getenv("DSERVER_LOG_STDERR");
 		return val && strlen(val) >= 1 && (val[0] == 't' || val[0] == 'T' || val[0] == '1');
 	}();
 
-	static Type logMinLevel = []() {
-		auto val = getenv("DSERVER_LOG_LEVEL");
-		Type level = DEFAULT_LOG_CUTOFF;
-		if (val) {
-			if (strncmp(val, "err", 3) == 0) {
-				level = Type::Error;
-			} else if (strncmp(val, "warn", 4) == 0) {
-				level = Type::Warning;
-			} else if (strncmp(val, "info", 4) == 0) {
-				level = Type::Info;
-			} else if (strncmp(val, "debug", 5) == 0) {
-				level = Type::Debug;
-			}
-		}
-		return level;
-	}();
-
-	if ((type < logMinLevel && !_alwaysLog) || logFile < 0) {
+	if ((type < _minLevel() && !_alwaysLog) || logFile < 0) {
 		return;
 	}
 

@@ -167,6 +167,8 @@ int proc_get_effective_thread_policy(thread_t thread, int flavor) {
 	switch (flavor) {
 		case TASK_POLICY_LATENCY_QOS:
 			return 0;
+		case 33:
+			return -1;
 		default:
 			dtape_log_warning("stub: proc_get_effective_thread_policy:unimplemented flavor=%d caller=%p", flavor, __builtin_return_address(0));
 			return -1;

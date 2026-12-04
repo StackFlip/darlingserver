@@ -123,6 +123,25 @@ struct DTapeHooks {
 
 	static void dtape_hook_log(dtape_log_level_t level, const char* message) {
 		static const auto log = DarlingServer::Log("dtape");
+		DarlingServer::Log::Type logType;
+		switch (level) {
+			case dtape_log_level_debug:
+				logType = DarlingServer::Log::Type::Debug;
+				break;
+			case dtape_log_level_info:
+				logType = DarlingServer::Log::Type::Info;
+				break;
+			case dtape_log_level_warning:
+				logType = DarlingServer::Log::Type::Warning;
+				break;
+			case dtape_log_level_error:
+			default:
+				logType = DarlingServer::Log::Type::Error;
+				break;
+		}
+		if (!log.isEnabled(logType)) {
+			return;
+		}
 		auto process = DarlingServer::Process::currentProcess();
 		auto thread = DarlingServer::Thread::currentThread();
 		pid_t pid = process ? process->id() : -1;
@@ -577,6 +596,8 @@ DarlingServer::Server::~Server() {
 };
 
 void DarlingServer::Server::start() {
+	Log::ensureInitialized();
+
 	Thread::interruptDisable();
 	dtape_init(&DTapeHooks::dtape_hooks);
 	Thread::interruptEnable();
