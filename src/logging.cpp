@@ -22,12 +22,132 @@
 #include <darlingserver/thread.hpp>
 #include <darlingserver/process.hpp>
 #include <filesystem>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <execinfo.h>
 #include <fcntl.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
 #define DEFAULT_LOG_CUTOFF DarlingServer::Log::Type::Error
+
+static volatile sig_atomic_t gCrashLogFd = -1;
+
+static void writeAll(int fd, const char* data, size_t len) {
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = ::write(fd, data + off, len - off);
+		if (n <= 0) {
+			break;
+		}
+		off += static_cast<size_t>(n);
+	}
+}
+
+static void writeLiteral(int fd, const char* s) {
+	if (!s) {
+		return;
+	}
+	size_t len = 0;
+	while (s[len] != '\0') {
+		++len;
+	}
+	writeAll(fd, s, len);
+}
+
+static void writeHex(int fd, uintptr_t v) {
+	char buf[sizeof(uintptr_t) * 2];
+	size_t idx = sizeof(buf);
+	if (v == 0) {
+		writeAll(fd, "0", 1);
+		return;
+	}
+	while (v != 0 && idx > 0) {
+		unsigned nib = static_cast<unsigned>(v & 0xfU);
+		buf[--idx] = static_cast<char>(nib < 10 ? ('0' + nib) : ('a' + (nib - 10)));
+		v >>= 4;
+	}
+	writeAll(fd, buf + idx, sizeof(buf) - idx);
+}
+
+static void writeDec(int fd, int v) {
+	char buf[32];
+	size_t idx = sizeof(buf);
+	unsigned int u = (v < 0) ? (0U - static_cast<unsigned int>(v)) : static_cast<unsigned int>(v);
+	if (v < 0) {
+		writeAll(fd, "-", 1);
+	}
+	if (u == 0) {
+		writeAll(fd, "0", 1);
+		return;
+	}
+	while (u != 0 && idx > 0) {
+		buf[--idx] = static_cast<char>('0' + (u % 10U));
+		u /= 10U;
+	}
+	writeAll(fd, buf + idx, sizeof(buf) - idx);
+}
+
+static void crashSignalHandler(int sig, siginfo_t* info, void* uctx) {
+	int fd = gCrashLogFd;
+	if (fd >= 0) {
+		writeLiteral(fd, "XSIM_DSERVER_FATAL sig=");
+		writeDec(fd, sig);
+		writeLiteral(fd, " si_addr=0x");
+		writeHex(fd, reinterpret_cast<uintptr_t>(info ? info->si_addr : nullptr));
+#ifdef __x86_64__
+		uintptr_t rip = 0;
+		if (uctx) {
+			const auto* uc = static_cast<const ucontext_t*>(uctx);
+			rip = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+		}
+		writeLiteral(fd, " rip=0x");
+		writeHex(fd, rip);
+#else
+		(void)uctx;
+#endif
+		writeLiteral(fd, "\n");
+		void* frames[32];
+		int n = ::backtrace(frames, 32);
+		if (n > 0) {
+			::backtrace_symbols_fd(frames, n, fd);
+		}
+	}
+	sigset_t unblock;
+	sigemptyset(&unblock);
+	sigaddset(&unblock, sig);
+	sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
+	::raise(sig);
+}
+
+static void terminateHandler() {
+	int fd = gCrashLogFd;
+	if (fd >= 0) {
+		writeLiteral(fd, "XSIM_DSERVER_TERMINATE: ");
+		try {
+			if (auto ep = std::current_exception()) {
+				std::rethrow_exception(ep);
+			} else {
+				writeLiteral(fd, "no active exception");
+			}
+		} catch (const std::exception& e) {
+			writeLiteral(fd, e.what());
+		} catch (...) {
+			writeLiteral(fd, "non-std exception");
+		}
+		writeLiteral(fd, "\n");
+		void* frames[32];
+		int n = ::backtrace(frames, 32);
+		if (n > 0) {
+			::backtrace_symbols_fd(frames, n, fd);
+		}
+	}
+	std::abort();
+}
 
 static const char* alwaysLoggedCategories[] = {
 	//"kprintf",
@@ -76,8 +196,36 @@ DarlingServer::Log::Type DarlingServer::Log::_minLevel() {
 };
 
 void DarlingServer::Log::ensureInitialized() {
-	(void)ensureLogFile();
+	int fd = ensureLogFile();
+	gCrashLogFd = fd;
 	(void)_minLevel();
+
+	static bool crashInstalled = false;
+	if (!crashInstalled) {
+		crashInstalled = true;
+		auto logStderrVal = getenv("DSERVER_LOG_STDERR");
+		bool logToStderr = logStderrVal && strlen(logStderrVal) >= 1 &&
+			(logStderrVal[0] == 't' || logStderrVal[0] == 'T' || logStderrVal[0] == '1');
+		if (!logToStderr && fd >= 0) {
+			if (fd != STDOUT_FILENO) {
+				::dup2(fd, STDOUT_FILENO);
+			}
+			if (fd != STDERR_FILENO) {
+				::dup2(fd, STDERR_FILENO);
+			}
+		}
+
+		std::set_terminate(terminateHandler);
+
+		struct sigaction sa{};
+		sa.sa_sigaction = crashSignalHandler;
+		sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGABRT, &sa, nullptr);
+		sigaction(SIGSEGV, &sa, nullptr);
+		sigaction(SIGBUS, &sa, nullptr);
+		sigaction(SIGILL, &sa, nullptr);
+	}
 };
 
 DarlingServer::Log::Stream::Stream(Type type, const Log& log):
