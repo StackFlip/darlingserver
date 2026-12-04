@@ -524,6 +524,11 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         << " target=" << pid << " op=" << operation << " output=" << output << " usersize=" << usersize
         << " audit=" << audit << " with_audit=" << withAudit << processLog.endLog;
     (void)usersize; // XNU STATUS copies exactly four bytes, independent of this size.
+#ifdef XSIM_ENTITLEMENT_SIM_SECTION_POLICY
+    constexpr bool simSectionPolicy = true;
+#else
+    constexpr bool simSectionPolicy = false;
+#endif
     if (withAudit && !audit) return -22;
     if (!caller) return -3;
     if (operation == Xsim::signingPrepareWritable) {
@@ -536,7 +541,8 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                 << output << " length=" << usersize << processLog.endLog;
         return 0;
     }
-    if (operation != 0 && operation != 11 && operation != 14 && operation != 5 && operation != 1) return -45;
+    if (operation != 0 && operation != 11 && operation != 14 && operation != 5 && operation != 1 &&
+        operation != 7 && operation != 16) return -45;
     if (!pid) pid = caller->nsid();
     if (pid <= 0) return -3;
     auto found = processRegistry().lookupEntryByNSID(pid);
@@ -566,11 +572,19 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             }
             auto r=target->_catalogMain.current(current,Xsim::SignatureCatalog::get().generation);
             std::vector<unsigned char> bytes; int result=0;
+            const char* entSource = "absent";
             if(operation==1) {if(target!=caller)return -45;target->_catalogMain.invalidate();}
             else if(operation==11||operation==14) result=Xsim::identityBytes(true,operation==11?r->identifier.c_str():(r->team.empty()?nullptr:r->team.c_str()),usersize,bytes);
             else if(operation==5) {
                 if(usersize!=20) result=22;
                 else for(size_t i=0;i<40;i+=2)bytes.push_back(std::stoul(r->cdhash.substr(i,2),nullptr,16));
+            } else if (operation == 7 || operation == 16) {
+                const Xsim::BlobSpan* span = nullptr;
+                bool wrapHeader = false;
+                Xsim::selectEntitlementSpan(*r, operation, simSectionPolicy, span, wrapHeader, entSource);
+                const uint32_t entMagic = (operation == 7) ? 0xfade7171U : 0xfade7172U;
+                result = Xsim::entitlementBlobBytes(true, entMagic, span, wrapHeader,
+                    Xsim::SignatureCatalog::get().entitlementPack, usersize, bytes);
             } else {
                 uint32_t flags = 0x20000001U;
                 uint32_t platformFlags = 0;
@@ -582,6 +596,12 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                 std::memcpy(bytes.data(), &flags, 4);
             }
             if(!bytes.empty() && (output||operation!=0) && !caller->_readOrWriteMemory(true,output,bytes.data(),bytes.size(),nullptr,true)) return -14;
+            if (operation == 7 || operation == 16) {
+                processLog.warning() << "XSIM_CSOPS_ENTITLEMENTS caller=" << caller->id() << " target=" << target->id()
+                    << " audit_pid=" << current.auditPid << " audit_version=" << current.auditVersion
+                    << " op=" << operation << " result=" << -result << " bytes=" << bytes.size()
+                    << " source=" << entSource << " identity=" << r->identifier << processLog.endLog;
+            }
             processLog.warning()<<"XSIM_CATALOG_REPLY caller="<<caller->id()<<" target="<<target->id()
                 <<" audit_pid="<<current.auditPid<<" audit_version="<<current.auditVersion<<" op="<<operation
                 <<" result="<<-result<<" bytes="<<bytes.size()<<" image="<<r->image<<" identity="<<r->identifier<<processLog.endLog;
@@ -610,6 +630,8 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
     }
     uint32_t flags = 0;
     std::vector<unsigned char> identityOutput; int operationError=0;
+    const char* entSource = "absent";
+    std::string entIdentity;
     Xsim::StartupIdentity targetIdentity{};
     {
         std::unique_lock lock(target->_rwlock);
@@ -637,6 +659,19 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         if(operation==11 || operation==14) shadowError=Xsim::identityBytes(bool(catalogRecord),catalogRecord ?
             (operation==11 ? catalogRecord->identifier.c_str() : (catalogRecord->team.empty()?nullptr:catalogRecord->team.c_str())):nullptr,usersize,predicted);
         else if(operation==5) shadowError=usersize!=20 ? 22 : catalogRecord ? 0 : 45;
+        else if(operation==7 || operation==16) {
+            if (catalogRecord) {
+                const Xsim::BlobSpan* shadowSpan = nullptr;
+                bool shadowWrap = false;
+                const char* shadowSource = "absent";
+                Xsim::selectEntitlementSpan(*catalogRecord, operation, simSectionPolicy, shadowSpan, shadowWrap, shadowSource);
+                const uint32_t entMagic = (operation == 7) ? 0xfade7171U : 0xfade7172U;
+                shadowError = Xsim::entitlementBlobBytes(true, entMagic, shadowSpan, shadowWrap,
+                    Xsim::SignatureCatalog::get().entitlementPack, usersize, predicted);
+            } else {
+                shadowError = 45;
+            }
+        }
         else if(operation==0) shadowError=catalogRecord ? 0 : 45;
         processLog.warning() << "XSIM_CATALOG_SHADOW caller=" << caller->id() << " target=" << target->id()
             << " target_nspid=" << target->nsid() << " audit_pid=" << targetIdentity.auditPid << " audit_version=" << targetIdentity.auditVersion
@@ -666,6 +701,17 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                     << " springboard_valid=" << springboardValid << " result=" << -operationError << processLog.endLog;
                 return -operationError;
             }
+        } else if (operation == 7 || operation == 16) {
+            if (!catalogRecord) return -45;
+            if (!signedValid) return -22;
+            const Xsim::BlobSpan* span = nullptr;
+            bool wrapHeader = false;
+            Xsim::selectEntitlementSpan(*catalogRecord, operation, simSectionPolicy, span, wrapHeader, entSource);
+            const uint32_t entMagic = (operation == 7) ? 0xfade7171U : 0xfade7172U;
+            operationError = Xsim::entitlementBlobBytes(true, entMagic, span, wrapHeader,
+                Xsim::SignatureCatalog::get().entitlementPack, usersize, identityOutput);
+            entIdentity = catalogRecord->identifier;
+            if (operationError && identityOutput.empty()) return -operationError;
         } else if (operation == 5) {
             // XNU kern_proc.c:3706-3722: CS_OPS_CDHASH needs an exact
             // CS_CDHASH_LEN (20) byte buffer, else EINVAL. Only the scoped
@@ -698,6 +744,8 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                 caller->_startupBinding.validateCurrent(callerIdentity, startupLoader)) return -45;
         if (operation == 11 || operation == 14) {
             if (!caller->_readOrWriteMemory(true,output,identityOutput.data(),identityOutput.size(),nullptr,true)) return -14;
+        } else if (operation == 7 || operation == 16) {
+            if (!caller->_readOrWriteMemory(true,output,identityOutput.data(),identityOutput.size(),nullptr,true)) return -14;
         } else if (operation == 5) {
             if (!caller->_readOrWriteMemory(true,output,identityOutput.data(),identityOutput.size(),nullptr,true)) return -14;
         } else if (output && !caller->_readOrWriteMemory(true, output, &flags, sizeof(flags), nullptr, true)) return -14;
@@ -710,6 +758,13 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             << " identity=" << (identityOutput.size() > 8 ?
                 std::string(reinterpret_cast<const char*>(identityOutput.data()+8)) : std::string("absent"))
             << processLog.endLog;
+        return -operationError;
+    }
+    if (operation == 7 || operation == 16) {
+        processLog.warning() << "XSIM_CSOPS_ENTITLEMENTS caller=" << caller->id() << " target=" << target->id()
+            << " audit_pid=" << targetIdentity.auditPid << " audit_version=" << targetIdentity.auditVersion
+            << " op=" << operation << " result=" << -operationError << " bytes=" << identityOutput.size()
+            << " source=" << entSource << " identity=" << entIdentity << processLog.endLog;
         return -operationError;
     }
     if (operation == 5) {
