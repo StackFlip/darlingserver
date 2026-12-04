@@ -230,6 +230,11 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 		++it;
 	}
 	if (it == _process->_threads.end()) {
+		if (_process.get() == Process::kernelProcess().get()) {
+			// Kernel-async runners are started without registerWithProcess(),
+			// so the kernel process has no table entry to remove for them.
+			return;
+		}
 		throw std::runtime_error("Thread was not registered with Process");
 	}
 	_process->_threads.erase(it);
@@ -900,7 +905,11 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 	} while (permanent);
 
 	self = nullptr;
-	DarlingServer::Thread::currentThread()->terminate();
+	// terminate() parks this microthread for good, so this frame is never
+	// unwound and a shared_ptr temporary here would never be released. It
+	// would be the thread's last reference, pinning the Thread and its stack.
+	auto* current = DarlingServer::Thread::currentThread().get();
+	current->terminate();
 	__builtin_unreachable();
 };
 

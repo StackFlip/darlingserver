@@ -111,6 +111,10 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
 
 	dtape_mutex_assert(mutex, false);
 
+	if (!libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
+		return FALSE;
+	}
+
 	if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
 		// lock successfully acquired
 		mutex->dtape_owner = (uintptr_t)xthread;
@@ -118,6 +122,8 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 		return TRUE;
 	}
+
+	libsimple_lock_unlock(&mutex->dtape_queue_lock);
 
 	// lock not acquired
 	return FALSE;

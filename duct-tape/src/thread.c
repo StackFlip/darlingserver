@@ -70,7 +70,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 
 	thread->xnu_thread.wait_result = THREAD_WAITING;
 	thread->xnu_thread.options = THREAD_ABORTSAFE;
-	thread->xnu_thread.state = TH_RUN;
+	__atomic_store_n(&thread->xnu_thread.state, TH_RUN, __ATOMIC_RELEASE);
 
 	os_ref_init_count(&thread->xnu_thread.ref_count, NULL, 1);
 
@@ -144,8 +144,8 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	while (thread->xnu_thread.wait_timer_active > 0);
 
 	// pull the thread from any waitqs it might have been waiting on
-	thread->xnu_thread.state |= TH_TERMINATE;
-	thread->xnu_thread.state &= ~(TH_UNINT);
+	__atomic_fetch_or(&thread->xnu_thread.state, TH_TERMINATE, __ATOMIC_ACQ_REL);
+	__atomic_fetch_and(&thread->xnu_thread.state, ~(TH_UNINT), __ATOMIC_ACQ_REL);
 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 
 	thread_unlock(&thread->xnu_thread);
@@ -169,12 +169,12 @@ void dtape_thread_entering(dtape_thread_t* thread) {
 	/* Entry also runs when resuming a parked microthread. Only a real
 	 * wake may clear TH_WAIT; otherwise the wait gate consumes the
 	 * still-pending THREAD_WAITING result as if it were complete. */
-	thread->xnu_thread.state |= TH_RUN;
+	__atomic_fetch_or(&thread->xnu_thread.state, TH_RUN, __ATOMIC_ACQ_REL);
 	thread->xnu_thread.block_hint = kThreadWaitNone;
 };
 
 void dtape_thread_exiting(dtape_thread_t* thread) {
-	thread->xnu_thread.state &= ~TH_RUN;
+	__atomic_fetch_and(&thread->xnu_thread.state, ~TH_RUN, __ATOMIC_ACQ_REL);
 };
 
 void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, uintptr_t dispatch_qaddr) {
@@ -437,7 +437,7 @@ void dtape_thread_release(dtape_thread_t* thread) {
 
 void dtape_thread_sigexc_enter(dtape_thread_t* thread) {
 	thread_lock(&thread->xnu_thread);
-	thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
+	__atomic_fetch_and(&thread->xnu_thread.state, ~(TH_UNINT | TH_WAIT), __ATOMIC_ACQ_REL);
 	thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	thread_unlock(&thread->xnu_thread);
@@ -469,8 +469,8 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 
 void dtape_thread_dying(dtape_thread_t* thread) {
 	thread_lock(&thread->xnu_thread);
-	thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
-	thread->xnu_thread.state |= TH_TERMINATE;
+	__atomic_fetch_and(&thread->xnu_thread.state, ~(TH_UNINT | TH_WAIT), __ATOMIC_ACQ_REL);
+	__atomic_fetch_or(&thread->xnu_thread.state, TH_TERMINATE, __ATOMIC_ACQ_REL);
 	thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	thread_unlock(&thread->xnu_thread);
@@ -484,8 +484,8 @@ void dtape_thread_abort_wait(dtape_thread_t* thread) {
 	 * instead of staying parked on its semaphore. No-op when the thread
 	 * holds no registered wait. */
 	thread_lock(&thread->xnu_thread);
-	if (thread->xnu_thread.state & TH_WAIT) {
-		thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
+	if (__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) {
+		__atomic_fetch_and(&thread->xnu_thread.state, ~(TH_UNINT | TH_WAIT), __ATOMIC_ACQ_REL);
 		thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
 		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	}
@@ -548,7 +548,7 @@ wait_result_t thread_block_parameter(thread_continue_t continuation, void* param
 	 * without completing its registered XNU wait. Keep the wait and its
 	 * deadline intact until a real wake clears TH_WAIT. XNU's scheduler
 	 * enforces this before returning from thread_block_reason(). */
-	while (thread->xnu_thread.state & TH_WAIT) {
+	while (__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) {
 		/* Publish each park under the same lock used by thread_unblock,
 		 * including a second park after an unrelated scheduler resume. */
 		libsimple_lock_lock(&thread->wait_publication_lock);
@@ -587,8 +587,13 @@ boolean_t thread_unblock(thread_t xthread, wait_result_t wresult) {
 		}
 		xthread->wait_timer_is_set = FALSE;
 	}
-	xthread->state = (xthread->state | TH_RUN) &
-	    ~(TH_WAIT | TH_UNINT | TH_WAIT_REPORT);
+	int old_state = __atomic_load_n(&xthread->state, __ATOMIC_RELAXED);
+	int new_state;
+	do {
+		new_state = (old_state | TH_RUN) &
+		    ~(TH_WAIT | TH_UNINT | TH_WAIT_REPORT);
+	} while (!__atomic_compare_exchange_n(&xthread->state, &old_state, new_state,
+	    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
 
 	libsimple_lock_lock(&thread->wait_publication_lock);
 	dtape_hooks->thread_resume(thread->context);
@@ -603,7 +608,7 @@ kern_return_t thread_go(thread_t thread, wait_result_t wresult, waitq_options_t 
 
 wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interruptible_orig) {
 	dtape_stub_safe();
-	thread->state = TH_WAIT;
+	__atomic_store_n(&thread->state, TH_WAIT, __ATOMIC_RELEASE);
 	thread->wait_result = THREAD_WAITING;
 	thread->block_hint = thread->pending_block_hint;
 	thread->pending_block_hint = kThreadWaitNone;
@@ -635,7 +640,7 @@ kern_return_t kernel_thread_create(thread_continue_t continuation, void* paramet
 
 	thread->xnu_thread.continuation = continuation;
 	thread->xnu_thread.parameter = parameter;
-	thread->xnu_thread.state = TH_WAIT | TH_UNINT;
+	__atomic_store_n(&thread->xnu_thread.state, TH_WAIT | TH_UNINT, __ATOMIC_RELEASE);
 
 	dtape_hooks->thread_setup(thread->context, thread_continuation_callback, thread);
 
@@ -1513,7 +1518,7 @@ void thread_release(thread_t xthread) {
 	 * end interrupted; otherwise the stale THREAD_WAITING (-1) published
 	 * at registration would reach a wait-result conversion. */
 	thread_lock(&thread->xnu_thread);
-	if (xthread->state & TH_WAIT) {
+	if (__atomic_load_n(&xthread->state, __ATOMIC_ACQUIRE) & TH_WAIT) {
 		xthread->wait_result = THREAD_INTERRUPTED;
 		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	}
@@ -1738,7 +1743,7 @@ clear_wait_internal(
 	struct waitq *waitq = thread->waitq;
 
 	do {
-		if (wresult == THREAD_INTERRUPTED && (thread->state & TH_UNINT)) {
+		if (wresult == THREAD_INTERRUPTED && (__atomic_load_n(&thread->state, __ATOMIC_ACQUIRE) & TH_UNINT)) {
 			return KERN_FAILURE;
 		}
 
@@ -1758,7 +1763,7 @@ clear_wait_internal(
 		}
 
 		/* TODO: Can we instead assert TH_TERMINATE is not set?  */
-		if ((thread->state & (TH_WAIT | TH_TERMINATE)) == TH_WAIT) {
+		if ((__atomic_load_n(&thread->state, __ATOMIC_ACQUIRE) & (TH_WAIT | TH_TERMINATE)) == TH_WAIT) {
 			return thread_go(thread, wresult, WQ_OPTION_NONE);
 		} else {
 			return KERN_NOT_WAITING;
@@ -2057,8 +2062,8 @@ thread_start_in_assert_wait(
 	/* clear out startup condition (safe because thread not started yet) */
 	thread_lock(thread);
 	assert(!thread->started);
-	assert((thread->state & (TH_WAIT | TH_UNINT)) == (TH_WAIT | TH_UNINT));
-	thread->state &= ~(TH_WAIT | TH_UNINT);
+	assert((__atomic_load_n(&thread->state, __ATOMIC_ACQUIRE) & (TH_WAIT | TH_UNINT)) == (TH_WAIT | TH_UNINT));
+	__atomic_fetch_and(&thread->state, ~(TH_WAIT | TH_UNINT), __ATOMIC_ACQ_REL);
 	thread_unlock(thread);
 
 	/* assert wait interruptibly forever */
