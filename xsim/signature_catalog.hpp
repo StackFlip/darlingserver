@@ -107,9 +107,11 @@ public:
     }
     // Publication is rollout only, never an authorization predicate.
     bool publish(const StartupIdentity& id) const {
-#ifdef XSIM_CATALOG_PUBLISH_IMAGE
-        auto r=current(id,SignatureCatalog::get().generation);
-        return r && r->image==XSIM_CATALOG_PUBLISH_IMAGE;
+#if defined(XSIM_CATALOG_PUBLISH_ALL)
+        return current(id, SignatureCatalog::get().generation) != nullptr;
+#elif defined(XSIM_CATALOG_PUBLISH_IMAGE)
+        auto r = current(id, SignatureCatalog::get().generation);
+        return r && r->image == XSIM_CATALOG_PUBLISH_IMAGE;
 #else
         (void)id; return false;
 #endif

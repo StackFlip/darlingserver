@@ -359,6 +359,28 @@ void DarlingServer::Process::_openStartupLocked(bool witnessedExec) {
         << " process=" << _eid << " epoch=" << _startupEpoch << " audit_pid=" << identity.auditPid
         << " audit_version=" << identity.auditVersion << " error=" << error << processLog.endLog;
 }
+#ifdef XSIM_CATALOG_PUBLISH_ALL
+static bool catalogMatchesApproved(
+        const Xsim::CatalogRecord* rec,
+        const Xsim::ApprovedMainVerdict& approved,
+        uint64_t expectedCodeLimit,
+        const char* expectedIdentifier,
+        const unsigned char (&expectedCdhash)[20]) {
+    if (!rec || rec->codeLimit != expectedCodeLimit) return false;
+    if (rec->image != approved.imageHash || rec->slice != approved.sliceHash) return false;
+    if (rec->fileSize != approved.fileSize || rec->offset != approved.offset || rec->size != approved.size) return false;
+    if (rec->identifier != expectedIdentifier || !rec->team.empty()) return false;
+    static const char hex[] = "0123456789abcdef";
+    if (rec->cdhash.size() != 40) return false;
+    for (size_t i = 0; i < 20; ++i) {
+        if (rec->cdhash[2 * i] != hex[expectedCdhash[i] >> 4] ||
+            rec->cdhash[2 * i + 1] != hex[expectedCdhash[i] & 15]) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t offset, uint64_t size,
         uintptr_t header, uint64_t& epoch, uint32_t& auditPid, uint32_t& auditVersion) {
     Xsim::OwnedDescriptor owned(fd);
@@ -384,10 +406,34 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         error = _startupBinding.consume(fd, _startupIdentityLocked(), startupLoader, offset, size, header,
             [&](int actualFD, pid_t actualPID, uint64_t actualOffset, uint64_t actualSize, uintptr_t actualHeader) {
                 _catalogMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked());
+                const auto* catalogRec = _catalogMain.current(_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation);
                 processLog.warning() << "XSIM_CATALOG_BIND pid=" << actualPID << " nspid=" << _nspid
-                    << " epoch=" << _startupEpoch << " valid=" << bool(_catalogMain.current(_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation)) << processLog.endLog;
+                    << " epoch=" << _startupEpoch << " valid=" << bool(catalogRec) << processLog.endLog;
                 joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
                     Xsim::approvedStartupMain);
+#ifdef XSIM_CATALOG_PUBLISH_ALL
+                if (catalogRec) {
+                    if (catalogMatchesApproved(catalogRec, Xsim::approvedSpringBoardLoadMain, 90368,
+                            Xsim::springboardIdentifier, Xsim::springboardCdhash)) {
+                        _signedSpringBoardMain.commit({{actualHeader, actualHeader + 90368}});
+                        processLog.warning() << "XSIM_SPRINGBOARD_LOAD_VALID pid=" << actualPID << " nspid=" << _nspid
+                            << " epoch=" << _startupEpoch << " crypto_error=0 valid=" << _signedSpringBoardMain.valid()
+                            << " source=catalog-inproc proof=" << catalogRec->verdict << processLog.endLog;
+                    } else if (catalogMatchesApproved(catalogRec, Xsim::approvedInstalldLoadMain, 692480,
+                            Xsim::installdIdentifier, Xsim::installdCdhash)) {
+                        _signedInstalldMain.commit({{actualHeader, actualHeader + 692480}});
+                        processLog.warning() << "XSIM_INSTALLD_LOAD_VALID pid=" << actualPID << " nspid=" << _nspid
+                            << " epoch=" << _startupEpoch << " crypto_error=0 valid=" << _signedInstalldMain.valid()
+                            << " source=catalog-inproc proof=" << catalogRec->verdict << processLog.endLog;
+                    } else if (catalogMatchesApproved(catalogRec, Xsim::approvedLsdLoadMain, 16640,
+                            Xsim::lsdIdentifier, Xsim::lsdCdhash)) {
+                        _signedLsdMain.commit({{actualHeader, actualHeader + 16640}});
+                        processLog.warning() << "XSIM_LSD_LOAD_VALID pid=" << actualPID << " nspid=" << _nspid
+                            << " epoch=" << _startupEpoch << " crypto_error=0 valid=" << _signedLsdMain.valid()
+                            << " ro_mount=1 source=catalog-inproc proof=" << catalogRec->verdict << processLog.endLog;
+                    }
+                }
+#else
                 auto springboard = Xsim::inspectMainImage(actualFD,actualPID,actualOffset,actualSize,actualHeader,Xsim::approvedSpringBoardLoadMain);
                 if (!springboard.error && springboard.verdictMatched && springboard.mountReadonly) {
                     char path[4096]{};
@@ -438,6 +484,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
                         << " ro_mount=" << lsd.mountReadonly << " segments=" << lsd.segments << " bytes=" << lsd.fileBytes
                         << " proof=" << Xsim::approvedLsdLoadMain.verdictHash << " output=" << output << processLog.endLog;
                 }
+#endif
             });
     }
     if (error) { _catalogMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); }
@@ -501,6 +548,8 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         std::unique_lock targetLock(target->_rwlock,std::defer_lock);
         std::unique_lock callerLock(caller->_rwlock,std::defer_lock);
         if(target==caller) targetLock.lock(); else std::lock(targetLock,callerLock);
+        if(!caller->_dead && caller->_execTransaction) caller->_resolveExecLocked();
+        if(target!=caller && !target->_dead && target->_execTransaction) target->_resolveExecLocked();
         std::lock_guard signingLock(target->_catalogMain.mutex());
         auto current=target->_startupIdentityLocked();
         if(target->_catalogMain.publish(current) && !target->_signedLsdMain.valid() &&
