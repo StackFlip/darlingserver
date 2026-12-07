@@ -30,7 +30,7 @@
 #include <sys/systm.h>
 #include <stdlib.h>
 
-enum { ATTACH=1, REMOVE=2, BIND=3, UNBIND=4, DESTROY=5, INSPECT=6, SETPRIORITY=7, DONATION=8 };
+enum { ATTACH=1, REMOVE=2, BIND=3, UNBIND=4, DESTROY=5, INSPECT=6, SETPRIORITY=7, DONATION=8, UPDATE_INHERITOR=9 };
 /* Layout and check codes of native/workloop_sync_ipc_refusal.h. */
 enum { BIND_OWNER=1, BIND_LOOP_TURNSTILE=2, BIND_NOTE_TURNSTILE=4, BIND_TARGET=7 };
 struct bind_detail {int check;unsigned int name;int donor_tid,donor_priority,servicer_tid,servicer_priority,ts_priority,base_pri;};
@@ -197,6 +197,38 @@ int dtape_workloop_sync_ipc_backend(uint32_t op,uint64_t id,uint32_t name,
         if(!loop->notes && loop->queue.kqwl_owner){assert(bound_loops);--bound_loops;}
         filt_wldetach_sync_ipc(&old->kn);free(old);
         if(!loop->notes && !loop->queue.kqwl_owner){*slot=loop->next;release_loop(loop);}
+        goto out;
+    }
+    if(op==UPDATE_INHERITOR) {
+        if(loop) {
+            if(!servicer) {
+                bind_thread(loop,THREAD_NULL);
+                if(!loop->notes){*slot=loop->next;release_loop(loop);}
+            } else {
+                supplied=port_name_to_thread(servicer,PORT_TO_THREAD_NONE);
+                if(target_live(supplied,task)){error=45;goto out;}
+                int values[4]={-1,-1,-1,-1};
+                if(loop->queue.kqwl_turnstile->ts_priority>supplied->base_pri ||
+                   dtape_sync_ipc_linux_check(dtape_thread_for_xnu_thread(supplied)->context,NULL,values)) {
+                    error=45;goto out;
+                }
+                for(struct sync_note *note=loop->notes;note;note=note->next) {
+                    ipc_port_t port=ip_from_mq(note->kn.kn_mqueue);ip_lock(port);
+                    if(port->ip_sync_link_state==PORT_SYNC_LINK_WORKLOOP_KNOTE &&
+                       port->ip_sync_inheritor_knote==&note->kn) {
+                        thread_t donor=port->ip_messages.imq_srp_owner_thread;
+                        struct turnstile *donation=*port_rcv_turnstile_address(port);
+                        if((donation && donation->ts_priority>supplied->base_pri) ||
+                           dtape_sync_ipc_linux_check(dtape_thread_for_xnu_thread(supplied)->context,
+                               donor?dtape_thread_for_xnu_thread(donor)->context:NULL,values)) {
+                            error=45;
+                        }
+                    }
+                    ip_unlock(port);if(error)goto out;
+                }
+                bind_thread(loop,supplied);
+            }
+        }
         goto out;
     }
     if(op!=ATTACH && op!=BIND){error=45;goto out;}

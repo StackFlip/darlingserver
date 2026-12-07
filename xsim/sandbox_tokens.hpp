@@ -46,7 +46,8 @@ inline bool supportedClass(const std::string& klass) {
         isMachServiceClass(klass);
 }
 inline bool validFlags(uint64_t flags,bool targeted) {
- if(flags & ~0x30043ULL) return false;
+ /* 0x10 = _SANDBOX_EXTENSION_NO_REPORT (libsystem_sandbox.dylib+0x416c). */
+ if(flags & ~0x30053ULL) return false;
  uint64_t tbits=flags & 0x30000ULL;
  if(tbits!=0 && tbits!=0x30000ULL) return false;
  return targeted==(tbits==0x30000ULL);
