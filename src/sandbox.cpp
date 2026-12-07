@@ -161,16 +161,18 @@ void DarlingServer::Call::Sandbox::processCall() {
    if(_body.request==5) {
     IssueWire w{};
     if(read(_body.address,&w,sizeof(w))) {
-     tokenLog.warning()<<"XSIM_TOKEN_WIRE call=5 bytes=56 class_ptr="<<w.klass<<" type="<<w.type<<" path_ptr="<<w.path
+     tokenLog.debug()<<"XSIM_TOKEN_WIRE call=5 bytes=56 class_ptr="<<w.klass<<" type="<<w.type<<" path_ptr="<<w.path
        <<" flags="<<w.flags<<" output="<<w.output<<" pid="<<w.pid<<" version="<<w.version<<tokenLog.endLog;
      flags=w.flags;targetPid=w.pid;targetVersion=w.version;
      result=string(w.klass,klass,256);
      if(!result)result=string(w.path,path,4096);
-     if(!result && (w.type || (flags!=0 && flags!=0x30000) ||
-          (flags==0 && (w.pid||w.version)) || (flags==0x30000 && (!w.pid||w.pid>INT32_MAX||w.version>UINT32_MAX))))result=-13;
+     bool machClass=isMachServiceClass(klass);
+     bool targeted=(flags&0x30000ULL)==0x30000ULL;
+     if(!result && ((machClass?(w.type!=1):(w.type!=0)) || !validFlags(flags,targeted) ||
+          (!targeted && (w.pid||w.version)) || (targeted && (!w.pid||w.pid>INT32_MAX||w.version>UINT32_MAX))))result=-13;
      Identity target{};std::shared_ptr<Process> targetProcess;
      std::shared_lock<std::shared_mutex> targetLock;
-     if(!result && flags==0x30000) {
+     if(!result && targeted) {
       auto found=processRegistry().lookupEntryByNSID(w.pid);targetProcess=found?*found:nullptr;
       if(!targetProcess)result=-3;
       else {
@@ -180,18 +182,26 @@ void DarlingServer::Call::Sandbox::processCall() {
       }
      }
      std::string normalized;
-     if(!result)result=authorizePath(process->id(),thread->id(),process->_cachedVchrootPath,path,normalized);
+     if(!result) {
+      if(machClass) {
+       if(path.empty() || path.find('/')!=std::string::npos)result=-13;
+       else normalized=path;
+      } else {
+       bool needWrite=(klass=="com.apple.app-sandbox.read-write");
+       result=authorizePath(process->id(),thread->id(),process->_cachedVchrootPath,path,normalized,needWrite);
+      }
+     }
      // This checks the verified record, independently of its publication selector.
      // Replace this authority rule with authenticated entitlement policy later.
      bool authority=process->_catalogMain.current(process->_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation)!=nullptr;
      authorityBit=authority;
-     if(!result)result=Service::get().issue(owner,target,flags==0x30000,klass,normalized,flags,now(),authority,
+     if(!result)result=Service::get().issue(owner,target,targeted,klass,normalized,flags,now(),authority,
        [&](const std::string& token){return !publish || copy(w.output,token.c_str(),token.size()+1);});
     }
    } else if(_body.request==6) {
     ConsumeWire w{};std::string token;
     if(read(_body.address,&w,sizeof(w))) {
-     tokenLog.warning()<<"XSIM_TOKEN_WIRE call=6 bytes=24 length="<<w.length<<" output="<<w.output<<tokenLog.endLog;
+     tokenLog.debug()<<"XSIM_TOKEN_WIRE call=6 bytes=24 length="<<w.length<<" output="<<w.output<<tokenLog.endLog;
      if(w.length<2 || w.length>0x800)result=-22;
      else {
       token.resize(w.length);
@@ -204,15 +214,19 @@ void DarlingServer::Call::Sandbox::processCall() {
    } else {
     ReleaseWire w{};
     if(read(_body.address,&w,sizeof(w))) {
-     tokenLog.warning()<<"XSIM_TOKEN_WIRE call=7 bytes=24 handle="<<w.handle<<" reserved="<<w.reserved1<<":"<<w.reserved2<<tokenLog.endLog;
+     tokenLog.debug()<<"XSIM_TOKEN_WIRE call=7 bytes=24 handle="<<w.handle<<" reserved="<<w.reserved1<<":"<<w.reserved2<<tokenLog.endLog;
      result=(w.reserved1||w.reserved2)?-22:Service::get().release(owner,w.handle,&seen);
      klass=seen.klass;path=seen.path;
     }
    }
-   tokenLog.warning()<<"XSIM_TOKEN call="<<_body.request<<" pid="<<process->nsid()<<" birth="<<owner.birth
-     <<" generation="<<owner.generation<<" class="<<klass<<" path="<<path<<" flags="<<flags
-     <<" target="<<targetPid<<":"<<targetVersion<<" predicted="<<result<<" publish="<<publish
-     <<" authority="<<authorityBit<<" handle="<<seen.handle<<tokenLog.endLog;
+   auto logToken=[&](DarlingServer::Log::Stream&& stream) {
+    stream<<"XSIM_TOKEN call="<<_body.request<<" pid="<<process->nsid()<<" birth="<<owner.birth
+      <<" generation="<<owner.generation<<" class="<<klass<<" path="<<path<<" flags="<<flags
+      <<" target="<<targetPid<<":"<<targetVersion<<" predicted="<<result<<" publish="<<publish
+      <<" authority="<<authorityBit<<" handle="<<seen.handle<<tokenLog.endLog;
+   };
+   if(result!=0 || authorityBit==0) logToken(tokenLog.warning());
+   else logToken(tokenLog.debug());
    send(publish?result:-78,0);return;
   }
   if(!code && (policy!="Sandbox" || _body.request!=2))code=-78;

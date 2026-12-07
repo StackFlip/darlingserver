@@ -1,5 +1,6 @@
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/duct-tape/stubs.h>
+#include <darlingserver/duct-tape/log.h>
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
@@ -619,7 +620,7 @@ static kern_return_t shim_psynch_wait_wakeup(uintptr_t kwq, struct ksyn_waitq_el
 //
 
 static void shim___pthread_testcancel(int presyscall) {
-	dtape_stub();
+	dtape_log_debug("stub: shim___pthread_testcancel");
 };
 
 static void* shim_uthread_get_uukwe(struct uthread* uthread) {
@@ -628,7 +629,7 @@ static void* shim_uthread_get_uukwe(struct uthread* uthread) {
 };
 
 static int shim_uthread_is_cancelled(struct uthread* uthread) {
-	dtape_stub();
+	dtape_log_debug("stub: shim_uthread_is_cancelled");
 	return 0;
 };
 

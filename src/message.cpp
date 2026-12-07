@@ -559,18 +559,20 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 bool DarlingServer::MessageQueue::receiveMany(int socket) {
 	bool canReadMore = true;
 	std::unique_lock lock(_lock);
-	struct mmsghdr mmsgs[16];
+	static constexpr size_t kBatchSize = 16;
+	if (_recvScratch.size() != kBatchSize) {
+		_recvScratch.resize(kBatchSize);
+	}
+	struct mmsghdr mmsgs[kBatchSize];
 	int ret = 0;
 
 	while (ret >= 0) {
-		std::array<Message, sizeof(mmsgs) / sizeof(*mmsgs)> messages;
-
-		for (size_t i = 0; i < messages.size(); ++i) {
-			mmsgs[i].msg_hdr = messages[i].rawHeader();
+		for (size_t i = 0; i < kBatchSize; ++i) {
+			mmsgs[i].msg_hdr = _recvScratch[i].rawHeader();
 			mmsgs[i].msg_len = 0;
 		}
 
-		ret = recvmmsg(socket, mmsgs, sizeof(mmsgs) / sizeof(*mmsgs), MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
+		ret = recvmmsg(socket, mmsgs, kBatchSize, MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
 
 		if (ret < 0) {
 			if (errno == EAGAIN) {
@@ -583,11 +585,12 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 			}
 		}
 
-		for (size_t i = 0; i < ret; ++i) {
-			messages[i].rawHeader() = mmsgs[i].msg_hdr;
-			messages[i].data().resize(mmsgs[i].msg_len);
-			messages[i].setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
-			_messages.push_back(std::move(messages[i]));
+		for (size_t i = 0; i < static_cast<size_t>(ret); ++i) {
+			_recvScratch[i].rawHeader() = mmsgs[i].msg_hdr;
+			_recvScratch[i].data().resize(mmsgs[i].msg_len);
+			_recvScratch[i].setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
+			_messages.push_back(std::move(_recvScratch[i]));
+			_recvScratch[i] = Message();
 		}
 	}
 

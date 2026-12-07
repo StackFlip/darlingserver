@@ -8,24 +8,13 @@
 namespace XsimTokens {
 // Conservative read/traverse subset using the issuer's real filesystem IDs
 // and groups, not the server's authority. ACLs and symlink paths refuse.
-// Visible extended attributes on fd: 0 none, 1 some, -1 unanswerable.
-// A size-only flistxattr(fd,NULL,0) is an upper bound, not the list: on
-// overlayfs it counts the layer's private trusted.overlay.* names, which the
-// buffered call filters out (measured 2026-11-20 on the container root: size
-// 44, list empty). Only the buffered list says whether metadata exists that
-// this walker does not model.
+// Non-user extended attributes on fd: 0 none (or only user.*), 1 some non-user.*, -1 unanswerable.
 template<class List>
 inline int visibleXattrs(int fd,List list) {
- std::string names(256,'\0');
- for(;;) {
-  ssize_t n=list(fd,names.data(),names.size());
-  if(n>=0)return n>0?1:0;
-  if(errno!=ERANGE || names.size()>=65536)return -1;
-  names.resize(names.size()*4);
- }
+ return XsimSandboxCall12::visibleNonUserXattrs(fd,list);
 }
 inline int visibleXattrs(int fd) {
- return visibleXattrs(fd,[](int f,char* b,size_t s){return flistxattr(f,b,s);});
+ return XsimSandboxCall12::visibleNonUserXattrs(fd);
 }
 inline int pathPermission(const XsimSandboxCall12::OperatingCredential& c,const struct stat& st,int needed) {
  if(c.uid[3]==0 && c.dacOverride)return 0;
@@ -46,7 +35,7 @@ inline bool completeGroups(long pid,long tid,const XsimSandboxCall12::OperatingC
  }
  return false;
 }
-inline int authorizePath(long pid,long tid,const std::string& vroot,const std::string& path,std::string& normalized) {
+inline int authorizePath(long pid,long tid,const std::string& vroot,const std::string& path,std::string& normalized,bool needWrite=false) {
  using namespace XsimSandboxCall12;
  OperatingCredential before{},after{};
  if(captureOperating(pid,tid,before) || !completeGroups(pid,tid,before))return -45;
@@ -77,7 +66,7 @@ inline int authorizePath(long pid,long tid,const std::string& vroot,const std::s
  if(!code && fstat(fd,&st))code=error(errno);
  if(!code && !(S_ISREG(st.st_mode)||S_ISDIR(st.st_mode)))code=-45;
  if(!code && visibleXattrs(fd)!=0)code=-45;
- if(!code)code=pathPermission(before,st,S_ISDIR(st.st_mode)?5:4);
+ if(!code)code=pathPermission(before,st,S_ISDIR(st.st_mode)?(needWrite?7:5):(needWrite?6:4));
  close(fd);
  if(captureOperating(pid,tid,after)||!completeGroups(pid,tid,after)||!sameOperating(before,after))return -35;
  return code;

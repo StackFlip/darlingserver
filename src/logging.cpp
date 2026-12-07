@@ -101,16 +101,37 @@ static void crashSignalHandler(int sig, siginfo_t* info, void* uctx) {
 		writeHex(fd, reinterpret_cast<uintptr_t>(info ? info->si_addr : nullptr));
 #ifdef __x86_64__
 		uintptr_t rip = 0;
+		uintptr_t rsp = 0;
+		uintptr_t rbp = 0;
+		uintptr_t rax = 0;
 		if (uctx) {
 			const auto* uc = static_cast<const ucontext_t*>(uctx);
 			rip = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+			rsp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]);
+			rbp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RBP]);
+			rax = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RAX]);
 		}
 		writeLiteral(fd, " rip=0x");
 		writeHex(fd, rip);
+		writeLiteral(fd, " rsp=0x");
+		writeHex(fd, rsp);
+		writeLiteral(fd, " rbp=0x");
+		writeHex(fd, rbp);
+		writeLiteral(fd, " rax=0x");
+		writeHex(fd, rax);
+		if (rip == 0 && rsp > 0x10000U && (rsp & 7U) == 0) {
+			void* caller = *reinterpret_cast<void* const*>(rsp);
+			writeLiteral(fd, " caller_at_rsp=0x");
+			writeHex(fd, reinterpret_cast<uintptr_t>(caller));
+			writeLiteral(fd, "\n");
+			::backtrace_symbols_fd(&caller, 1, fd);
+		} else {
+			writeLiteral(fd, "\n");
+		}
 #else
 		(void)uctx;
-#endif
 		writeLiteral(fd, "\n");
+#endif
 		void* frames[32];
 		int n = ::backtrace(frames, 32);
 		if (n > 0) {

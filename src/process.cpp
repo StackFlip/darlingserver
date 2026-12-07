@@ -407,7 +407,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
             [&](int actualFD, pid_t actualPID, uint64_t actualOffset, uint64_t actualSize, uintptr_t actualHeader) {
                 _catalogMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked());
                 const auto* catalogRec = _catalogMain.current(_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation);
-                processLog.warning() << "XSIM_CATALOG_BIND pid=" << actualPID << " nspid=" << _nspid
+                processLog.debug() << "XSIM_CATALOG_BIND pid=" << actualPID << " nspid=" << _nspid
                     << " epoch=" << _startupEpoch << " valid=" << bool(catalogRec) << processLog.endLog;
                 joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
                     Xsim::approvedStartupMain);
@@ -597,12 +597,12 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             }
             if(!bytes.empty() && (output||operation!=0) && !caller->_readOrWriteMemory(true,output,bytes.data(),bytes.size(),nullptr,true)) return -14;
             if (operation == 7 || operation == 16) {
-                processLog.warning() << "XSIM_CSOPS_ENTITLEMENTS caller=" << caller->id() << " target=" << target->id()
+                processLog.debug() << "XSIM_CSOPS_ENTITLEMENTS caller=" << caller->id() << " target=" << target->id()
                     << " audit_pid=" << current.auditPid << " audit_version=" << current.auditVersion
                     << " op=" << operation << " result=" << -result << " bytes=" << bytes.size()
                     << " source=" << entSource << " identity=" << r->identifier << processLog.endLog;
             }
-            processLog.warning()<<"XSIM_CATALOG_REPLY caller="<<caller->id()<<" target="<<target->id()
+            processLog.debug()<<"XSIM_CATALOG_REPLY caller="<<caller->id()<<" target="<<target->id()
                 <<" audit_pid="<<current.auditPid<<" audit_version="<<current.auditVersion<<" op="<<operation
                 <<" result="<<-result<<" bytes="<<bytes.size()<<" image="<<r->image<<" identity="<<r->identifier<<processLog.endLog;
             return -result;
@@ -673,7 +673,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             }
         }
         else if(operation==0) shadowError=catalogRecord ? 0 : 45;
-        processLog.warning() << "XSIM_CATALOG_SHADOW caller=" << caller->id() << " target=" << target->id()
+        processLog.debug() << "XSIM_CATALOG_SHADOW caller=" << caller->id() << " target=" << target->id()
             << " target_nspid=" << target->nsid() << " audit_pid=" << targetIdentity.auditPid << " audit_version=" << targetIdentity.auditVersion
             << " op=" << operation << " size=" << usersize << " shadow_result=" << -shadowError
             << " catalog_valid=" << bool(catalogRecord) << " publish=" << catalogPublish
@@ -761,7 +761,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         return -operationError;
     }
     if (operation == 7 || operation == 16) {
-        processLog.warning() << "XSIM_CSOPS_ENTITLEMENTS caller=" << caller->id() << " target=" << target->id()
+        processLog.debug() << "XSIM_CSOPS_ENTITLEMENTS caller=" << caller->id() << " target=" << target->id()
             << " audit_pid=" << targetIdentity.auditPid << " audit_version=" << targetIdentity.auditVersion
             << " op=" << operation << " result=" << -operationError << " bytes=" << identityOutput.size()
             << " source=" << entSource << " identity=" << entIdentity << processLog.endLog;
@@ -787,7 +787,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
     };
     const int rawResult = perform();
     if (true)
-        processLog.warning() << "XSIM_CSOPS_RAW caller=" << (caller ? caller->id() : -1)
+        processLog.debug() << "XSIM_CSOPS_RAW caller=" << (caller ? caller->id() : -1)
             << " target_nspid=" << pid << " op=" << operation << " usersize=" << usersize
             << " with_audit=" << withAudit << " result=" << rawResult << processLog.endLog;
     return rawResult;

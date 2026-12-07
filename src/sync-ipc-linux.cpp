@@ -3,10 +3,17 @@
  * the backend admission mutex through this check and attachment publication.
  * Guest BSD priority mutations remain unsupported, while internal callback
  * scheduler changes precede BIND or follow UNBIND.
- * v65: the same checks also report which one refused and the actual Linux
- * values read, so a refused BIND names its cause. Answers are unchanged.
+ * v68: when a normal donor holds higher Linux priority (values[3] > values[1]),
+ * attempt setpriority(PRIO_PROCESS, values[0], 20 - values[3]) to boost the
+ * SCHED_OTHER servicer before refusing; map EACCES (-13) to 0 via
+ * xsim_workloop_nice_error(-errno) while still refusing ESRCH/other failures.
  */
 #include <darlingserver/thread.hpp>
+#if __has_include(<xsim/workloop_priority.h>)
+#include <xsim/workloop_priority.h>
+#else
+#include "workloop_priority.h"
+#endif
 #include <sched.h>
 #include <sys/resource.h>
 #include <cerrno>
@@ -31,8 +38,45 @@ extern "C" int dtape_sync_ipc_linux_check(void *owner_context,void *donor_contex
 {
     if(dtape_sync_ipc_linux_priority(owner_context,&values[0],&values[1]))return 3;
     if(!donor_context)return 0;
-    if(dtape_sync_ipc_linux_priority(donor_context,&values[2],&values[3]))return 5;
-    return values[3]>values[1] ? 6 : 0;
+    auto donor=static_cast<DarlingServer::Thread *>(donor_context);
+    if(!donor || donor->isDead() || donor->id()<=0)return 0;
+    errno=0;
+    int donor_policy=sched_getscheduler(donor->id());
+    if(donor_policy<0)return errno==ESRCH ? 0 : 5;
+    if(donor_policy==SCHED_OTHER) {
+        errno=0;
+        int nice=getpriority(PRIO_PROCESS,donor->id());
+        if(errno)return errno==ESRCH ? 0 : 5;
+        values[2]=donor->id();
+        values[3]=20-nice;
+        if(values[3]>values[1]) {
+            if(setpriority(PRIO_PROCESS,static_cast<id_t>(values[0]),20-values[3])==0) {
+                values[1]=values[3];
+                return 0;
+            }
+            int err=errno;
+            return (err && xsim_workloop_nice_error(-err)==0) ? 0 : 6;
+        }
+        return 0;
+    }
+#if defined(SCHED_BATCH) && defined(SCHED_IDLE)
+    if(donor_policy==SCHED_BATCH || donor_policy==SCHED_IDLE) {
+        values[2]=donor->id();
+        values[3]=0;
+        return 0;
+    }
+#endif
+    if(donor_policy==SCHED_RR || donor_policy==SCHED_FIFO) {
+        values[2]=donor->id();
+        values[3]=40;
+        if(setpriority(PRIO_PROCESS,static_cast<id_t>(values[0]),-20)==0) {
+            values[1]=40;
+            return 0;
+        }
+        int err=errno;
+        return (err && xsim_workloop_nice_error(-err)==0) ? 0 : 5;
+    }
+    return 5;
 }
 
 extern "C" int dtape_sync_ipc_linux_policy(void *owner_context,void *donor_context)

@@ -1176,7 +1176,13 @@ thread_qos_t thread_user_promotion_qos_for_pri(int priority) {
 };
 
 void thread_guard_violation(thread_t thread, mach_exception_data_type_t code, mach_exception_data_type_t subcode, boolean_t fatal) {
-	dtape_stub();
+	if (fatal) {
+		dtape_log_warning("stub: thread_guard_violation fatal=1 code=0x%llx subcode=0x%llx",
+				(unsigned long long)code, (unsigned long long)subcode);
+	} else {
+		dtape_log_debug("stub: thread_guard_violation fatal=0 code=0x%llx subcode=0x%llx",
+				(unsigned long long)code, (unsigned long long)subcode);
+	}
 };
 
 void thread_port_with_flavor_notify(mach_msg_header_t* msg) {

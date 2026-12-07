@@ -17,6 +17,7 @@ struct dtape_kqchan_mach_port {
 	os_refcnt_t refcount;
 	dtape_task_t* task;
 	struct knote knote;
+	volatile int callback_lock;
 	dtape_kqchan_mach_port_notification_callback_f callback;
 	void* context;
 	thread_t waiter_thread;

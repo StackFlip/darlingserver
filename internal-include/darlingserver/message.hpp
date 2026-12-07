@@ -163,6 +163,7 @@ namespace DarlingServer {
 		std::deque<Message> _messages;
 		mutable std::mutex _lock;
 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
+		std::vector<Message> _recvScratch;
 
 	public:
 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);

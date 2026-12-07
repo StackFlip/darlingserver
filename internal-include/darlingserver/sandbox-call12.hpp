@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <string>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -188,6 +189,38 @@ inline bool sameMetadata(const struct stat& a, const struct stat& b) {
         a.st_ctim.tv_sec==b.st_ctim.tv_sec && a.st_ctim.tv_nsec==b.st_ctim.tv_nsec &&
         a.st_mtim.tv_sec==b.st_mtim.tv_sec && a.st_mtim.tv_nsec==b.st_mtim.tv_nsec;
 }
+// Non-user extended attributes on fd: 0 none (or only user.*), 1 non-user.* or malformed, -1 unanswerable.
+// A size-only flistxattr(fd,NULL,0) is an upper bound, not the list: on
+// overlayfs it counts the layer's private trusted.overlay.* names, which the
+// buffered call filters out (measured 2026-11-20 on the container root: size
+// 44, list empty). Only the buffered list says whether metadata exists that
+// this policy does not model; user.* holds guest Darwin xattrs without ACLs.
+template<class List>
+inline int visibleNonUserXattrs(int fd, List list) {
+    std::string names(256, '\0');
+    for (;;) {
+        ssize_t n=list(fd, names.data(), names.size());
+        if (n>=0) {
+            size_t total=static_cast<size_t>(n);
+            if (total>names.size()) return -1;
+            size_t pos=0;
+            while (pos<total) {
+                const void* nul=std::memchr(names.data()+pos, '\0', total-pos);
+                if (!nul) return 1;
+                size_t end=static_cast<const char*>(nul)-names.data();
+                size_t len=end-pos;
+                if (len<=5 || std::memcmp(names.data()+pos, "user.", 5)!=0) return 1;
+                pos=end+1;
+            }
+            return 0;
+        }
+        if (errno!=ERANGE || names.size()>=65536) return -1;
+        names.resize(names.size()*4);
+    }
+}
+inline int visibleNonUserXattrs(int fd) {
+    return visibleNonUserXattrs(fd, [](int f, char* b, size_t s){ return flistxattr(f, b, s); });
+}
 inline int authorizeParent(int parent, long pid, long tid) {
     struct stat before{}, after{}; struct statfs fs{}; struct statvfs mount{};
     OperatingCredential operating{};
@@ -200,9 +233,9 @@ inline int authorizeParent(int parent, long pid, long tid) {
     // Do not translate Linux flags into invented Darwin immutability answers.
     // The normal btrfs directory has zero flags; EXTENTS is non-policy metadata.
     if (flags & ~long(FS_EXTENT_FL)) return -45;
-    // ACLs, Apple security metadata and other policy extensions are unmodeled.
+    // ACLs, Apple security metadata and other non-user extensions are unmodeled.
     // Refuse even when ordinary mode bits would grant the operation.
-    if (flistxattr(parent,nullptr,0)!=0) return -45;
+    if (visibleNonUserXattrs(parent)!=0) return -45;
     if (fstat(parent,&after)) return error(errno);
     if (!sameMetadata(before,after)) return -35;
     int result=writePermissionOperating(operating,after);

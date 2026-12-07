@@ -33,8 +33,23 @@ static_assert(sizeof(ConsumeWire)==24 && offsetof(ConsumeWire,output)==16 && siz
 inline bool outputShape(uint64_t at,size_t size) {
  return at && at<=UINT64_MAX-size && size<=4096 && (at&4095)+size<=4096;
 }
+inline bool isMachServiceClass(const std::string& klass) {
+ return klass=="com.apple.pluginkit.plugin-service";
+}
 inline bool supportedClass(const std::string& klass) {
- return klass=="com.apple.sandbox.system-group" || klass=="com.apple.sandbox.system-container";
+ return klass=="com.apple.sandbox.system-group" ||
+        klass=="com.apple.sandbox.system-container" ||
+        klass=="com.apple.sandbox.application-group" ||
+        klass=="com.apple.sandbox.container" ||
+        klass=="com.apple.app-sandbox.read" ||
+        klass=="com.apple.app-sandbox.read-write" ||
+        isMachServiceClass(klass);
+}
+inline bool validFlags(uint64_t flags,bool targeted) {
+ if(flags & ~0x30043ULL) return false;
+ uint64_t tbits=flags & 0x30000ULL;
+ if(tbits!=0 && tbits!=0x30000ULL) return false;
+ return targeted==(tbits==0x30000ULL);
 }
 // What a consume or release touched, for diagnostics only; never the secret.
 struct Seen {std::string klass,path; uint64_t handle=0; bool targeted=false;};
@@ -47,7 +62,7 @@ class Service {
   if(it->second.expires<=now) it=records_.erase(it);else ++it;
  }}
 public:
- explicit Service(size_t per=128,size_t total=4096):per_(per),total_(total) {
+ explicit Service(size_t per=2048,size_t total=32768):per_(per),total_(total) {
   if(getrandom(&epoch_,sizeof(epoch_),0)!=sizeof(epoch_)) epoch_=0;
  }
  static bool random(std::array<unsigned char,32>& out) {
@@ -58,8 +73,9 @@ public:
            const std::function<bool(const std::string&)>& copy) {
   std::lock_guard lock(mutex_);reap(now);
   if(!authority) return -13;
-  if(!supportedClass(klass) || (flags!=0 && flags!=0x30000) ||
-     targeted!=(flags==0x30000) || path.empty() || path[0]!='/') return -13;
+  bool machClass=isMachServiceClass(klass);
+  if(!supportedClass(klass) || !validFlags(flags,targeted) || path.empty() ||
+     (machClass ? (path.find('/')!=std::string::npos) : (path[0]!='/'))) return -13;
   size_t count=0;for(const auto& item:records_)if(item.second.issuer.birth==issuer.birth)++count;
   if(count>=per_ || records_.size()>=total_ || !epoch_)return -12;
   std::array<unsigned char,32> secret{};if(!random(secret))return -12;

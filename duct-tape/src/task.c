@@ -25,6 +25,10 @@
 
 #include <stdlib.h>
 
+#ifndef TASK_APPTYPE_APP_NONUI
+#define TASK_APPTYPE_APP_NONUI TASK_APPTYPE_APP_TAL
+#endif
+
 task_t kernel_task = NULL;
 
 /* Real identities for this server namespace. Each actual fork/exec creates
@@ -156,12 +160,11 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	/* Store the XNU daemon importance flags using the existing real IPC
   * importance object. Scheduling remains the accepted uniform no-op model.
   * xnu-12377.1.9 task_policy.c:2086-2112. */
- /* Observed APP_DEFAULT (0x100): XNU task_policy.c:2073-2083 and
-  * 1094-1117. This provider exposes no background/suppression setters;
-  * the admitted default/UI role therefore computes a live donor. Update
-  * the real IPC importance object, not just its eligibility bit. The task
-  * is not published yet. Scheduler priority/QoS promotion remains absent. */
- if (task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_APP_DEFAULT) {
+ /* Observed APP_DEFAULT (0x100) and APP_NONUI (0x200): XNU task_policy.c:2073-2084 and
+  * 1094-1107. Both share the live-donor/denap-receiver arm, while APP_NONUI keeps
+  * TASK_APPTYPE_APP_NONUI (TASK_APPTYPE_APP_TAL=6) as trp_apptype and role 0 when unspecified. */
+ if (task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_APP_DEFAULT ||
+     task->xnu_task.requested_policy.trp_apptype == TASK_APPTYPE_APP_NONUI) {
   ipc_importance_task_mark_donor(task->xnu_task.task_imp_base, false);
   ipc_importance_task_mark_live_donor(task->xnu_task.task_imp_base, true);
   ipc_importance_task_mark_receiver(task->xnu_task.task_imp_base, false);
@@ -391,7 +394,7 @@ int task_pid(task_t task) {
 };
 
 void task_policy_update_complete_unlocked(task_t task, task_pend_token_t pend_token) {
-	dtape_stub();
+	dtape_stub_safe();
 };
 
 void task_port_notify(mach_msg_header_t* msg) {
@@ -408,7 +411,7 @@ boolean_t task_suspension_notify(mach_msg_header_t* request_header) {
 };
 
 void task_update_boost_locked(task_t task, boolean_t boost_active, task_pend_token_t pend_token) {
-	dtape_stub();
+	dtape_stub_safe();
 };
 
 /* Ported from the pinned Darling XNU task watch implementation. Modern
@@ -899,7 +902,15 @@ kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mac
 };
 
 kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
+	/* XNU xnu-12377.1.9 osfmk/kern/task.c:5403-5405 returns KERN_INVALID_ARGUMENT for TASK_NULL. */
+	if (xtask == TASK_NULL || task_info_count == NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
+	if (task == NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
 
 	switch (flavor) {
 		case TASK_BASIC_INFO_32:
@@ -1772,6 +1783,10 @@ task_info_from_user(
 		task = convert_port_to_task_name(task_port);
 	}
 
+	if (task == TASK_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	ret = task_info(task, flavor, task_info_out, task_info_count);
 
 	task_deallocate(task);
@@ -2471,11 +2486,12 @@ int dtape_task_ui_spawn_metadata(dtape_task_t* task, uint32_t operation,
   if (task->spawn_metadata_pending) code = -16;
   else if ((flags & ~UINT64_C(15)) ||
            ((flags & 2) ? ((flags >> 2) > 2) : (flags & 12)) ||
-           (apptype != 0 && apptype != 0x100 && apptype != 0x400 && apptype != 0x300 && apptype != 0x600) ||
+           (apptype != 0 && apptype != 0x100 && apptype != 0x200 && apptype != 0x400 && apptype != 0x300 && apptype != 0x600) ||
            (role < 0 || role > 4)) code = -45;
   else {
    task->pending_nano = flags;
    task->pending_apptype = apptype == 0x100 ? TASK_APPTYPE_APP_DEFAULT :
+     apptype == 0x200 ? TASK_APPTYPE_APP_NONUI :
      apptype == 0x400 ? TASK_APPTYPE_DAEMON_INTERACTIVE :
      apptype == 0x600 ? TASK_APPTYPE_DAEMON_ADAPTIVE :
      apptype == 0x300 ? TASK_APPTYPE_DAEMON_STANDARD : 0;

@@ -70,9 +70,34 @@ void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t re
 	filt_machporttouch(&kqchan->knote, &kev);
 };
 
+static void kqchan_callback_lock(dtape_kqchan_mach_port_t* kqchan) {
+	while (__atomic_test_and_set(&kqchan->callback_lock, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+		__builtin_ia32_pause();
+#endif
+	}
+};
+
+static void kqchan_callback_unlock(dtape_kqchan_mach_port_t* kqchan) {
+	__atomic_clear(&kqchan->callback_lock, __ATOMIC_RELEASE);
+};
+
+static bool kqchan_invoke_callback(dtape_kqchan_mach_port_t* kqchan) {
+	kqchan_callback_lock(kqchan);
+	dtape_kqchan_mach_port_notification_callback_f cb = kqchan->callback;
+	void* ctx = kqchan->context;
+	if (cb) {
+		cb(ctx);
+	}
+	kqchan_callback_unlock(kqchan);
+	return cb != NULL;
+};
+
 void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan) {
+	kqchan_callback_lock(kqchan);
 	kqchan->callback = NULL;
 	kqchan->context = NULL;
+	kqchan_callback_unlock(kqchan);
 };
 
 bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size) {
@@ -150,22 +175,11 @@ kevent_ctx_t kevent_get_context(thread_t xthread) {
 
 static void knote_post(struct knote* kn, long hint) {
 	dtape_kqchan_mach_port_t* kqchan = __container_of(kn, dtape_kqchan_mach_port_t, knote);
-
-	dtape_log_debug("%s: kn=%p, kqchan=%p, kqchan->callback=%p", __FUNCTION__, kn, kqchan, kqchan->callback);
-
-	if (!kqchan->callback) {
-		return;
-	}
-
-#if 0
-	if (!dtape_kqchan_mach_port_has_events(kqchan)) {
-		return;
-	}
-#endif
+	(void)hint;
 
 	dtape_log_debug("%s: kn=%p, kqchan=%p; invoking callback...", __FUNCTION__, kn, kqchan);
 
-	kqchan->callback(kqchan->context);
+	kqchan_invoke_callback(kqchan);
 };
 
 void knote(struct klist* list, long hint) {
@@ -208,7 +222,9 @@ static void kqchan_waitq_waiter_entry(void* context, wait_result_t wait_result) 
 			break;
 		} else {
 			if (filt_machportpeek(&kqchan->knote) & FILTER_ACTIVE) {
-				kqchan->callback(kqchan->context);
+				if (!kqchan_invoke_callback(kqchan)) {
+					break;
+				}
 			}
 			// wait until it's read
 			if (!dtape_semaphore_down_simple(kqchan->waiter_read_semaphore)) {

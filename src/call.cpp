@@ -29,6 +29,13 @@
 #include <sys/fcntl.h>
 #include <sys/syscall.h>
 #include <darlingserver/kqchan.hpp>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
 
 static DarlingServer::Log callLog("calls");
 
@@ -754,7 +761,9 @@ void DarlingServer::Call::KqchanMachPortOpen::processCall() {
 				code = -ESRCH;
 			}
 
-			process->registerKqchan(kqchan);
+			if (code == 0) {
+				process->registerKqchan(kqchan);
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -782,7 +791,9 @@ void DarlingServer::Call::KqchanProcOpen::processCall() {
 				code = -ESRCH;
 			}
 
-			process->registerKqchan(kqchan);
+			if (code == 0) {
+				process->registerKqchan(kqchan);
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -811,6 +822,94 @@ void DarlingServer::Call::ForkWaitForChild::processCall() {
 	_sendReply(code);
 };
 
+static void logFatalSignalForensics(
+	const std::shared_ptr<DarlingServer::Thread>& thread,
+	int bsdSignal,
+	int linuxSignal,
+	int sigCode,
+	uintptr_t signalAddress,
+	uintptr_t threadStateAddr
+) {
+	if (bsdSignal != 4 && bsdSignal != 5 && bsdSignal != 6 &&
+	    bsdSignal != 8 && bsdSignal != 10 && bsdSignal != 11) {
+		return;
+	}
+	try {
+		auto process = thread->process();
+		if (!process) {
+			return;
+		}
+		uint64_t regs[21] = {};
+		if (!threadStateAddr || !process->readMemory(threadStateAddr, regs, sizeof(regs))) {
+			return;
+		}
+		uint64_t rip = regs[16];
+		uint8_t insn[8] = {};
+		size_t insnLen = 0;
+		if (rip >= 4096) {
+			size_t maxPage = static_cast<size_t>(4096ULL - (rip & 0xfffULL));
+			size_t toRead = std::min<size_t>(sizeof(insn), maxPage);
+			int memErr = 0;
+			if (toRead > 0 && process->readMemory(rip, insn, toRead, &memErr)) {
+				insnLen = toRead;
+			}
+		}
+		std::ostringstream bytesHex;
+		bytesHex << std::hex << std::setfill('0');
+		for (size_t i = 0; i < insnLen; ++i) {
+			bytesHex << std::setw(2) << static_cast<unsigned>(insn[i]);
+		}
+		if (insnLen == 0) {
+			bytesHex << "unreadable";
+		}
+		std::string mapDesc = "<anon>";
+		std::ifstream mapsFile("/proc/" + std::to_string(process->id()) + "/maps");
+		std::string line;
+		while (std::getline(mapsFile, line)) {
+			std::istringstream iss(line);
+			std::string range, perms, offStr, dev, inode;
+			if (!(iss >> range >> perms >> offStr >> dev >> inode)) {
+				continue;
+			}
+			size_t dash = range.find('-');
+			if (dash == std::string::npos) {
+				continue;
+			}
+			uint64_t start = std::stoull(range.substr(0, dash), nullptr, 16);
+			uint64_t end = std::stoull(range.substr(dash + 1), nullptr, 16);
+			if (rip < start || rip >= end) {
+				continue;
+			}
+			uint64_t fileOff = std::stoull(offStr, nullptr, 16);
+			std::string mapPath;
+			std::getline(iss >> std::ws, mapPath);
+			if (!mapPath.empty()) {
+				std::ostringstream ms;
+				ms << mapPath << "+0x" << std::hex << (fileOff + (rip - start));
+				mapDesc = ms.str();
+			}
+			break;
+		}
+		std::ostringstream msg;
+		msg << "XSIM_FATAL_SIGNAL pid=" << process->id() << "(" << process->nsid() << ")"
+		    << " tid=" << thread->id() << "(" << thread->nsid() << ")"
+		    << " bsd=" << bsdSignal
+		    << " linux=" << linuxSignal
+		    << " code=" << sigCode
+		    << " addr=0x" << std::hex << static_cast<uint64_t>(signalAddress)
+		    << " rip=0x" << rip
+		    << " rsp=0x" << regs[7]
+		    << " rbp=0x" << regs[6]
+		    << " rax=0x" << regs[0]
+		    << " rdi=0x" << regs[4]
+		    << " rsi=0x" << regs[5]
+		    << " bytes=" << bytesHex.str()
+		    << " map=" << mapDesc;
+		callLog.warning() << msg.str() << callLog.endLog;
+	} catch (...) {
+	}
+}
+
 void DarlingServer::Call::Sigprocess::processCall() {
 	int code = 0;
 	int newBSDSignal = 0;
@@ -821,6 +920,16 @@ void DarlingServer::Call::Sigprocess::processCall() {
 			newBSDSignal = thread->pendingSignal();
 		} catch (std::system_error e) {
 			code = -e.code().value();
+		}
+		if (code == 0 && newBSDSignal != 0) {
+			logFatalSignalForensics(
+				thread,
+				_body.bsd_signal_number,
+				_body.linux_signal_number,
+				_body.code,
+				_body.signal_address,
+				_body.thread_state
+			);
 		}
 	} else {
 		code = -ESRCH;

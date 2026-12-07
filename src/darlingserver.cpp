@@ -593,7 +593,14 @@ int main(int argc, char** argv) {
 
 		// now set our increased rlimit
 		if (setrlimit(RLIMIT_NOFILE, &increased_limit) != 0) {
-			fprintf(stderr, "Warning: failed to increase FD rlimit: %s\n", strerror(errno));
+			struct rlimit fallback_limit = { default_limit.rlim_max, default_limit.rlim_max };
+			if (default_limit.rlim_max > default_limit.rlim_cur &&
+			    setrlimit(RLIMIT_NOFILE, &fallback_limit) == 0) {
+				fprintf(stderr, "Info: increased FD rlimit to hard max %lu\n",
+				        static_cast<unsigned long>(fallback_limit.rlim_max));
+			} else {
+				fprintf(stderr, "Warning: failed to increase FD rlimit: %s\n", strerror(errno));
+			}
 			//exit(1);
 		}
 

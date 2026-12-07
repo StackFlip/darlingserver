@@ -276,7 +276,7 @@ bind_out:
     if(loop)for(struct sync_note *p=loop->notes;p;p=p->next) {
         if(p->kn.kn_id==name){error=17;ip_release(port);goto out;}++notes;
     }
-    if(loops>=64 || notes>=64){error=12;ip_release(port);goto out;}
+    if(loops>=4096 || notes>=4096){error=12;ip_release(port);goto out;}
     struct sync_note *note=malloc(sizeof(*note));
     if(!note){error=12;ip_release(port);goto out;}
     memset(note,0,sizeof(*note));
