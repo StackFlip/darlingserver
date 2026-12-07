@@ -28,7 +28,8 @@
 #include <darlingserver/logging.hpp>
 
 #include <fstream>
-#include <regex>
+#include <cstdlib>
+#include <string_view>
 #include <cstdio>
 
 #include <sys/mman.h>
@@ -235,6 +236,13 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 		return false;
 	}
 
+	if (length == 0) {
+		if (errorCode) {
+			*errorCode = 0;
+		}
+		return true;
+	}
+
 	local.iov_base = localBuffer;
 	local.iov_len = length;
 
@@ -272,18 +280,20 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 		}
 		return false;
 	} else {
-		processMemoryAccessLog.debug()
-			<< "Successfully "
-			<< (isWrite ? "wrote " : "read ")
-			<< length
-			<< " byte(s) at 0x"
-			<< std::hex << remoteAddress << std::dec
-			<< " in process "
-			<< id()
-			<< " ("
-			<< nsid()
-			<< ")"
-			<< processMemoryAccessLog.endLog;
+		if (processMemoryAccessLog.isEnabled(Log::Type::Debug)) {
+			processMemoryAccessLog.debug()
+				<< "Successfully "
+				<< (isWrite ? "wrote " : "read ")
+				<< length
+				<< " byte(s) at 0x"
+				<< std::hex << remoteAddress << std::dec
+				<< " in process "
+				<< id()
+				<< " ("
+				<< nsid()
+				<< ")"
+				<< processMemoryAccessLog.endLog;
+		}
 		if (errorCode) {
 			*errorCode = 0;
 		}
@@ -869,6 +879,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 		auto oldTask = _dtapeTask;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 		_dtapeTask = newTask;
+		Thread::refreshCurrentDtapeCache();
 		if (_execCredentialSet) dtape_task_exec_credentials(newTask, &_execCredential);
 		_execCredentialSet = false;
 
@@ -876,6 +887,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 		auto oldThread = mainThread->_dtapeThread;
 		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
 		mainThread->_dtapeThread = newThread;
+		Thread::refreshCurrentDtapeCache();
 		dtape_watchports_transfer(oldTask, newTask, newThread);
   if (_pendingSpawnWatches) {
    // This is the actual exec replacement main thread. Preparation reserved
@@ -1122,7 +1134,62 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
 	return info;
 };
 
-static const std::regex memoryRegionEntryRegex("([0-9a-fA-F]+)\\-([0-9a-fA-F]+)\\s+((?:r|w|x|p|s|\\-)+)\\s+([0-9a-fA-F]+)");
+static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uintptr_t& endAddress, std::string_view* permsOut, uint64_t* mapOffsetOut) {
+	const char* p = line.c_str();
+	char* endPtr = nullptr;
+
+	unsigned long long start = std::strtoull(p, &endPtr, 16);
+	if (endPtr == p || *endPtr != '-') {
+		return false;
+	}
+	p = endPtr + 1;
+	unsigned long long end = std::strtoull(p, &endPtr, 16);
+	if (endPtr == p) {
+		return false;
+	}
+
+	startAddress = static_cast<uintptr_t>(start);
+	endAddress = static_cast<uintptr_t>(end);
+
+	if (!permsOut && !mapOffsetOut) {
+		return true;
+	}
+
+	p = endPtr;
+	if (*p != ' ' && *p != '\t') {
+		return false;
+	}
+	while (*p == ' ' || *p == '\t') {
+		++p;
+	}
+
+	const char* permsStart = p;
+	while (*p == 'r' || *p == 'w' || *p == 'x' || *p == 'p' || *p == 's' || *p == '-') {
+		++p;
+	}
+	if (p == permsStart) {
+		return false;
+	}
+	if (permsOut) {
+		*permsOut = std::string_view(permsStart, static_cast<size_t>(p - permsStart));
+	}
+
+	if (*p != ' ' && *p != '\t') {
+		return false;
+	}
+	while (*p == ' ' || *p == '\t') {
+		++p;
+	}
+
+	unsigned long long offset = std::strtoull(p, &endPtr, 16);
+	if (endPtr == p) {
+		return false;
+	}
+	if (mapOffsetOut) {
+		*mapOffsetOut = static_cast<uint64_t>(offset);
+	}
+	return true;
+}
 
 DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
 	if (isDead()) {
@@ -1136,39 +1203,36 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	uintptr_t endAddress;
 
 	while (std::getline(file, line)) {
-		std::smatch match;
+		std::string_view perms;
 
-		if (!std::regex_search(line, match, memoryRegionEntryRegex)) {
+		if (!parseMapsLine(line, info.startAddress, endAddress, &perms, &info.mapOffset)) {
 			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
 			continue;
 		}
 
-		info.startAddress = std::stoul(match[1].str(), nullptr, 16);
-		endAddress = std::stoul(match[2].str(), nullptr, 16);
+		if (info.startAddress > address) {
+			break;
+		}
 
-		if (endAddress <= address || info.startAddress > address) {
+		if (endAddress <= address) {
 			continue;
 		}
 
 		info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
 
-		info.mapOffset = std::stoul(match[4].str(), nullptr, 16);
-
-		auto perms = match[3].str();
-
 		info.protection = 0;
 
-		if (perms.find('r') != std::string::npos) {
+		if (perms.find('r') != std::string_view::npos) {
 			info.protection |= PROT_READ;
 		}
-		if (perms.find('w') != std::string::npos) {
+		if (perms.find('w') != std::string_view::npos) {
 			info.protection |= PROT_WRITE;
 		}
-		if (perms.find('x') != std::string::npos) {
+		if (perms.find('x') != std::string_view::npos) {
 			info.protection |= PROT_EXEC;
 		}
 
-		info.shared = perms.find('s') != std::string::npos;
+		info.shared = perms.find('s') != std::string_view::npos;
 
 		return info;
 	}
@@ -1336,8 +1400,6 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
 	return thread->syncMemory(address, size, sync_flags);
 };
 
-static const std::regex memoryRegionEntryAddressRegex("([0-9a-fA-F]+)\\-([0-9a-fA-F]+)");
-
 uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 	if (isDead()) {
 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call getNextRegion");
@@ -1347,15 +1409,13 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 	std::string line;
 
 	while (std::getline(file, line)) {
-		std::smatch match;
+		uintptr_t startAddress = 0;
+		uintptr_t endAddress = 0;
 
-		if (!std::regex_search(line, match, memoryRegionEntryAddressRegex)) {
+		if (!parseMapsLine(line, startAddress, endAddress, nullptr, nullptr)) {
 			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
 			continue;
 		}
-
-		auto startAddress = std::stoul(match[1].str(), nullptr, 16);
-		auto endAddress = std::stoul(match[2].str(), nullptr, 16);
 
 		if (startAddress <= address) {
 			continue;

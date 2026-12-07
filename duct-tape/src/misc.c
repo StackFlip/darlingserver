@@ -47,7 +47,12 @@ int vsnprintf(char* buffer, size_t buffer_size, const char* format, va_list args
 ssize_t getrandom(void* buf, size_t buflen, unsigned int flags);
 
 
+int dtape_min_log_level = dtape_log_level_debug;
+
 void dtape_logv(dtape_log_level_t level, const char* format, va_list args) {
+	if ((int)level < dtape_min_log_level) {
+		return;
+	}
 	char message[4096];
 	vsnprintf(message, sizeof(message), format, args);
 	dtape_hooks->log(level, message);
@@ -85,6 +90,9 @@ int scnprintf(char* buffer, size_t buffer_size, const char* format, ...) {
 };
 
 void (ipc_kmsg_trace_send)(ipc_kmsg_t kmsg, mach_msg_option_t option) {
+	if ((int)dtape_log_level_debug < dtape_min_log_level) {
+		return;
+	}
 	pid_t dest_pid = -1;
 	ipc_port_t dest = kmsg->ikm_header->msgh_remote_port;
 

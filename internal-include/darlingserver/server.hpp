@@ -49,6 +49,8 @@ namespace DarlingServer {
 		WorkQueue<std::shared_ptr<Thread>> _workQueue;
 		bool _canRead = false;
 		bool _canWrite = true;
+		bool _wakeupArmed = true;
+		bool _wakeupFired = false;
 		int _wakeupFD;
 		int _timerFD;
 		uint64_t _currentTimerDeadline = 0;

@@ -24,6 +24,7 @@
 #include <darlingserver/saved_reply_ring.hpp>
 #include <sys/types.h>
 #include <mutex>
+#include <atomic>
 #include <shared_mutex>
 #include <condition_variable>
 #include <stack>
@@ -35,11 +36,34 @@
 #include <darlingserver/stack-pool.hpp>
 #include <darlingserver/registry.hpp>
 
+#ifdef __x86_64__
+#include <cstring>
+#else
 #include <ucontext.h>
+#endif
 
 struct DTapeHooks;
 
 namespace DarlingServer {
+#ifdef __x86_64__
+	struct XsimFiberContext {
+		uint64_t rbx;
+		uint64_t rbp;
+		uint64_t r12;
+		uint64_t r13;
+		uint64_t r14;
+		uint64_t r15;
+		uint64_t rsp;
+		uint64_t rip;
+		uint32_t mxcsr;
+		uint16_t fcw;
+		uint16_t pad;
+	};
+	static_assert(sizeof(XsimFiberContext) == 72, "XsimFiberContext layout");
+	extern "C" int xsim_fiber_save(XsimFiberContext* ctx) __attribute__((returns_twice, noinline));
+	extern "C" [[noreturn]] void xsim_fiber_jump(const XsimFiberContext* ctx) __attribute__((noinline));
+#endif
+
 	class Process;
 	class Call;
 
@@ -85,7 +109,11 @@ namespace DarlingServer {
 		mutable std::shared_mutex _rwlock;
 		StackPool::Stack _stack;
 		bool _suspended = false;
+#ifdef __x86_64__
+		XsimFiberContext _resumeContext;
+#else
 		ucontext_t _resumeContext;
+#endif
 		dtape_thread_t* _dtapeThread;
 		std::function<void()> _continuationCallback = nullptr;
 		bool _running = false;
@@ -98,11 +126,17 @@ namespace DarlingServer {
 		dtape_semaphore_t* _s2cReplySempahore = nullptr;
 		std::optional<Message> _s2cReply = std::nullopt;
 		std::condition_variable_any _runningCondvar;
+		std::atomic<uint32_t> _runningWaiters{0};
+		static inline void _syncDtapeCurrentCache(Thread* th);
 		DeferralState _deferralState = DeferralState::NotDeferred;
 		uint32_t _bsdReturnValue = 0;
 		bool _interruptedForSignal = false;
 		std::function<void()> _interruptedContinuation = nullptr;
+#ifdef __x86_64__
+		XsimFiberContext _syscallReturnHereDuringInterrupt;
+#else
 		ucontext_t _syscallReturnHereDuringInterrupt;
+#endif
 		bool _didSyscallReturnDuringInterrupt = false;
 		bool _handlingInterruptedCall = false;
 		dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
@@ -273,10 +307,12 @@ namespace DarlingServer {
 		/**
 		 * @note Only to be used by direct XNU traps! (e.g. Mach IPC, psynch, etc.)
 		 */
-		[[noreturn]]
 		static void syscallReturn(int resultCode);
 
 		static std::shared_ptr<Thread> currentThread();
+		static dtape_thread_t* currentDtapeThread();
+		static dtape_task_t* currentDtapeTask();
+		static void refreshCurrentDtapeCache();
 
 		/**
 		 * Returns the Thread that corresponds to the given thread port in the current port space.

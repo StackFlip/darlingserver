@@ -28,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <functional>
+#include <atomic>
 
 namespace DarlingServer {
 	class Address {
@@ -54,6 +55,8 @@ namespace DarlingServer {
 		struct msghdr _header;
 		struct iovec _dataDescriptor;
 		std::vector<uint8_t> _buffer;
+		alignas(struct cmsghdr) uint8_t _inlineControl[64];
+		bool _controlInline = false;
 		struct cmsghdr* _controlHeader = nullptr;
 		Address _socketAddress;
 		std::function<void()> _sendNotificationCallback = nullptr;
@@ -123,6 +126,7 @@ namespace DarlingServer {
 		 *
 		 * See extractDescriptor() for a method that will transfer ownership of a descriptor to the caller.
 		 */
+		size_t descriptorCount() const;
 		std::vector<int> descriptors() const;
 
 		/**
@@ -164,13 +168,17 @@ namespace DarlingServer {
 		mutable std::mutex _lock;
 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
 		std::vector<Message> _recvScratch;
+		std::atomic<bool> _hasQueued{false};
 
 	public:
 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
 
 		void push(Message&& message);
 		std::optional<Message> pop();
+		void drainTo(std::vector<Message>& out);
 
+		bool hasQueuedFast() const { return _hasQueued.load(std::memory_order_acquire); };
+		bool trySendDirect(int socket, Message& message);
 		bool sendMany(int socket);
 		bool receiveMany(int socket);
 

@@ -69,22 +69,16 @@ int DarlingServer::Kqchan::setup() {
 
 	std::weak_ptr<Kqchan> weakThis = sharedFromRoot();
 
-	_outbox.setMessageArrivalNotificationCallback([weakThis]() {
-		auto self = weakThis.lock();
+	_outbox.setMessageArrivalNotificationCallback([this]() {
+		std::unique_lock lock(_sendingMutex);
 
-		if (!self) {
-			return;
-		}
-
-		std::unique_lock lock(self->_sendingMutex);
-
-		kqchanLog.debug() << *self << ": Got messages to send, attempting to send them" << kqchanLog.endLog;
+		kqchanLog.debug() << *this << ": Got messages to send, attempting to send them" << kqchanLog.endLog;
 
 		// we probably won't be sending very many messages at once;
 		// we can send all the messages in the same context that they were pushed
 		do {
-			self->_canSend = self->_outbox.sendMany(self->_socket->fd());
-		} while (self->_canSend && !self->_outbox.empty());
+			_canSend = _outbox.sendMany(_socket->fd());
+		} while (_canSend && !_outbox.empty());
 	});
 
 	_monitor = std::make_shared<Monitor>(_socket, Monitor::Event::Readable | Monitor::Event::Writable | Monitor::Event::HangUp, true, false, [weakThis](std::shared_ptr<Monitor> monitor, Monitor::Event event) {

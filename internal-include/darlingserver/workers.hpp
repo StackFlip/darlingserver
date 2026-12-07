@@ -67,7 +67,8 @@ namespace DarlingServer {
 		};
 
 		void worker(bool permanent) {
-			std::optional<WorkItem> workItem = std::nullopt;
+			std::vector<WorkItem> localBatch;
+			localBatch.reserve(32);
 			std::unique_lock lock(_queueMutex, std::defer_lock);
 
 			while (true) {
@@ -86,9 +87,11 @@ namespace DarlingServer {
 					}
 
 					// if we have a work item ready, take it and stop waiting
-					if (_workItems.size() > 0) {
-						workItem = std::move(_workItems.front());
-						_workItems.pop();
+					if (!_workItems.empty()) {
+						while (!_workItems.empty() && localBatch.size() < 16) {
+							localBatch.push_back(std::move(_workItems.front()));
+							_workItems.pop();
+						}
 						--_threadsAvailable;
 						return true;
 					}
@@ -113,6 +116,7 @@ namespace DarlingServer {
 
 				// if we failed to find any work items, let's die
 				if (!waitResult) {
+					--_threadsAvailable;
 					auto thisThread = std::move(_workerThreads[std::this_thread::get_id()]);
 					_workerThreads.erase(thisThread.get_id());
 					thisThread.detach();
@@ -122,9 +126,11 @@ namespace DarlingServer {
 				// drop the lock to perform the work
 				lock.unlock();
 
-				// perform the work
-				_workerFunction(std::move(workItem.value()));
-				workItem = std::nullopt;
+				// perform the work batch
+				for (auto& item : localBatch) {
+					_workerFunction(std::move(item));
+				}
+				localBatch.clear();
 			}
 		};
 
@@ -170,8 +176,28 @@ namespace DarlingServer {
 
 				// note that we don't need to notify anyone in this case, since we want the new worker thread
 				// to take care of the new work item (it's not a problem if another thread gets to it first, though).
-			} else {
+			} else if (_threadsAvailable > 0) {
 				// otherwise, notify one of the available threads that there's work available
+				lock.unlock();
+				_cv.notify_one();
+			}
+		};
+
+		void pushMany(std::vector<WorkItem>& items) {
+			if (items.empty()) {
+				return;
+			}
+
+			std::unique_lock lock(_queueMutex);
+			for (auto& workItem : items) {
+				_workItems.push(std::move(workItem));
+			}
+			items.clear();
+
+			if (_threadsAvailable == 0 && _workerThreads.size() < maximumThreads()) {
+				std::thread worker = std::thread(&WorkQueue::worker, this, false);
+				_workerThreads[worker.get_id()] = std::move(worker);
+			} else if (_threadsAvailable > 0) {
 				lock.unlock();
 				_cv.notify_one();
 			}

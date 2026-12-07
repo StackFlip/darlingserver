@@ -94,7 +94,8 @@
 
 #ifdef __DARLING__
 #include <darlingserver/duct-tape/log.h>
-#define wqdbg(fmt, ...) dtape_log_debug("WQ[%s]: " fmt, __func__, ## __VA_ARGS__)
+extern int dtape_min_log_level;
+#define wqdbg(fmt, ...) do { if (dtape_min_log_level <= dtape_log_level_debug) dtape_log_debug("WQ[%s]: " fmt, __func__, ## __VA_ARGS__); } while (0)
 #define wqdbg_v(fmt, ...) wqdbg(fmt, ## __VA_ARGS__)
 #define wqinfo(fmt, ...) dtape_log_info("WQ[%s]: " fmt, __func__, ## __VA_ARGS__)
 #define wqerr(fmt, ...) dtape_log_error("WQ[%s]: " fmt, __func__, ## __VA_ARGS__)

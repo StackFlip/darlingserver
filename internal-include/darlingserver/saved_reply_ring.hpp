@@ -47,7 +47,7 @@ inline Ring unowned;
 inline std::mutex unownedLock;
 template<class Message> void recordUnowned(const Message& message) {
  Event e;e.kind="send-unowned";e.pid=e.darwinPid=e.tid=e.darwinTid=-1;
- e.length=message.data().size();e.descriptors=message.descriptors().size();
+ e.length=message.data().size();e.descriptors=message.descriptorCount();
  if(e.length>=8){e.header=true;memcpy(&e.number,message.data().data(),4);memcpy(&e.code,message.data().data()+4,4);}
  auto a=message.address();e.addressSize=a.rawSize();
  memcpy(e.address.data(),&a.raw(),std::min(e.addressSize,e.address.size()));

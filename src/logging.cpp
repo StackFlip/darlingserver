@@ -196,6 +196,8 @@ DarlingServer::Log::Log(std::string category):
 	}
 };
 
+std::atomic<int> DarlingServer::Log::_cachedMinLevel{-1};
+
 DarlingServer::Log::Type DarlingServer::Log::_minLevel() {
 	static const Type logMinLevel = []() {
 		auto val = getenv("DSERVER_LOG_LEVEL");
@@ -211,6 +213,7 @@ DarlingServer::Log::Type DarlingServer::Log::_minLevel() {
 				level = Type::Debug;
 			}
 		}
+		_cachedMinLevel.store(static_cast<int>(level), std::memory_order_relaxed);
 		return level;
 	}();
 	return logMinLevel;
@@ -219,7 +222,7 @@ DarlingServer::Log::Type DarlingServer::Log::_minLevel() {
 void DarlingServer::Log::ensureInitialized() {
 	int fd = ensureLogFile();
 	gCrashLogFd = fd;
-	(void)_minLevel();
+	_cachedMinLevel.store(static_cast<int>(_minLevel()), std::memory_order_relaxed);
 
 	static bool crashInstalled = false;
 	if (!crashInstalled) {
@@ -249,25 +252,13 @@ void DarlingServer::Log::ensureInitialized() {
 	}
 };
 
-DarlingServer::Log::Stream::Stream(Type type, const Log& log):
-	_type(type),
-	_log(log),
-	_enabled(log.isEnabled(type))
-{
-	if (_enabled) {
-		_buffer.emplace();
-	}
+void DarlingServer::Log::Stream::_initEnabled() {
+	_buffer = std::make_unique<std::ostringstream>();
 };
 
-DarlingServer::Log::Stream::~Stream() {
-	if (_enabled) {
-		*this << endLog;
-	}
-};
-
-DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(EndLog value) {
-	if (!_enabled) {
-		return *this;
+void DarlingServer::Log::Stream::_flushEnabled() {
+	if (!_buffer) {
+		return;
 	}
 	auto str = _buffer->str();
 	if (!str.empty()) {
@@ -275,30 +266,6 @@ DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(EndLog value)
 		_buffer->str(std::string());
 		_buffer->clear();
 	}
-	return *this;
-};
-
-DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(const Loggable& loggable) {
-	if (_enabled) {
-		loggable.logToStream(*this);
-	}
-	return *this;
-};
-
-DarlingServer::Log::Stream DarlingServer::Log::debug() const {
-	return Stream(Type::Debug, *this);
-};
-
-DarlingServer::Log::Stream DarlingServer::Log::info() const {
-	return Stream(Type::Info, *this);
-};
-
-DarlingServer::Log::Stream DarlingServer::Log::warning() const {
-	return Stream(Type::Warning, *this);
-};
-
-DarlingServer::Log::Stream DarlingServer::Log::error() const {
-	return Stream(Type::Error, *this);
 };
 
 std::string DarlingServer::Log::_typeToString(Type type) {

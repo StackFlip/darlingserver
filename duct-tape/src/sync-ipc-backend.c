@@ -195,7 +195,9 @@ int dtape_workloop_sync_ipc_backend(uint32_t op,uint64_t id,uint32_t name,
         if(!*note){error=2;goto out;}
         struct sync_note *old=*note;*note=old->next;
         if(!loop->notes && loop->queue.kqwl_owner){assert(bound_loops);--bound_loops;}
-        filt_wldetach_sync_ipc(&old->kn);free(old);goto out;
+        filt_wldetach_sync_ipc(&old->kn);free(old);
+        if(!loop->notes && !loop->queue.kqwl_owner){*slot=loop->next;release_loop(loop);}
+        goto out;
     }
     if(op!=ATTACH && op!=BIND){error=45;goto out;}
     /* Unbound attach: no inheritor, so no donation is applied to any thread

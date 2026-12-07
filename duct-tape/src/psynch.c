@@ -12,7 +12,7 @@ lck_grp_attr_t* pthread_lck_grp_attr = LCK_GRP_ATTR_NULL;
 lck_grp_t* pthread_lck_grp = LCK_GRP_NULL;
 lck_attr_t* pthread_lck_attr = LCK_ATTR_NULL;
 
-uint32_t pthread_debug_tracing = 1;
+uint32_t pthread_debug_tracing = 0;
 
 extern int _psynch_cvbroad(proc_t p, user_addr_t cv, uint64_t cvlsgen, uint64_t cvudgen, uint32_t flags, user_addr_t mutex, uint64_t mugen, uint64_t tid, uint32_t* retval);
 extern int _psynch_cvclrprepost(proc_t p, user_addr_t cv, uint32_t cvgen, uint32_t cvugen, uint32_t cvsgen, uint32_t prepocnt, uint32_t preposeq, uint32_t flags, int* retval);

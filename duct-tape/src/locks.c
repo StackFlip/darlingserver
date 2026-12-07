@@ -72,7 +72,9 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 		}
 	}
 
-	dtape_mutex_assert(mutex, false);
+	if (mutex->dtape_owner == (uintptr_t)xthread) {
+		panic("Lock assertion failed (owned but expected not to be owned)");
+	}
 
 	while (true) {
 		libsimple_lock_lock(&mutex->dtape_queue_lock);
@@ -109,7 +111,9 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
 		return FALSE;
 	}
 
-	dtape_mutex_assert(mutex, false);
+	if (mutex->dtape_owner == (uintptr_t)xthread) {
+		panic("Lock assertion failed (owned but expected not to be owned)");
+	}
 
 	if (!libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
 		return FALSE;
@@ -139,7 +143,9 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
 		return libsimple_lock_unlock(&mutex->dtape_queue_lock);
 	}
 
-	dtape_mutex_assert(mutex, true);
+	if (mutex->dtape_owner != (uintptr_t)xcurr_thread) {
+		panic("Lock assertion failed (not owned but expected to be owned)");
+	}
 
 	libsimple_lock_lock(&mutex->dtape_queue_lock);
 	mutex->dtape_owner = 0;

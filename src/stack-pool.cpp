@@ -41,14 +41,16 @@ DarlingServer::StackPool::StackPool(size_t idleStackCount, size_t stackSize, boo
 	_stackSize(stackSize),
 	_useGuardPages(useGuardPages)
 {
-	for (size_t i = 0; i < _idleStackCount; ++i) {
+	_stacks.reserve(_idleStackCount);
+	const size_t initialCount = _idleStackCount < 16 ? _idleStackCount : 16;
+	for (size_t i = 0; i < initialCount; ++i) {
 		_stacks.push_back(_allocate(_stackSize, _useGuardPages));
 	}
 };
 
 void* DarlingServer::StackPool::_allocate(size_t stackSize, bool useGuardPages) {
 	void* stack = NULL;
-	size_t pageSize = sysconf(_SC_PAGESIZE);
+	static const size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 
 	if (useGuardPages) {
 		stack = mmap(NULL, stackSize + pageSize * 2, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
@@ -70,7 +72,7 @@ void* DarlingServer::StackPool::_allocate(size_t stackSize, bool useGuardPages) 
 };
 
 void DarlingServer::StackPool::_free(void* stack, size_t stackSize, bool useGuardPages) {
-	size_t pageSize = sysconf(_SC_PAGESIZE);
+	static const size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 
 	if (useGuardPages) {
 		if (munmap((char*)stack - pageSize, stackSize + pageSize * 2) < 0) {
@@ -109,7 +111,7 @@ void DarlingServer::StackPool::free(Stack& stack) {
 	assert(stack.size == _stackSize);
 	assert(stack.usesGuardPages == _useGuardPages);
 
-	if (_stacks.size() > _idleStackCount) {
+	if (_stacks.size() >= _idleStackCount) {
 		// we have more stacks than we want;
 		// just free this one
 		_free(stack.base, stack.size, stack.usesGuardPages);

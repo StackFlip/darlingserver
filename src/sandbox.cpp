@@ -72,7 +72,23 @@ void DarlingServer::Call::Sandbox::processCall() {
   auto read=[&](uint64_t address,void* data,size_t count){return process->_readOrWriteMemory(false,address,data,count,nullptr,true);};
   auto string=[&](uint64_t address,std::string& output,size_t limit){
    if(!address)return -14;
-   for(size_t i=0;i<limit;i++) {char c;if(address+i<address || !read(address+i,&c,1))return -14;if(!c)return 0;output+=c;}
+   output.clear();
+   size_t i=0;
+   while(i<limit) {
+    if(address+i<address)return -14;
+    size_t pageRem=4096-((address+i)&4095);
+    size_t want=limit-i;
+    if(want>256)want=256;
+    if(want>pageRem)want=pageRem;
+    char buf[256];
+    if(!read(address+i,buf,want))return -14;
+    if(const void* nul=memchr(buf,0,want)) {
+     output.append(buf,static_cast<const char*>(nul)-buf);
+     return 0;
+    }
+    output.append(buf,want);
+    i+=want;
+   }
    return -63;
   };
   struct PassthroughArguments {uint64_t descriptor, mode;} arguments{};

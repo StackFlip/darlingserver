@@ -57,6 +57,17 @@ namespace DarlingServer {
 		using NSID = typename Entry::NSID;
 
 		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, std::function<std::shared_ptr<Entry>()> entryFactory) {
+			{
+				std::shared_lock sharedLock(_rwlock, std::defer_lock);
+				if (!_registeringWithLockHeld) {
+					sharedLock.lock();
+				}
+				auto existing = _nsmap.find(nsid);
+				if (existing != _nsmap.end()) {
+					return (*existing).second;
+				}
+			}
+
 			std::unique_lock lock(_rwlock);
 
 			auto it2 = _nsmap.find(nsid);

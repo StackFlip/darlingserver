@@ -68,29 +68,11 @@ struct DTapeHooks {
 	};
 
 	static dtape_task_t* dtape_hook_current_task(void) {
-		auto thread = DarlingServer::Thread::currentThread();
-		if (!thread) {
-			return NULL;
-		}
-		if (auto fakeThread = thread->impersonatingThread()) {
-			thread = fakeThread;
-		}
-		auto process = thread->process();
-		if (!process) {
-			return NULL;
-		}
-		return process->_dtapeTask;
+		return DarlingServer::Thread::currentDtapeTask();
 	};
 
 	static dtape_thread_t* dtape_hook_current_thread(void) {
-		auto thread = DarlingServer::Thread::currentThread();
-		if (!thread) {
-			return NULL;
-		}
-		if (auto fakeThread = thread->impersonatingThread()) {
-			thread = fakeThread;
-		}
-		return thread->_dtapeThread;
+		return DarlingServer::Thread::currentDtapeThread();
 	};
 
 	static void dtape_hook_timer_arm(uint64_t deadline_ns, bool override) {
@@ -271,6 +253,7 @@ struct DTapeHooks {
 
 	static void dtape_hook_current_thread_syscall_return(int result_code) {
 		DarlingServer::Thread::syscallReturn(result_code);
+		throw std::runtime_error("dtape_hook_current_thread_syscall_return returned during inline call");
 	};
 
 	static void dtape_hook_current_thread_set_bsd_retval(uint32_t retval) {
@@ -561,7 +544,7 @@ DarlingServer::Server::Server(std::string prefix):
 	}
 
 	settings.data.ptr = &_wakeupFD;
-	settings.events = EPOLLIN | EPOLLONESHOT;
+	settings.events = EPOLLIN;
 
 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, _wakeupFD, &settings) < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to add eventfd to epoll context");
@@ -595,8 +578,22 @@ DarlingServer::Server::~Server() {
 	unlink(_socketPath.c_str());
 };
 
+extern "C" int dtape_min_log_level;
+
 void DarlingServer::Server::start() {
 	Log::ensureInitialized();
+	{
+		const auto dtapeLog = DarlingServer::Log("dtape");
+		if (dtapeLog.isEnabled(Log::Type::Debug)) {
+			dtape_min_log_level = dtape_log_level_debug;
+		} else if (dtapeLog.isEnabled(Log::Type::Info)) {
+			dtape_min_log_level = dtape_log_level_info;
+		} else if (dtapeLog.isEnabled(Log::Type::Warning)) {
+			dtape_min_log_level = dtape_log_level_warning;
+		} else {
+			dtape_min_log_level = dtape_log_level_error;
+		}
+	}
 
 	Thread::interruptDisable();
 	dtape_init(&DTapeHooks::dtape_hooks);
@@ -610,33 +607,48 @@ void DarlingServer::Server::start() {
 
 	xsimIOKitPowerStart();
 
+	std::vector<Message> inboxBatch;
+	inboxBatch.reserve(64);
+	std::vector<std::shared_ptr<Thread>> workBatch;
+	workBatch.reserve(64);
+
 	while (true) {
 		if (_canRead) {
 			_canRead = _inbox.receiveMany(_listenerSocket);
 
-			while (auto msg = _inbox.pop()) {
-				// TODO: this could be done concurrently
-				auto call = DarlingServer::Call::callFromMessage(std::move(*msg));
+			_inbox.drainTo(inboxBatch);
+			for (auto& msg : inboxBatch) {
+				auto call = DarlingServer::Call::callFromMessage(std::move(msg));
 				if (call) {
-					_workQueue.push(call->thread());
+					workBatch.push_back(call->thread());
 				}
 			}
+			inboxBatch.clear();
+			_workQueue.pushMany(workBatch);
 		}
 
-		// reset the eventfd by reading from it
-		eventfd_t value;
-		eventfd_read(_wakeupFD, &value);
+		if (_wakeupFired) {
+			// reset the eventfd only when it actually fired
+			_wakeupFired = false;
+			eventfd_t value;
+			eventfd_read(_wakeupFD, &value);
+		}
 
-		if (_canWrite) {
+		if (_canWrite && _outbox.hasQueuedFast()) {
 			_canWrite = _outbox.sendMany(_listenerSocket);
 		}
 
-		struct epoll_event settings;
-		settings.data.ptr = &_wakeupFD;
-		settings.events = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
+		const bool shouldArm = _canWrite;
+		if (shouldArm != _wakeupArmed) {
+			struct epoll_event settings;
+			settings.data.ptr = &_wakeupFD;
+			settings.events = shouldArm ? EPOLLIN : 0;
 
-		if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
-			throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
+			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
+				throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
+			}
+
+			_wakeupArmed = shouldArm;
 		}
 
 		struct epoll_event events[16];
@@ -662,8 +674,7 @@ void DarlingServer::Server::start() {
 					_canWrite = true;
 				}
 			} else if (event->data.ptr == &_wakeupFD) {
-				// we allow the loop to go back to the top and try to send some messages
-				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
+				_wakeupFired = true;
 			} else if (event->data.ptr == &_timerFD) {
 				std::unique_lock lock(_timerLock);
 				uint64_t expirations = 0;
@@ -896,5 +907,8 @@ std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
 };
 
 void DarlingServer::Server::sendMessage(Message&& message) {
+	if (_outbox.trySendDirect(_listenerSocket, message)) {
+		return;
+	}
 	_outbox.push(std::move(message));
 };

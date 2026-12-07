@@ -20,11 +20,11 @@
 #ifndef _DARLINGSERVER_LOGGING_HPP_
 #define _DARLINGSERVER_LOGGING_HPP_
 
+#include <atomic>
 #include <fstream>
 #include <string>
 #include <sstream>
 #include <memory>
-#include <optional>
 
 namespace DarlingServer {
 	class Thread;
@@ -42,6 +42,7 @@ namespace DarlingServer {
 	private:
 		std::string _category;
 		bool _alwaysLog = false;
+		static std::atomic<int> _cachedMinLevel;
 
 		void _log(Type type, std::string message) const;
 		static std::string _typeToString(Type type);
@@ -57,7 +58,14 @@ namespace DarlingServer {
 
 		static void ensureInitialized();
 		bool isEnabled(Type type) const {
-			return _alwaysLog || type >= _minLevel();
+			if (_alwaysLog) {
+				return true;
+			}
+			int level = _cachedMinLevel.load(std::memory_order_relaxed);
+			if (__builtin_expect(level < 0, 0)) {
+				level = static_cast<int>(_minLevel());
+			}
+			return static_cast<int>(type) >= level;
 		};
 
 		static const struct EndLog {} endLog;
@@ -65,10 +73,10 @@ namespace DarlingServer {
 		class Stream;
 		friend class Stream;
 
-		Stream debug() const;
-		Stream info() const;
-		Stream warning() const;
-		Stream error() const;
+		inline Stream debug() const;
+		inline Stream info() const;
+		inline Stream warning() const;
+		inline Stream error() const;
 	};
 
 	class Loggable {
@@ -83,28 +91,70 @@ namespace DarlingServer {
 		Type _type;
 		const Log& _log;
 		bool _enabled;
-		std::optional<std::ostringstream> _buffer;
+		std::unique_ptr<std::ostringstream> _buffer;
 
-		Stream(Type type, const Log& log);
+		void _initEnabled();
+		void _flushEnabled();
+
+		Stream(Type type, const Log& log):
+			_type(type),
+			_log(log),
+			_enabled(log.isEnabled(type))
+		{
+			if (__builtin_expect(_enabled, 0)) {
+				_initEnabled();
+			}
+		};
 
 	public:
-		~Stream();
+		~Stream() {
+			if (__builtin_expect(_enabled, 0)) {
+				_flushEnabled();
+			}
+		};
 
 		Stream(const Stream&) = delete;
 		Stream& operator=(const Stream&) = delete;
 		Stream(Stream&&) = delete;
 		Stream& operator=(Stream&&) = delete;
 
-		Stream& operator<<(EndLog value);
-		Stream& operator<<(const Loggable& loggable);
+		Stream& operator<<(EndLog value) {
+			if (__builtin_expect(_enabled, 0)) {
+				_flushEnabled();
+			}
+			return *this;
+		};
+
+		Stream& operator<<(const Loggable& loggable) {
+			if (__builtin_expect(_enabled, 0)) {
+				loggable.logToStream(*this);
+			}
+			return *this;
+		};
 
 		template<class T>
 		std::enable_if_t<!std::is_base_of_v<Loggable, T>, Stream&> operator<<(const T& value) {
-			if (_enabled) {
+			if (__builtin_expect(_enabled, 0)) {
 				*_buffer << value;
 			}
 			return *this;
 		};
+	};
+
+	inline Log::Stream Log::debug() const {
+		return Stream(Type::Debug, *this);
+	};
+
+	inline Log::Stream Log::info() const {
+		return Stream(Type::Info, *this);
+	};
+
+	inline Log::Stream Log::warning() const {
+		return Stream(Type::Warning, *this);
+	};
+
+	inline Log::Stream Log::error() const {
+		return Stream(Type::Error, *this);
 	};
 };
 
