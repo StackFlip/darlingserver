@@ -48,7 +48,7 @@ inline int authorizePath(long pid,long tid,const std::string& vroot,const std::s
  Descriptor root(open(("/proc/"+std::to_string(pid)+"/root").c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
  if(root.get()<0)return error(errno);
  int fd=dup(root.get());if(fd<0)return error(errno);
- normalized.clear();size_t pos=1;int code=0;
+ normalized.clear();size_t pos=1;int code=0;bool missingLeaf=false;
  while(pos<=host.size()) {
   auto end=host.find('/',pos);if(end==std::string::npos)end=host.size();
   auto part=host.substr(pos,end-pos);pos=end+1;
@@ -59,14 +59,33 @@ inline int authorizePath(long pid,long tid,const std::string& vroot,const std::s
   if(visibleXattrs(fd)!=0){code=-45;break;}
   if((code=pathPermission(before,st,1)))break;
   int next=openat(fd,part.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
-  if(next<0){code=error(errno);break;}
+  if(next<0){
+   int err=errno;
+   if(err==ENOENT && needWrite && S_ISDIR(st.st_mode)) {
+    if((code=pathPermission(before,st,7)))break;
+    normalized+='/'+part;
+    while(pos<=host.size()) {
+     auto remEnd=host.find('/',pos);if(remEnd==std::string::npos)remEnd=host.size();
+     auto rem=host.substr(pos,remEnd-pos);pos=remEnd+1;
+     if(rem.empty() || rem==".")continue;
+     if(rem==".."){code=-13;break;}
+     normalized+='/'+rem;
+    }
+    if(!code)missingLeaf=true;
+    break;
+   }
+   code=error(err);
+   break;
+  }
   close(fd);fd=next;normalized+='/'+part;
  }
  struct stat st{};
- if(!code && fstat(fd,&st))code=error(errno);
- if(!code && !(S_ISREG(st.st_mode)||S_ISDIR(st.st_mode)))code=-45;
- if(!code && visibleXattrs(fd)!=0)code=-45;
- if(!code)code=pathPermission(before,st,S_ISDIR(st.st_mode)?(needWrite?7:5):(needWrite?6:4));
+ if(!code && !missingLeaf) {
+  if(fstat(fd,&st))code=error(errno);
+  if(!code && !(S_ISREG(st.st_mode)||S_ISDIR(st.st_mode)))code=-45;
+  if(!code && visibleXattrs(fd)!=0)code=-45;
+  if(!code)code=pathPermission(before,st,S_ISDIR(st.st_mode)?(needWrite?7:5):(needWrite?6:4));
+ }
  close(fd);
  if(captureOperating(pid,tid,after)||!completeGroups(pid,tid,after)||!sameOperating(before,after))return -35;
  return code;

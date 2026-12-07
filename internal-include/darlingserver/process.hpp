@@ -263,6 +263,7 @@ namespace DarlingServer {
 		static std::shared_ptr<Process> currentProcess();
 		static std::shared_ptr<Process> kernelProcess();
         int platformInfo(uint32_t& value);
+        int verifyExtendedId(uint32_t flags, uint64_t extId, bool tryLock = false);
 		static int codeSigningStatus(std::shared_ptr<Process> caller, int32_t pid, uint32_t operation,
             uint64_t output, uint64_t usersize, uint64_t audit, bool withAudit);
         static void seedStartupRoot(pid_t pid, const char* loaderPath);

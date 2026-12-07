@@ -94,6 +94,7 @@ long xsim_validate_file_signature(xsim_read_at_fn read_at, void* context,
 namespace {
 
 constexpr uint32_t XSIM_DSERVER_CALLNUM_ADDFILESIGS = 0x5853000AU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID = 0x5853000BU;
 constexpr uint32_t XSIM_F_ADDFILESIGS = 83U;
 constexpr uint32_t XSIM_F_ADDFILESIGS_RETURN = 97U;
 constexpr size_t XSIM_FILESIG_CACHE_MAX = 256;
@@ -134,6 +135,9 @@ xsim_call_stats_t& getCallStats() {
 const char* callStatName(uint32_t raw) {
 	if (raw == XSIM_DSERVER_CALLNUM_ADDFILESIGS) {
 		return "XSIM_DSERVER_CALLNUM_ADDFILESIGS";
+	}
+	if (raw == XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID) {
+		return "XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID";
 	}
 	if (raw == dserver_callnum_invalid) {
 		return "other";
@@ -423,6 +427,68 @@ void handleAddFileSigsCall(DarlingServer::Message&& requestMessage) {
 	}).detach();
 }
 
+struct xsim_proc_verify_id_req_t {
+	uint32_t number;
+	int32_t pid;
+	int32_t tid;
+	uint32_t architecture;
+	int32_t target_pid;
+	uint32_t flags;
+	uint64_t ext_id;
+};
+
+struct xsim_proc_verify_id_reply_t {
+	uint32_t number;
+	int32_t code;
+};
+
+static_assert(sizeof(xsim_proc_verify_id_req_t) == 32, "unexpected xsim_proc_verify_id_req_t size");
+static_assert(sizeof(xsim_proc_verify_id_reply_t) == 8, "unexpected xsim_proc_verify_id_reply_t size");
+
+void sendProcVerifyIdReply(const DarlingServer::Address& replyAddr, int32_t code) {
+	DarlingServer::Message reply(sizeof(xsim_proc_verify_id_reply_t), 0);
+	reply.setAddress(replyAddr);
+	xsim_proc_verify_id_reply_t payload{
+		XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID,
+		code,
+	};
+	std::memcpy(reply.data().data(), &payload, sizeof(payload));
+	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+}
+
+void handleProcVerifyIdCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_proc_verify_id_req_t) ||
+	    !requestMessage.descriptors().empty()) {
+		sendProcVerifyIdReply(replyAddr, -22);
+		return;
+	}
+	xsim_proc_verify_id_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	if ((req.flags & ~0x3u) != 0 || (req.flags & 0x3u) == 0x3u) {
+		sendProcVerifyIdReply(replyAddr, -22);
+		return;
+	}
+	if (req.target_pid <= 0) {
+		sendProcVerifyIdReply(replyAddr, -3);
+		return;
+	}
+	auto found = DarlingServer::processRegistry().lookupEntryByNSID(req.target_pid);
+	if (!found) {
+		sendProcVerifyIdReply(replyAddr, -3);
+		return;
+	}
+	int rc = (*found)->verifyExtendedId(req.flags, req.ext_id, true);
+	if (rc != -11) {
+		sendProcVerifyIdReply(replyAddr, rc);
+		return;
+	}
+	auto target = *found;
+	std::thread([target, replyAddr, flags = req.flags, extId = req.ext_id]() {
+		sendProcVerifyIdReply(replyAddr, target->verifyExtendedId(flags, extId, false));
+	}).detach();
+}
+
 } // namespace
 
 std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
@@ -434,6 +500,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	recordCallStat(header->number);
 	if (header->number == XSIM_DSERVER_CALLNUM_ADDFILESIGS) {
 		handleAddFileSigsCall(std::move(requestMessage));
+		return nullptr;
+	}
+	if (header->number == XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID) {
+		handleProcVerifyIdCall(std::move(requestMessage));
 		return nullptr;
 	}
 	std::shared_ptr<Call> result = nullptr;

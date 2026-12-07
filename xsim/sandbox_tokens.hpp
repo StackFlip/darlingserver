@@ -36,6 +36,17 @@ inline bool outputShape(uint64_t at,size_t size) {
 inline bool isMachServiceClass(const std::string& klass) {
  return klass=="com.apple.pluginkit.plugin-service";
 }
+inline bool isTccServiceClass(const std::string& klass) {
+ static constexpr const char kPrefix[]="com.apple.tcc.kTCCService";
+ constexpr size_t kPrefixLen=sizeof(kPrefix)-1;
+ if(klass.size()<=kPrefixLen || klass.compare(0,kPrefixLen,kPrefix)!=0) return false;
+ for(size_t i=kPrefixLen;i<klass.size();++i) {
+  unsigned char c=static_cast<unsigned char>(klass[i]);
+  bool ok=(c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='.'||c=='_'||c=='-';
+  if(!ok) return false;
+ }
+ return true;
+}
 inline bool supportedClass(const std::string& klass) {
  return klass=="com.apple.sandbox.system-group" ||
         klass=="com.apple.sandbox.system-container" ||
@@ -43,14 +54,17 @@ inline bool supportedClass(const std::string& klass) {
         klass=="com.apple.sandbox.container" ||
         klass=="com.apple.app-sandbox.read" ||
         klass=="com.apple.app-sandbox.read-write" ||
-        isMachServiceClass(klass);
+        isMachServiceClass(klass) ||
+        isTccServiceClass(klass);
 }
 inline bool validFlags(uint64_t flags,bool targeted) {
- /* 0x10 = _SANDBOX_EXTENSION_NO_REPORT (libsystem_sandbox.dylib+0x416c). */
+ /* 0x10 = _SANDBOX_EXTENSION_NO_REPORT (libsystem_sandbox.dylib+0x416c).
+  * 0x10000 = PID-only targeted (_sandbox_extension_issue_file_to_process_by_pid);
+  * 0x30000 = audit-token targeted (PID + version). 0x20000 alone stays refused. */
  if(flags & ~0x30053ULL) return false;
  uint64_t tbits=flags & 0x30000ULL;
- if(tbits!=0 && tbits!=0x30000ULL) return false;
- return targeted==(tbits==0x30000ULL);
+ if(tbits!=0 && tbits!=0x10000ULL && tbits!=0x30000ULL) return false;
+ return targeted==(tbits!=0);
 }
 // What a consume or release touched, for diagnostics only; never the secret.
 struct Seen {std::string klass,path; uint64_t handle=0; bool targeted=false;};
@@ -75,8 +89,11 @@ public:
   std::lock_guard lock(mutex_);reap(now);
   if(!authority) return -13;
   bool machClass=isMachServiceClass(klass);
-  if(!supportedClass(klass) || !validFlags(flags,targeted) || path.empty() ||
-     (machClass ? (path.find('/')!=std::string::npos) : (path[0]!='/'))) return -13;
+  bool tccClass=isTccServiceClass(klass);
+  if(!supportedClass(klass) || !validFlags(flags,targeted) ||
+     (tccClass ? (!path.empty() && path[0]!='/')
+               : (path.empty() || (machClass ? (path.find('/')!=std::string::npos) : (path[0]!='/')))))
+   return -13;
   size_t count=0;for(const auto& item:records_)if(item.second.issuer.birth==issuer.birth)++count;
   if(count>=per_ || records_.size()>=total_ || !epoch_)return -12;
   std::array<unsigned char,32> secret{};if(!random(secret))return -12;

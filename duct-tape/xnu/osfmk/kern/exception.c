@@ -85,6 +85,13 @@
 #include <kern/host.h>
 #include <kern/misc_protos.h>
 #include <kern/ux_handler.h>
+#include <kern/ipc_mig.h>
+#include <kern/task_ident.h>
+
+#include <mach/mig.h>
+#include <mach/ndr.h>
+
+#include <stddef.h>
 
 #include <vm/vm_map.h>
 
@@ -123,6 +130,125 @@ kern_return_t bsd_exception(
 	mach_exception_data_t   code,
 	mach_msg_type_number_t  codeCnt);
 #endif /* MACH_BSD */
+
+#pragma pack(push, 4)
+typedef struct {
+	mach_msg_header_t Head;
+	mach_msg_body_t msgh_body;
+	mach_msg_port_descriptor_t task_id_token;
+	NDR_record_t NDR;
+	uint64_t thread_id;
+	exception_type_t exception;
+	mach_msg_type_number_t codeCnt;
+	int64_t code[2];
+} xsim_req_mach_exception_raise_identity_protected_t;
+
+typedef struct {
+	mach_msg_header_t Head;
+	NDR_record_t NDR;
+	kern_return_t RetCode;
+	mach_msg_trailer_t trailer;
+} xsim_rep_mach_exception_raise_identity_protected_t;
+
+typedef struct {
+	mach_msg_header_t Head;
+	NDR_record_t NDR;
+	kern_return_t RetCode;
+} xsim_rep_hdr_mach_exception_raise_identity_protected_t;
+#pragma pack(pop)
+
+_Static_assert(offsetof(xsim_req_mach_exception_raise_identity_protected_t, msgh_body) == 0x20,
+               "msgh_body kernel offset mismatch");
+_Static_assert(offsetof(xsim_req_mach_exception_raise_identity_protected_t, NDR) == 0x34,
+               "NDR kernel offset mismatch");
+_Static_assert(offsetof(xsim_req_mach_exception_raise_identity_protected_t, thread_id) == 0x3c,
+               "thread_id kernel offset mismatch");
+_Static_assert(offsetof(xsim_req_mach_exception_raise_identity_protected_t, exception) == 0x44,
+               "exception kernel offset mismatch");
+_Static_assert(offsetof(xsim_req_mach_exception_raise_identity_protected_t, codeCnt) == 0x48,
+               "codeCnt kernel offset mismatch");
+_Static_assert(offsetof(xsim_req_mach_exception_raise_identity_protected_t, code) == 0x4c,
+               "code kernel offset mismatch");
+_Static_assert(sizeof(xsim_req_mach_exception_raise_identity_protected_t) == 0x5c,
+               "request kernel size mismatch");
+
+static kern_return_t
+xsim_mach_exception_raise_identity_protected(
+	ipc_port_t exception_port,
+	uint64_t thread_id,
+	ipc_port_t task_id_token_port,
+	exception_type_t exception,
+	mach_exception_data_t code,
+	mach_msg_type_number_t codeCnt)
+{
+	union {
+		xsim_req_mach_exception_raise_identity_protected_t In;
+		xsim_rep_mach_exception_raise_identity_protected_t Out;
+	} Mess;
+	xsim_req_mach_exception_raise_identity_protected_t *InP = &Mess.In;
+	xsim_rep_mach_exception_raise_identity_protected_t *Out0P = &Mess.Out;
+	mach_msg_return_t msg_result;
+	mach_msg_size_t msgh_size;
+
+	if (codeCnt > 2) {
+		return MIG_ARRAY_TOO_LARGE;
+	}
+
+	memset(&Mess, 0, sizeof(Mess));
+	InP->msgh_body.msgh_descriptor_count = 1;
+	InP->task_id_token.name = task_id_token_port;
+	InP->task_id_token.disposition = MACH_MSG_TYPE_COPY_SEND;
+	InP->task_id_token.type = MACH_MSG_PORT_DESCRIPTOR;
+	InP->NDR = NDR_record;
+	InP->thread_id = thread_id;
+	InP->exception = exception;
+	InP->codeCnt = codeCnt;
+	if (codeCnt > 0) {
+		memcpy((char *)InP->code, (const char *)code, 8 * codeCnt);
+	}
+
+	msgh_size = (mach_msg_size_t)(sizeof(*InP) - sizeof(InP->code)) + (8 * codeCnt);
+	InP->Head.msgh_bits = MACH_MSGH_BITS_COMPLEX |
+	    MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+	InP->Head.msgh_remote_port = exception_port;
+	InP->Head.msgh_local_port = mig_get_reply_port();
+	InP->Head.msgh_id = 2408;
+	InP->Head.msgh_reserved = 0;
+
+	msg_result = mach_msg_rpc_from_kernel(&InP->Head, msgh_size, (mach_msg_size_t)sizeof(*Out0P));
+	if (msg_result != MACH_MSG_SUCCESS) {
+		switch (msg_result) {
+		case MACH_SEND_INVALID_DATA:
+		case MACH_SEND_INVALID_DEST:
+		case MACH_SEND_INVALID_HEADER:
+			mig_put_reply_port(InP->Head.msgh_local_port);
+			break;
+		default:
+			mig_dealloc_reply_port(InP->Head.msgh_local_port);
+			break;
+		}
+		return msg_result;
+	}
+
+	if (Out0P->Head.msgh_id != 2508) {
+		kern_return_t err = (Out0P->Head.msgh_id == MACH_NOTIFY_SEND_ONCE)
+		    ? MIG_SERVER_DIED : MIG_REPLY_MISMATCH;
+		mach_msg_destroy_from_kernel(&Out0P->Head);
+		return err;
+	}
+	if ((Out0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    (Out0P->Head.msgh_size != (mach_msg_size_t)sizeof(xsim_rep_hdr_mach_exception_raise_identity_protected_t)) ||
+	    (Out0P->Head.msgh_remote_port != MACH_PORT_NULL)) {
+		mach_msg_destroy_from_kernel(&Out0P->Head);
+		return MIG_TYPE_ERROR;
+	}
+	if (Out0P->RetCode != KERN_SUCCESS) {
+		kern_return_t rc = Out0P->RetCode;
+		mach_msg_destroy_from_kernel(&Out0P->Head);
+		return rc;
+	}
+	return KERN_SUCCESS;
+}
 
 #if __has_feature(ptrauth_calls)
 extern int exit_with_pac_exception(
@@ -180,6 +306,7 @@ exception_deliver(
 	kern_return_t           kr;
 	task_t task;
 	ipc_port_t thread_port = IPC_PORT_NULL, task_port = IPC_PORT_NULL;
+	ipc_port_t task_token_port = IPC_PORT_NULL;
 
 	/*
 	 *  Save work if we are terminating.
@@ -257,7 +384,7 @@ exception_deliver(
 	}
 #endif
 
-	if (behavior != EXCEPTION_STATE) {
+	if (behavior == EXCEPTION_DEFAULT || behavior == EXCEPTION_STATE_IDENTITY) {
 		task_reference(task);
 		task_port = convert_task_to_port(task);
 		/* task ref consumed */
@@ -372,6 +499,31 @@ exception_deliver(
 		goto out_release_right;
 	}
 
+	case EXCEPTION_IDENTITY_PROTECTED: {
+		task_id_token_t task_token = TASK_ID_TOKEN_NULL;
+		kr = task_create_identity_token(task, &task_token);
+		if (!task->active && kr == KERN_INVALID_ARGUMENT) {
+			kr = KERN_SUCCESS;
+			goto out_release_right;
+		}
+		if (kr != KERN_SUCCESS) {
+			goto out_release_right;
+		}
+		task_token_port = convert_task_id_token_to_port(task_token);
+		if (code64) {
+			kr = xsim_mach_exception_raise_identity_protected(
+				exc_port,
+				thread->thread_id,
+				task_token_port,
+				exception,
+				code,
+				codeCnt);
+		} else {
+			kr = KERN_INVALID_ARGUMENT;
+		}
+		goto out_release_right;
+	}
+
 	default:
 		panic("bad exception behavior!");
 		return KERN_FAILURE;
@@ -385,6 +537,10 @@ out_release_right:
 
 	if (thread_port) {
 		ipc_port_release_send(thread_port);
+	}
+
+	if (task_token_port) {
+		ipc_port_release_send(task_token_port);
 	}
 
 	if (exc_port) {

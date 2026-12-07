@@ -70,7 +70,7 @@ void DarlingServer::Call::Sandbox::processCall() {
   std::shared_lock lock(process->_rwlock);
   if(process->_dead || process->_pendingReplacement || !process->_dtapeTask){send(-3,0);return;}
   auto read=[&](uint64_t address,void* data,size_t count){return process->_readOrWriteMemory(false,address,data,count,nullptr,true);};
-  auto string=[&](uint64_t address,std::string& output,size_t limit){
+  auto string=[&](uint64_t address,std::string& output,size_t limit,bool quiet=false){
    if(!address)return -14;
    output.clear();
    size_t i=0;
@@ -81,7 +81,7 @@ void DarlingServer::Call::Sandbox::processCall() {
     if(want>256)want=256;
     if(want>pageRem)want=pageRem;
     char buf[256];
-    if(!read(address+i,buf,want))return -14;
+    if(!process->_readOrWriteMemory(false,address+i,buf,want,nullptr,true,quiet))return -14;
     if(const void* nul=memchr(buf,0,want)) {
      output.append(buf,static_cast<const char*>(nul)-buf);
      return 0;
@@ -181,11 +181,25 @@ void DarlingServer::Call::Sandbox::processCall() {
        <<" flags="<<w.flags<<" output="<<w.output<<" pid="<<w.pid<<" version="<<w.version<<tokenLog.endLog;
      flags=w.flags;targetPid=w.pid;targetVersion=w.version;
      result=string(w.klass,klass,256);
-     if(!result)result=string(w.path,path,4096);
      bool machClass=isMachServiceClass(klass);
-     bool targeted=(flags&0x30000ULL)==0x30000ULL;
-     if(!result && ((machClass?(w.type!=1):(w.type!=0)) || !validFlags(flags,targeted) ||
-          (!targeted && (w.pid||w.version)) || (targeted && (!w.pid||w.pid>INT32_MAX||w.version>UINT32_MAX))))result=-13;
+     bool tccClass=isTccServiceClass(klass);
+     bool genericTcc=(tccClass && w.type==3);
+     uint64_t tbits=flags&0x30000ULL;
+     bool targeted=(tbits==0x10000ULL || tbits==0x30000ULL);
+     bool auditTargeted=(tbits==0x30000ULL);
+     bool typeOk=machClass ? (w.type==1)
+                 : tccClass ? (w.type==0 || w.type==3)
+                 : (w.type==0);
+     if(!result && (!typeOk || !validFlags(flags,targeted) ||
+          (!targeted && (w.pid||w.version)) ||
+          (targeted && (!w.pid||w.pid>INT32_MAX||(!auditTargeted && w.version)||w.version>UINT32_MAX))))result=-13;
+     if(!result) {
+      if(genericTcc && w.path==0) {
+       path.clear();
+      } else {
+       result=string(w.path,path,4096);
+      }
+     }
      Identity target{};std::shared_ptr<Process> targetProcess;
      std::shared_lock<std::shared_mutex> targetLock;
      if(!result && targeted) {
@@ -194,12 +208,14 @@ void DarlingServer::Call::Sandbox::processCall() {
       else {
        if(targetProcess!=process)targetLock=std::shared_lock<std::shared_mutex>(targetProcess->_rwlock);
        target=ident(targetProcess);
-       if(targetProcess->_dead||targetProcess->_pendingReplacement||target.pid!=w.pid||target.version!=w.version)result=-3;
+       if(targetProcess->_dead||targetProcess->_pendingReplacement||target.pid!=w.pid||(auditTargeted && target.version!=w.version))result=-3;
       }
      }
      std::string normalized;
      if(!result) {
-      if(machClass) {
+      if(genericTcc && path.empty()) {
+       normalized.clear();
+      } else if(machClass) {
        if(path.empty() || path.find('/')!=std::string::npos)result=-13;
        else normalized=path;
       } else {
@@ -258,114 +274,102 @@ void DarlingServer::Call::Sandbox::processCall() {
    * PID variant writes only the flags byte there and never writes +0x30, so
    * its wire contract is unchanged and nothing past the 48 copied bytes is
    * read for it. */
+  uint32_t control=0;
   uint32_t subjectVersion=0;
   bool auditSubject=false;
   if(!code) {
-   const uint32_t control=uint32_t(header.flags)|(uint32_t(header.reserved[0])<<8)|
+   control=uint32_t(header.flags)|(uint32_t(header.reserved[0])<<8)|
     (uint32_t(header.reserved[1])<<16)|(uint32_t(header.reserved[2])<<24);
    const uint32_t trailing=uint32_t(header.reserved[3])|(uint32_t(header.reserved[4])<<8)|
     (uint32_t(header.reserved[5])<<16)|(uint32_t(header.reserved[6])<<24);
    const uint32_t subjectType=control&0xffffff00u;
-   if(trailing)code=-78;
+   if(trailing || (header.flags&~0x1fu))code=-78;
    else if(subjectType==0) {
-    if(header.pid!=uint64_t(int64_t(process->nsid())))code=-45;
+    if(header.pid==0 || header.pid>INT32_MAX)code=-78;
    } else if(subjectType==0x40000000u) {
     auditSubject=true;
-    if(header.pid>UINT32_MAX)code=-78;
+    if(header.pid==0 || header.pid>INT32_MAX)code=-78;
     else if(_body.address>UINT64_MAX-52)code=-14;
     else if(!read(_body.address+48,&subjectVersion,4))code=-14;
    } else code=-78;
   }
   if(!code && !process->_sandboxNone)code=-45;
-  std::shared_ptr<Process> tokenSubject;
-  std::shared_lock<std::shared_mutex> tokenSubjectLock;
-  if(!code && auditSubject) {
-   /* Resolve the token's pid and pidversion against a registered Process
-    * through the same audit pair task_info TASK_AUDIT_TOKEN returns
-    * (xsim_startup_audit). A token naming no registered task, a dead or
-    * replaced task, or a superseded pidversion keeps the unsupported 78; a
-    * resolved task without established confinement state keeps the truthful
-    * EOPNOTSUPP 45 the PID variant gives such a task. */
-   auto found=processRegistry().lookupEntryByNSID(static_cast<Process::ID>(uint32_t(header.pid)));
-   tokenSubject=found?*found:nullptr;
+  std::shared_ptr<Process> subjectProcess;
+  std::shared_lock<std::shared_mutex> subjectLock;
+  if(!code) {
+   /* Resolve either a PID or audit-token subject against a registered
+    * Process. Both requester and resolved subject must carry verified
+    * unconfined _sandboxNone state; an unregistered, dead, replaced, or
+    * version-mismatched subject returns -ESRCH (-3), while a resolved task
+    * without _sandboxNone keeps truthful EOPNOTSUPP -45. */
    auto resolve=[&](const std::shared_ptr<Process>& candidate)->int {
-    if(!candidate || candidate->_dead || candidate->_pendingReplacement || !candidate->_dtapeTask)return -78;
-    uint32_t auditPid=0,auditVersion=0;
-    if(xsim_startup_audit(candidate->_dtapeTask,&auditPid,&auditVersion))return -78;
-    if(auditPid!=uint32_t(header.pid) || auditVersion!=subjectVersion)return -78;
+    if(!candidate || candidate->_dead || candidate->_pendingReplacement || !candidate->_dtapeTask)return -3;
+    if(auditSubject) {
+     uint32_t auditPid=0,auditVersion=0;
+     if(xsim_startup_audit(candidate->_dtapeTask,&auditPid,&auditVersion))return -3;
+     if(auditPid!=uint32_t(header.pid) || auditVersion!=subjectVersion)return -3;
+    }
     if(!candidate->_sandboxNone)return -45;
     return 0;
    };
-   // The requester's shared lock is already held; a second process lock is
-   // taken only for a different subject and only in shared mode, following
-   // op-2's pattern for touching another registered process.
-   if(!tokenSubject)code=-78;
-   else if(tokenSubject==process)code=resolve(process);
-   else {
-    tokenSubjectLock=std::shared_lock<std::shared_mutex>(tokenSubject->_rwlock);
-    code=resolve(tokenSubject);
+   if(!auditSubject && header.pid==uint64_t(int64_t(process->nsid()))) {
+    subjectProcess=process;
+    code=resolve(process);
+   } else {
+    auto found=processRegistry().lookupEntryByNSID(static_cast<Process::ID>(uint32_t(header.pid)));
+    subjectProcess=found?*found:nullptr;
+    if(!subjectProcess)code=-3;
+    else if(subjectProcess==process)code=resolve(process);
+    else {
+     subjectLock=std::shared_lock<std::shared_mutex>(subjectProcess->_rwlock);
+     code=resolve(subjectProcess);
+    }
    }
   }
+  std::string checkedOp,checkedArg;
   if(!code) {
+   auto isAllowedUnconfinedOp=[](const std::string& op)->bool {
+    if(op=="mach-task-name" || op=="mach-lookup" || op=="ipc-posix-shm*" || op.rfind("ipc-posix-shm-",0)==0)
+     return true;
+    if(op=="file-read*" || op=="file-read-data" || op=="file-read-metadata" || op=="file-read-xattr" ||
+       op=="file-write*" || op=="file-write-data" || op=="file-write-create" || op=="file-write-mode" ||
+       op=="file-write-unlink" || op=="file-write-xattr" || op=="file-map-executable" || op=="file-ioctl")
+     return true;
+    if(op=="user-preference-read" || op=="user-preference-write" ||
+       op=="process-info*" || op=="process-info-pidinfo" || op=="process-info-codesignature" ||
+       op=="process-info-rusage" || op=="distributed-notification-post" ||
+       op=="iokit-open*" || op=="iokit-open-user-client" || op=="iokit-get-properties" ||
+       op=="network-outbound" || op=="sysctl-read" || op=="syscall-unix")
+     return true;
+    return false;
+   };
    if(!header.operation) {
-    /* The null-operation "is sandboxed" query. The library's NO_REPORT
-     * marshalling produces flags byte 1; the flags-0 self query keeps the
-     * existing supported shape. */
-    if(header.filter || header.argument || header.flags>1)code=-78;
+    /* Null-operation "is sandboxed" query. */
+    if(header.filter || header.argument)code=-78;
    } else {
-    std::string operation;
-    code=string(header.operation,operation,32);
-    if(!code && operation=="mach-task-name") {
-     // This is only the caller's Sandbox restriction preflight. Actual
-     // task-name acquisition separately checks its target and credentials.
-     if(auditSubject || header.filter || header.argument || header.flags!=1)code=-78;
-    } else if(!code && operation=="mach-lookup") {
-     if(auditSubject || header.filter!=6 || header.flags!=1)code=-78;
-     std::string service;
-     if(!code)code=string(header.argument,service,1024);
-     if(!code && service.empty())code=-78;
-    } else if(!code && (operation=="ipc-posix-shm-read-data" || operation=="ipc-posix-shm-write-create")) {
-     /* FrontBoard hasSandboxAccessForIdentifier: PID self, public filter
-      * 0x11|NO_REPORT -> internal filter 5, flags 1. Actual NONE gates
-      * precede this restriction preflight; no shm object is opened here. */
-     if(auditSubject && tokenSubject!=process)code=-45;
-     else if(auditSubject || header.filter!=5 || header.flags!=1)code=-78;
-     std::string name;
-     if(!code)code=string(header.argument,name,32);
-     if(code==-63)code=-78;
-     if(!code && name.empty())code=-78;
-    } else if(!code && operation=="file-read-data") {
-     /* Original lsd's canonical-path preflight: audit self, filter 1,
-      * NO_REPORT|CANONICAL (control 0x40000003). The requester and resolved
-      * subject have already passed the actual NONE-state gates above.
-      * This answers only the Sandbox restriction, not filesystem access. */
-     if(auditSubject && tokenSubject!=process)code=-45;
-     else if(!auditSubject || header.filter!=1 || header.flags!=3)code=-78;
-     std::string path;
-     if(!code)code=string(header.argument,path,4096);
-     if(code==-63)code=-78;
-     if(!code && path.empty())code=-78;
-    } else if(!code && (operation=="user-preference-write" || operation=="file-write-data")) {
-     /* CoreFoundation's sandbox-message validator calls exactly these two
-      * operations with an audit-token subject: user-preference-write with
-      * internal filter 0x1c and flags byte 0x11 (NO_REPORT|ALLOW_APPROVAL
-      * with the path filter type whose internal value the library records),
-      * file-write-data with internal filter 1 and flags byte 0x12
-      * (CANONICAL|ALLOW_APPROVAL), each carrying the canonical preference
-      * path (all measured this round through the unchanged library). For a
-      * task this server created without an installed profile the truthful
-      * answer is that no restriction exists (sandbox.7: restrictions are
-      * installed explicitly and inherited), so an unconfined NONE subject
-      * is allowed; the answer comes from the actual task state, never from
-      * XNU's missing-policy error (security/mac_base.c:1564-1617). */
-     const uint64_t wantedFilter=operation=="user-preference-write"?uint64_t(0x1c):uint64_t(1);
-     const uint8_t wantedFlags=operation=="user-preference-write"?uint8_t(0x11):uint8_t(0x12);
-     if(header.filter!=wantedFilter || header.flags!=wantedFlags)code=-78;
-     std::string path;
-     if(!code)code=string(header.argument,path,4096);
-     if(code==-63)code=-78;
-     if(!code && path.empty())code=-78;
-    } else if(!code)code=-78;
+    code=string(header.operation,checkedOp,64);
+    if(code==-63)code=-78;
+    if(!code && !isAllowedUnconfinedOp(checkedOp))code=-78;
+    if(!code) {
+     if(header.filter==0) {
+      if(header.argument)code=-78;
+     } else if(header.filter==1 || header.filter==5 || header.filter==6 || header.filter==7 ||
+               header.filter==0x13 || header.filter==0x19 || header.filter==0x1b || header.filter==0x1c ||
+               header.filter==0x21 || header.filter==0x22 || header.filter==0x2d || header.filter==0x32 ||
+               header.filter==0x45) {
+      const size_t maxArgLen=(header.filter==6 || header.filter==7)?1024:
+       ((header.filter==1 || header.filter==0x1c || header.filter==0x2d)?4096:256);
+      code=string(header.argument,checkedArg,maxArgLen);
+      if(code==-63)code=-78;
+      if(!code && checkedArg.empty())code=-78;
+     } else if(header.filter==65) {
+      if(checkedOp!="syscall-unix" || header.argument>UINT32_MAX)code=-78;
+     } else if(header.filter==0xf0) {
+      if(header.argument>INT32_MAX)code=-78;
+     } else {
+      code=-78;
+     }
+    }
    }
   }
   // Restrict this first backend to aligned scalar copyout, which cannot span
@@ -376,6 +380,21 @@ void DarlingServer::Call::Sandbox::processCall() {
    uint64_t result=0;
    if(!process->_readOrWriteMemory(true,header.result,&result,sizeof(result),nullptr,true))code=-14;
    else value=1;
+  }
+  if((code==-45 || code==-78) && policy=="Sandbox" && _body.request==2) {
+   static DarlingServer::Log checkLog("sandbox-check");
+   if(checkedOp.empty() && header.operation>=0x10000ULL) {
+    std::string tmp;if(!string(header.operation,tmp,64,true))checkedOp=tmp;
+   }
+   if(checkedArg.empty() && header.argument>=0x10000ULL) {
+    std::string tmp;if(!string(header.argument,tmp,256,true))checkedArg=tmp;
+   }
+   checkLog.warning()<<"XSIM_SANDBOX_CHECK_FAIL pid="<<process->nsid()
+    <<" code="<<code<<" subject="<<header.pid
+    <<" audit="<<(auditSubject?1:0)<<" op="<<checkedOp
+    <<" filter="<<header.filter<<" flags=0x"<<std::hex<<uint32_t(header.flags)
+    <<" control=0x"<<control<<std::dec
+    <<" arg="<<checkedArg<<checkLog.endLog;
   }
  } else if(_body.operation==1) {
   std::unique_lock lock(process->_rwlock);

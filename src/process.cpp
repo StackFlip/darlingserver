@@ -1712,3 +1712,34 @@ int DarlingServer::Process::platformInfo(uint32_t& value) {
     return !_replacementInProgress && !_execTransaction && !_pendingReplacement &&
         identity==_startupIdentityLocked() ? 0 : -45;
 }
+
+int DarlingServer::Process::verifyExtendedId(uint32_t flags, uint64_t extId, bool tryLock) {
+    if ((flags & ~0x3u) != 0 || (flags & 0x3u) == 0x3u) {
+        return -22;
+    }
+    std::shared_lock<std::shared_mutex> lock(_rwlock, std::defer_lock);
+    if (tryLock) {
+        if (!lock.try_lock()) {
+            return -11;
+        }
+    } else {
+        lock.lock();
+    }
+    if (_dead || _pendingReplacement || !_dtapeTask) {
+        return -3;
+    }
+    if (flags & 0x1u) {
+        auto id = _startupIdentityLocked();
+        if (id.auditPid == 0 || id.auditVersion == 0 ||
+            static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(id.auditVersion))) != extId) {
+            return -3;
+        }
+    }
+    if (flags & 0x2u) {
+        uint64_t uid = static_cast<uint64_t>(_eid);
+        if (uid == 0 || uid != extId) {
+            return -3;
+        }
+    }
+    return 0;
+}

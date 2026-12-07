@@ -46,8 +46,19 @@ void dtape_semaphore_destroy(dtape_semaphore_t* semaphore) {
 };
 
 void dtape_semaphore_up(dtape_semaphore_t* semaphore) {
-	if (semaphore_signal(semaphore->xnu_semaphore) != KERN_SUCCESS) {
-		panic("Failed to raise up-count of duct-taped XNU semaphore");
+	kern_return_t result = semaphore_signal(semaphore->xnu_semaphore);
+	if (result != KERN_SUCCESS) {
+		// XNU task_terminate -> semaphore_destroy_all deactivates the task's
+		// semaphores while an S2C call unwinds, so semaphore_signal returns
+		// KERN_TERMINATED. Only ignore after actual task death; unexpected
+		// live-owner failures still panic.
+		dtape_task_t* owner = semaphore->owning_task;
+		task_lock(&owner->xnu_task);
+		bool cancelled = !owner->xnu_task.active;
+		task_unlock(&owner->xnu_task);
+		if (result != KERN_TERMINATED || !cancelled) {
+			panic("Failed to raise up-count of duct-taped XNU semaphore");
+		}
 	}
 };
 
