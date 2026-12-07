@@ -3,6 +3,7 @@ project(darlingserver)
 cmake_minimum_required(VERSION 3.13)
 
 option(DSERVER_OPTIMIZE "Compile the server target with -O2" ON)
+option(XSIM_RUNTIME_CATALOG "Enable XSim runtime catalog, entitlements, and sandbox token publication" ON)
 
 option(DSERVER_TOOLS "Build darlingserver tools (for debugging)" OFF)
 option(DSERVER_ASAN "Build darlingserver with ASAN" OFF)
@@ -141,6 +142,15 @@ if(DEFINED XSIM_MAIN_VERDICT_HEADER)
 	target_compile_definitions(darlingserver PRIVATE XSIM_MAIN_VERDICT_HEADER="${XSIM_MAIN_VERDICT_HEADER}")
 endif()
 
+add_library(xsim_codesign STATIC
+	xsim/codesign.c
+)
+target_include_directories(xsim_codesign PRIVATE xsim)
+target_compile_options(xsim_codesign PRIVATE -std=c11)
+if (DSERVER_OPTIMIZE)
+	target_compile_options(xsim_codesign PRIVATE -O2)
+endif()
+
 add_dependencies(darlingserver
 	generate_dserver_rpc_wrappers
 	rtsig_h
@@ -148,7 +158,16 @@ add_dependencies(darlingserver
 
 target_link_libraries(darlingserver PRIVATE
 	darlingserver_duct_tape
+	xsim_codesign
 )
+
+if (XSIM_RUNTIME_CATALOG)
+	target_compile_definitions(darlingserver PRIVATE
+		XSIM_CATALOG_PUBLISH_ALL=1
+		XSIM_ENTITLEMENT_SIM_SECTION_POLICY=1
+		XSIM_TOKEN_PUBLISH=1
+	)
+endif()
 
 target_compile_options(darlingserver PRIVATE
 	-pthread

@@ -5,11 +5,20 @@
 #include "lsd_load_validity.hpp"
 #include "startup_binding.hpp"
 #include <sstream>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 
 #ifndef XSIM_CATALOG_PATH
 #define XSIM_CATALOG_PATH ""
 #define XSIM_CATALOG_SHA ""
+#endif
+#ifndef XSIM_CATALOG_SHA
+#define XSIM_CATALOG_SHA ""
+#endif
+#ifndef XSIM_ENTITLEMENTS_PATH
+#define XSIM_ENTITLEMENTS_PATH ""
+#define XSIM_ENTITLEMENTS_SHA ""
 #endif
 #if defined(XSIM_ENTITLEMENTS_PATH) && !defined(XSIM_ENTITLEMENTS_SHA)
 #define XSIM_ENTITLEMENTS_SHA ""
@@ -179,27 +188,36 @@ public:
             if (n != s.size()) throw 1;
             return v;
         };
-        int fd=::open(XSIM_CATALOG_PATH,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+        const char* envCatalogPath = std::getenv("XSIM_CATALOG_PATH");
+        const char* envCatalogSha = std::getenv("XSIM_CATALOG_SHA");
+        const char* envEntPath = std::getenv("XSIM_ENTITLEMENTS_PATH");
+        const char* envEntSha = std::getenv("XSIM_ENTITLEMENTS_SHA");
+        const char* resolvedCatalogPath = (envCatalogPath && *envCatalogPath) ? envCatalogPath : XSIM_CATALOG_PATH;
+        const char* resolvedCatalogSha = (envCatalogSha && *envCatalogSha) ? envCatalogSha : XSIM_CATALOG_SHA;
+        const char* resolvedEntPath = (envEntPath && *envEntPath) ? envEntPath : XSIM_ENTITLEMENTS_PATH;
+        const char* resolvedEntSha = (envEntSha && *envEntSha) ? envEntSha : XSIM_ENTITLEMENTS_SHA;
+        if (!std::strlen(resolvedCatalogPath) || !std::strlen(resolvedCatalogSha)) return;
+        int fd=::open(resolvedCatalogPath,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
         if(fd<0) return;
         struct stat st{}; std::string hash;
         bool good=!fstat(fd,&st) && S_ISREG(st.st_mode) && !(st.st_mode&0222) &&
-            st.st_size>0 && st.st_size<4*1024*1024 && !joinHash(fd,0,st.st_size,hash) && hash==XSIM_CATALOG_SHA;
+            st.st_size>0 && st.st_size<4*1024*1024 && !joinHash(fd,0,st.st_size,hash) && hash==resolvedCatalogSha;
         std::string bytes(good ? static_cast<size_t>(st.st_size) : 0,'\0');
         if(good) good=!joinRead(fd,bytes.data(),bytes.size(),0);
         ::close(fd); if(!good) return;
-        if(catalogSha256Hex(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size())!=XSIM_CATALOG_SHA) return;
+        if(catalogSha256Hex(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size())!=resolvedCatalogSha) return;
         std::istringstream stream(bytes); std::string line;
-#ifdef XSIM_ENTITLEMENTS_PATH
-        if (!std::strlen(XSIM_ENTITLEMENTS_PATH) || !std::strlen(XSIM_ENTITLEMENTS_SHA)) return;
+        if (std::strlen(resolvedEntPath) > 0) {
+        if (!std::strlen(resolvedEntSha)) return;
         if (!std::getline(stream, line) || line.size() > 8192 || line.rfind("XSIM_CATALOG_V2\t", 0) != 0) return;
         std::string headerRest = line.substr(16);
         size_t sep = headerRest.find('\t');
         if (sep == std::string::npos || headerRest.find('\t', sep + 1) != std::string::npos) return;
         std::string gen = headerRest.substr(0, sep);
         std::string entSha = headerRest.substr(sep + 1);
-        if (!catalogHex(gen, 64) || !catalogHex(entSha, 64) || entSha != XSIM_ENTITLEMENTS_SHA) return;
+        if (!catalogHex(gen, 64) || !catalogHex(entSha, 64) || entSha != resolvedEntSha) return;
 
-        int efd = ::open(XSIM_ENTITLEMENTS_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int efd = ::open(resolvedEntPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (efd < 0) return;
         struct stat est{};
         bool entGood = !fstat(efd, &est) && S_ISREG(est.st_mode) && !(est.st_mode & 0222) &&
@@ -208,7 +226,7 @@ public:
         if (entGood) entGood = !joinRead(efd, pack.data(), pack.size(), 0);
         ::close(efd);
         if (!entGood) return;
-        if (catalogSha256Hex(pack.data(), pack.size()) != XSIM_ENTITLEMENTS_SHA) return;
+        if (catalogSha256Hex(pack.data(), pack.size()) != resolvedEntSha) return;
 
         auto parseSpan = [&](const std::string& offStr, const std::string& lenStr,
                              const std::string& shaStr, BlobSpan& out) -> bool {
@@ -284,7 +302,7 @@ public:
         generation = std::move(gen);
         entitlementPack = std::move(pack);
         records = std::move(parsed);
-#else
+        } else {
         if(!std::getline(stream,line) || line.rfind("XSIM_CATALOG_V1\t",0)!=0) return;
         std::string gen=line.substr(16); if(!catalogHex(gen,64)) return;
         std::vector<CatalogRecord> parsed;
@@ -312,7 +330,7 @@ public:
         }
         generation=std::move(gen);
         records=std::move(parsed);
-#endif
+        }
     }
     static const SignatureCatalog& get() {static SignatureCatalog c;return c;}
 };
