@@ -792,7 +792,7 @@ kern_return_t mach_memory_entry_access_tracking(ipc_port_t entry_port, int* acce
 };
 
 kern_return_t mach_memory_entry_ownership(ipc_port_t entry_port, task_t owner, int ledger_tag, int ledger_flags) {
-	dtape_stub_unsafe();
+	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t mach_memory_entry_purgable_control(ipc_port_t entry_port, vm_purgable_t control, int* state) {

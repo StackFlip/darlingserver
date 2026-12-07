@@ -34,7 +34,11 @@ inline bool outputShape(uint64_t at,size_t size) {
  return at && at<=UINT64_MAX-size && size<=4096 && (at&4095)+size<=4096;
 }
 inline bool isMachServiceClass(const std::string& klass) {
- return klass=="com.apple.pluginkit.plugin-service";
+ return klass=="com.apple.pluginkit.plugin-service" ||
+        klass=="com.apple.webkit.extension.mach";
+}
+inline bool isIokitClass(const std::string& klass) {
+ return klass=="com.apple.webkit.extension.iokit";
 }
 inline bool isTccServiceClass(const std::string& klass) {
  static constexpr const char kPrefix[]="com.apple.tcc.kTCCService";
@@ -55,6 +59,7 @@ inline bool supportedClass(const std::string& klass) {
         klass=="com.apple.app-sandbox.read" ||
         klass=="com.apple.app-sandbox.read-write" ||
         isMachServiceClass(klass) ||
+        isIokitClass(klass) ||
         isTccServiceClass(klass);
 }
 inline bool validFlags(uint64_t flags,bool targeted) {
@@ -89,10 +94,12 @@ public:
   std::lock_guard lock(mutex_);reap(now);
   if(!authority) return -13;
   bool machClass=isMachServiceClass(klass);
+  bool iokitClass=isIokitClass(klass);
+  bool nonPathClass=machClass || iokitClass;
   bool tccClass=isTccServiceClass(klass);
   if(!supportedClass(klass) || !validFlags(flags,targeted) ||
      (tccClass ? (!path.empty() && path[0]!='/')
-               : (path.empty() || (machClass ? (path.find('/')!=std::string::npos) : (path[0]!='/')))))
+               : (path.empty() || (nonPathClass ? (path.find('/')!=std::string::npos) : (path[0]!='/')))))
    return -13;
   size_t count=0;for(const auto& item:records_)if(item.second.issuer.birth==issuer.birth)++count;
   if(count>=per_ || records_.size()>=total_ || !epoch_)return -12;

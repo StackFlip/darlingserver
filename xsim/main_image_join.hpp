@@ -43,7 +43,7 @@ inline int joinRead(int fd, void* data, size_t size, uint64_t offset) {
     return 0;
 }
 inline int joinHash(int fd, uint64_t offset, uint64_t size, std::string& result) {
-    if (offset > INT64_MAX || size > 32 * 1024 * 1024 || size > INT64_MAX - offset) return EINVAL;
+    if (offset > INT64_MAX || size > 512 * 1024 * 1024 || size > INT64_MAX - offset) return EINVAL;
     LoaderHash::sha256 hash;
     LoaderHash::sha256_init(&hash);
     unsigned char bytes[8192], digest[32];
@@ -83,7 +83,7 @@ inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64
     result.backingProven = false;
     if (!S_ISREG(before.st_mode) || before.st_size < 0 || !address ||
             offset > static_cast<uint64_t>(before.st_size) || size < 32 ||
-            size > static_cast<uint64_t>(before.st_size) - offset || size > 32 * 1024 * 1024)
+            size > static_cast<uint64_t>(before.st_size) - offset || size > 512 * 1024 * 1024)
         return fail(ENOEXEC);
     uint32_t header[8];
     int error = joinRead(fd, header, sizeof(header), offset);

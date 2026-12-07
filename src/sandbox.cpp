@@ -182,12 +182,14 @@ void DarlingServer::Call::Sandbox::processCall() {
      flags=w.flags;targetPid=w.pid;targetVersion=w.version;
      result=string(w.klass,klass,256);
      bool machClass=isMachServiceClass(klass);
+     bool iokitClass=isIokitClass(klass);
      bool tccClass=isTccServiceClass(klass);
      bool genericTcc=(tccClass && w.type==3);
      uint64_t tbits=flags&0x30000ULL;
      bool targeted=(tbits==0x10000ULL || tbits==0x30000ULL);
      bool auditTargeted=(tbits==0x30000ULL);
      bool typeOk=machClass ? (w.type==1)
+                 : iokitClass ? (w.type==2)
                  : tccClass ? (w.type==0 || w.type==3)
                  : (w.type==0);
      if(!result && (!typeOk || !validFlags(flags,targeted) ||
@@ -215,7 +217,7 @@ void DarlingServer::Call::Sandbox::processCall() {
      if(!result) {
       if(genericTcc && path.empty()) {
        normalized.clear();
-      } else if(machClass) {
+      } else if(machClass || iokitClass) {
        if(path.empty() || path.find('/')!=std::string::npos)result=-13;
        else normalized=path;
       } else {
@@ -339,7 +341,8 @@ void DarlingServer::Call::Sandbox::processCall() {
        op=="process-info*" || op=="process-info-pidinfo" || op=="process-info-codesignature" ||
        op=="process-info-rusage" || op=="distributed-notification-post" ||
        op=="iokit-open*" || op=="iokit-open-user-client" || op=="iokit-get-properties" ||
-       op=="network-outbound" || op=="sysctl-read" || op=="syscall-unix")
+       op=="network-outbound" || op=="network-inbound" || op=="sysctl-read" ||
+       op=="syscall-unix" || op=="dynamic-code-generation" || op=="mach-register")
      return true;
     return false;
    };

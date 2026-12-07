@@ -236,7 +236,7 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 
 	auto& tidRegistry = threadRegistry();
 	for (const auto& entry: std::filesystem::directory_iterator("/proc/" + std::to_string(process->id()) + "/task")) {
-		const std::string& filename = entry.path().filename().native();
+		const std::string filename = entry.path().filename().native();
 		char* nameEnd = nullptr;
 		long candidateTid = std::strtol(filename.c_str(), &nameEnd, 10);
 		if (nameEnd != filename.c_str() && *nameEnd == '\0' && candidateTid > 0) {
