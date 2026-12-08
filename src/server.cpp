@@ -312,6 +312,9 @@ struct DTapeHooks {
 			memory_region_info->map_offset = info.mapOffset;
 			protection = info.protection;
 			memory_region_info->shared = info.shared;
+			memory_region_info->dev_major = info.devMajor;
+			memory_region_info->dev_minor = info.devMinor;
+			memory_region_info->inode = info.inode;
 		} catch (...) {
 			return false;
 		}
@@ -372,19 +375,57 @@ struct DTapeHooks {
 		return true;
 	}
 
-	static int dtape_hook_task_open_region_backing(void* task_context, uintptr_t start, uintptr_t end, bool writable, bool* map_files_blocked, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode, int* cache_fd, bool* cache_writable) {
+	static int dtape_hook_task_open_region_backing(void* task_context, uintptr_t start, uintptr_t end, bool writable, bool* map_files_blocked, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode, int* cache_fd, bool* cache_writable, char* diag_buf, size_t diag_size) {
 		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		Xsim::RegionVmaIdentity known{
+			dev_major ? *dev_major : 0U,
+			dev_minor ? *dev_minor : 0U,
+			inode ? static_cast<unsigned long long>(*inode) : 0ULL,
+			inode && *inode != 0,
+		};
 		Xsim::RegionVmaIdentity vma{};
-		int fd = Xsim::openRegionBackingFd(pid, start, end, writable, map_files_blocked, &vma, cache_fd, cache_writable);
+		std::string diag;
+		int fd = Xsim::openRegionBackingFd(
+			pid,
+			start,
+			end,
+			writable,
+			map_files_blocked,
+			&vma,
+			cache_fd,
+			cache_writable,
+			known.valid ? &known : nullptr,
+			(diag_buf && diag_size > 0) ? &diag : nullptr);
 		if (dev_major) *dev_major = vma.devMajor;
 		if (dev_minor) *dev_minor = vma.devMinor;
 		if (inode) *inode = static_cast<uint64_t>(vma.inode);
+		if (fd < 0 && diag_buf && diag_size > 0) {
+			std::snprintf(diag_buf, diag_size, "%s", diag.c_str());
+		}
 		return fd;
 	}
 
 	static bool dtape_hook_task_vma_inode_mapped(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode) {
 		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
 		return Xsim::processHasVmaInode(pid, dev_major, dev_minor, static_cast<unsigned long long>(inode));
+	}
+
+	static void dtape_hook_task_filter_mapped_vma_inodes(void* task_context, const dtape_vma_inode_key_t* keys, bool* still_mapped, size_t count) {
+		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		if (!keys || !still_mapped || count == 0) {
+			return;
+		}
+		std::vector<Xsim::RegionVmaIdentity> vmas;
+		vmas.reserve(count);
+		for (size_t i = 0; i < count; ++i) {
+			vmas.push_back(Xsim::RegionVmaIdentity{
+				keys[i].dev_major,
+				keys[i].dev_minor,
+				static_cast<unsigned long long>(keys[i].inode),
+				keys[i].inode != 0,
+			});
+		}
+		Xsim::filterMappedSharedVmaInodes(pid, vmas.data(), still_mapped, count);
 	}
 
 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
@@ -520,6 +561,7 @@ struct DTapeHooks {
         .task_vma_identity = dtape_hook_task_vma_identity,
         .task_open_region_backing = dtape_hook_task_open_region_backing,
         .task_vma_inode_mapped = dtape_hook_task_vma_inode_mapped,
+        .task_filter_mapped_vma_inodes = dtape_hook_task_filter_mapped_vma_inodes,
 
 #if DSERVER_EXTENDED_DEBUG
 		.task_register_name = dtape_hook_task_register_name,

@@ -1134,7 +1134,7 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
 	return info;
 };
 
-static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uintptr_t& endAddress, std::string_view* permsOut, uint64_t* mapOffsetOut) {
+static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uintptr_t& endAddress, std::string_view* permsOut, uint64_t* mapOffsetOut, uint32_t* devMajorOut = nullptr, uint32_t* devMinorOut = nullptr, uint64_t* inodeOut = nullptr) {
 	const char* p = line.c_str();
 	char* endPtr = nullptr;
 
@@ -1151,7 +1151,7 @@ static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uint
 	startAddress = static_cast<uintptr_t>(start);
 	endAddress = static_cast<uintptr_t>(end);
 
-	if (!permsOut && !mapOffsetOut) {
+	if (!permsOut && !mapOffsetOut && !devMajorOut && !devMinorOut && !inodeOut) {
 		return true;
 	}
 
@@ -1188,6 +1188,49 @@ static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uint
 	if (mapOffsetOut) {
 		*mapOffsetOut = static_cast<uint64_t>(offset);
 	}
+
+	if (!devMajorOut && !devMinorOut && !inodeOut) {
+		return true;
+	}
+
+	p = endPtr;
+	if (*p != ' ' && *p != '\t') {
+		return false;
+	}
+	while (*p == ' ' || *p == '\t') {
+		++p;
+	}
+	unsigned long long devMajor = std::strtoull(p, &endPtr, 16);
+	if (endPtr == p || *endPtr != ':') {
+		return false;
+	}
+	p = endPtr + 1;
+	unsigned long long devMinor = std::strtoull(p, &endPtr, 16);
+	if (endPtr == p) {
+		return false;
+	}
+
+	p = endPtr;
+	if (*p != ' ' && *p != '\t') {
+		return false;
+	}
+	while (*p == ' ' || *p == '\t') {
+		++p;
+	}
+	unsigned long long inode = std::strtoull(p, &endPtr, 10);
+	if (endPtr == p) {
+		return false;
+	}
+
+	if (devMajorOut) {
+		*devMajorOut = static_cast<uint32_t>(devMajor);
+	}
+	if (devMinorOut) {
+		*devMinorOut = static_cast<uint32_t>(devMinor);
+	}
+	if (inodeOut) {
+		*inodeOut = static_cast<uint64_t>(inode);
+	}
 	return true;
 }
 
@@ -1205,7 +1248,7 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	while (std::getline(file, line)) {
 		std::string_view perms;
 
-		if (!parseMapsLine(line, info.startAddress, endAddress, &perms, &info.mapOffset)) {
+		if (!parseMapsLine(line, info.startAddress, endAddress, &perms, &info.mapOffset, &info.devMajor, &info.devMinor, &info.inode)) {
 			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
 			continue;
 		}

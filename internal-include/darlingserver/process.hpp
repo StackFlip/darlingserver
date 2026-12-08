@@ -84,11 +84,14 @@ namespace DarlingServer {
 		};
 
 		struct MemoryRegionInfo {
-			uintptr_t startAddress;
-			uint64_t pageCount;
-			int protection;
-			uint64_t mapOffset;
-			bool shared;
+			uintptr_t startAddress = 0;
+			uint64_t pageCount = 0;
+			int protection = 0;
+			uint64_t mapOffset = 0;
+			bool shared = false;
+			uint32_t devMajor = 0;
+			uint32_t devMinor = 0;
+			uint64_t inode = 0;
 		};
 
 	private:

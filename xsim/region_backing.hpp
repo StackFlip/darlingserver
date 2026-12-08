@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <unordered_set>
+#include <vector>
 
 #ifndef SYS_pidfd_open
 #define SYS_pidfd_open 434
@@ -103,6 +106,70 @@ inline bool processHasVmaInode(int pid, unsigned devMajor, unsigned devMinor, un
     return false;
 }
 
+struct SharedVmaKey {
+    unsigned maj = 0;
+    unsigned min = 0;
+    unsigned long long ino = 0;
+
+    bool operator==(const SharedVmaKey& other) const {
+        return maj == other.maj && min == other.min && ino == other.ino;
+    }
+};
+
+struct SharedVmaKeyHash {
+    size_t operator()(const SharedVmaKey& k) const noexcept {
+        uint64_t h = static_cast<uint64_t>(k.ino);
+        h ^= (static_cast<uint64_t>(k.maj) << 32) ^ static_cast<uint64_t>(k.min);
+        h *= 0x9e3779b97f4a7c15ULL;
+        return static_cast<size_t>(h ^ (h >> 32));
+    }
+};
+
+inline void filterMappedSharedVmaInodes(
+        int pid,
+        const RegionVmaIdentity* keys,
+        bool* stillMapped,
+        size_t count) {
+    if (!keys || !stillMapped || count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        stillMapped[i] = false;
+    }
+    if (pid <= 0) {
+        return;
+    }
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    if (!maps.is_open()) {
+        for (size_t i = 0; i < count; ++i) {
+            stillMapped[i] = true;
+        }
+        return;
+    }
+    std::unordered_set<SharedVmaKey, SharedVmaKeyHash> mapped;
+    mapped.reserve(count * 2);
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long begin = 0, lineEnd = 0, mapOffset = 0;
+        unsigned maj = 0, min = 0;
+        unsigned long long ino = 0;
+        char perms[5] = {};
+        if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu",
+                &begin, &lineEnd, perms, &mapOffset, &maj, &min, &ino) != 7) {
+            continue;
+        }
+        if (perms[3] == 's' && ino != 0) {
+            mapped.insert(SharedVmaKey{maj, min, ino});
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (keys[i].inode != 0 &&
+                mapped.find(SharedVmaKey{keys[i].devMajor, keys[i].devMinor, keys[i].inode}) != mapped.end()) {
+            stillMapped[i] = true;
+        }
+    }
+}
+
 inline int reopenDescriptorReadonly(int fd) {
     if (fd < 0) {
         return -1;
@@ -140,6 +207,13 @@ inline bool isProcMapFilesBlocked() {
     return blocked;
 }
 
+inline std::string truncateDiagTail(const std::string& s, size_t maxLen = 80) {
+    if (s.size() <= maxLen) {
+        return s;
+    }
+    return "..." + s.substr(s.size() - (maxLen - 3));
+}
+
 inline int openRegionBackingFd(
         int pid,
         uintptr_t start,
@@ -148,12 +222,14 @@ inline int openRegionBackingFd(
         bool* outMapFilesBlocked,
         RegionVmaIdentity* outVma,
         int* outCacheFd,
-        bool* outCacheWritable) {
+        bool* outCacheWritable,
+        const RegionVmaIdentity* knownVma = nullptr,
+        std::string* outDiag = nullptr) {
     if (outMapFilesBlocked) {
         *outMapFilesBlocked = false;
     }
     if (outVma) {
-        *outVma = {};
+        *outVma = (knownVma && knownVma->valid) ? *knownVma : RegionVmaIdentity{};
     }
     if (outCacheFd) {
         *outCacheFd = -1;
@@ -161,7 +237,13 @@ inline int openRegionBackingFd(
     if (outCacheWritable) {
         *outCacheWritable = false;
     }
+    if (outDiag) {
+        outDiag->clear();
+    }
     if (pid <= 0 || start >= end) {
+        if (outDiag) {
+            *outDiag = "stage=args";
+        }
         return -1;
     }
 
@@ -179,7 +261,11 @@ inline int openRegionBackingFd(
     if (directFd >= 0) {
         return directFd;
     }
-    if (errno != EPERM && errno != EACCES) {
+    const int directErr = errno;
+    if (directErr != EPERM && directErr != EACCES) {
+        if (outDiag) {
+            *outDiag = "stage=direct err=" + std::to_string(directErr);
+        }
         return -1;
     }
     if (outMapFilesBlocked) {
@@ -187,7 +273,12 @@ inline int openRegionBackingFd(
     }
 
     RegionVmaIdentity vma{};
-    if (!lookupProcessVmaIdentity(pid, start, end, vma)) {
+    if (knownVma && knownVma->valid && knownVma->inode != 0) {
+        vma = *knownVma;
+    } else if (!lookupProcessVmaIdentity(pid, start, end, vma)) {
+        if (outDiag) {
+            *outDiag = "stage=lookup_vma";
+        }
         return -1;
     }
     if (outVma) {
@@ -197,6 +288,10 @@ inline int openRegionBackingFd(
     char linkBuf[PATH_MAX];
     ssize_t linkLen = ::readlink(mapFilesPath, linkBuf, sizeof(linkBuf) - 1);
     if (linkLen <= 0) {
+        const int rlErr = errno;
+        if (outDiag) {
+            *outDiag = "stage=readlink err=" + std::to_string(rlErr);
+        }
         return -1;
     }
     linkBuf[linkLen] = '\0';
@@ -207,6 +302,8 @@ inline int openRegionBackingFd(
     const bool isDeleted = linkTarget.size() >= kDeletedLen &&
         linkTarget.compare(linkTarget.size() - kDeletedLen, kDeletedLen, kDeletedSuffix) == 0;
 
+    int pathErr = 0;
+    int pathMatchFail = 0;
     if (!isDeleted && linkTarget[0] == '/') {
         int fileFd = ::open(linkTarget.c_str(), openFlags);
         if (fileFd < 0 && errno == ENOENT) {
@@ -229,22 +326,45 @@ inline int openRegionBackingFd(
                 }
                 return fileFd;
             }
+            pathMatchFail = 1;
             ::close(fileFd);
+        } else {
+            pathErr = errno;
         }
     }
 
     int pfd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0U));
     if (pfd < 0) {
+        const int pfdErr = errno;
+        if (outDiag) {
+            *outDiag = "stage=pidfd_open link=" + truncateDiagTail(linkTarget) +
+                " del=" + std::to_string(isDeleted ? 1 : 0) +
+                " path_err=" + std::to_string(pathErr) +
+                " path_mf=" + std::to_string(pathMatchFail) +
+                " pidfd_err=" + std::to_string(pfdErr);
+        }
         return -1;
     }
     const std::string fdDirPath = "/proc/" + std::to_string(pid) + "/fd";
     DIR* dir = ::opendir(fdDirPath.c_str());
     if (!dir) {
+        const int dirErr = errno;
         ::close(pfd);
+        if (outDiag) {
+            *outDiag = "stage=opendir link=" + truncateDiagTail(linkTarget) +
+                " del=" + std::to_string(isDeleted ? 1 : 0) +
+                " path_err=" + std::to_string(pathErr) +
+                " dir_err=" + std::to_string(dirErr);
+        }
         return -1;
     }
 
     int resultFd = -1;
+    int fdsMatched = 0;
+    int getfdErr = 0;
+    int fdMatchFail = 0;
+    int fdAccRej = 0;
+    int reopenErr = 0;
     struct dirent* ent = nullptr;
     while ((ent = ::readdir(dir)) != nullptr) {
         if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
@@ -261,12 +381,22 @@ inline int openRegionBackingFd(
         const std::string fdEntryPath = fdDirPath + "/" + ent->d_name;
         char fdBuf[PATH_MAX];
         ssize_t fdLen = ::readlink(fdEntryPath.c_str(), fdBuf, sizeof(fdBuf) - 1);
-        if (fdLen != linkLen || std::memcmp(fdBuf, linkBuf, static_cast<size_t>(linkLen)) != 0) {
+        bool fdMatches = (fdLen == linkLen && std::memcmp(fdBuf, linkBuf, static_cast<size_t>(linkLen)) == 0);
+        if (!fdMatches && fdLen > 0 && fdBuf[0] == '/' && vma.inode != 0) {
+            struct stat fdSt{};
+            if (::stat(fdEntryPath.c_str(), &fdSt) == 0 &&
+                    static_cast<unsigned long long>(fdSt.st_ino) == vma.inode) {
+                fdMatches = true;
+            }
+        }
+        if (!fdMatches) {
             continue;
         }
+        fdsMatched++;
 
         int got = static_cast<int>(::syscall(SYS_pidfd_getfd, pfd, guestFd, 0U));
         if (got < 0) {
+            getfdErr = errno;
             continue;
         }
         ::fcntl(got, F_SETFD, FD_CLOEXEC);
@@ -275,22 +405,26 @@ inline int openRegionBackingFd(
         MapFileIdentity cache{};
         if (::fstat(got, &st) != 0 ||
                 !mapEntryMatchesFd(got, st, vma.devMajor, vma.devMinor, vma.inode, cache)) {
+            fdMatchFail++;
             ::close(got);
             continue;
         }
 
         int fl = ::fcntl(got, F_GETFL);
         if (fl < 0) {
+            fdAccRej++;
             ::close(got);
             continue;
         }
         int acc = fl & O_ACCMODE;
         if (acc == O_WRONLY) {
+            fdAccRej++;
             ::close(got);
             continue;
         }
         bool gotWritable = (acc == O_RDWR);
         if (writable && !gotWritable) {
+            fdAccRej++;
             ::close(got);
             continue;
         }
@@ -301,8 +435,10 @@ inline int openRegionBackingFd(
         }
         if (!writable && gotWritable) {
             int ro = reopenDescriptorReadonly(got);
+            int roErrno = errno;
             ::close(got);
             if (ro < 0) {
+                reopenErr = roErrno;
                 if (cachedFd >= 0) {
                     ::close(cachedFd);
                 }
@@ -322,6 +458,17 @@ inline int openRegionBackingFd(
 
     ::closedir(dir);
     ::close(pfd);
+    if (resultFd < 0 && outDiag) {
+        *outDiag = "stage=path_and_fd link=" + truncateDiagTail(linkTarget) +
+            " del=" + std::to_string(isDeleted ? 1 : 0) +
+            " path_err=" + std::to_string(pathErr) +
+            " path_mf=" + std::to_string(pathMatchFail) +
+            " fds=" + std::to_string(fdsMatched) +
+            " getfd_err=" + std::to_string(getfdErr) +
+            " fd_mf=" + std::to_string(fdMatchFail) +
+            " acc_rej=" + std::to_string(fdAccRej) +
+            " reopen_err=" + std::to_string(reopenErr);
+    }
     return resultFd;
 }
 

@@ -51,7 +51,16 @@ typedef struct dtape_memory_region_info {
 	uint64_t map_offset;
 	dtape_memory_protection_t protection;
 	bool shared;
+	uint32_t dev_major;
+	uint32_t dev_minor;
+	uint64_t inode;
 } dtape_memory_region_info_t;
+
+typedef struct dtape_vma_inode_key {
+	uint32_t dev_major;
+	uint32_t dev_minor;
+	uint64_t inode;
+} dtape_vma_inode_key_t;
 
 typedef enum dtape_memory_flags {
 	dtape_memory_flag_none = 0,

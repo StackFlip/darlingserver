@@ -122,8 +122,9 @@ typedef struct dtape_hooks {
 	int (*task_remap_file)(void*, int, size_t, int, uintptr_t, size_t, int, int, int, uintptr_t*);
 	bool (*task_map_files_blocked)(void);
 	bool (*task_vma_identity)(void* task_context, uintptr_t start, uintptr_t end, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode);
-	int (*task_open_region_backing)(void* task_context, uintptr_t start, uintptr_t end, bool writable, bool* map_files_blocked, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode, int* cache_fd, bool* cache_writable);
+	int (*task_open_region_backing)(void* task_context, uintptr_t start, uintptr_t end, bool writable, bool* map_files_blocked, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode, int* cache_fd, bool* cache_writable, char* diag_buf, size_t diag_size);
 	bool (*task_vma_inode_mapped)(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode);
+	void (*task_filter_mapped_vma_inodes)(void* task_context, const dtape_vma_inode_key_t* keys, bool* still_mapped, size_t count);
 
 #if DSERVER_EXTENDED_DEBUG
 	dtape_hook_task_register_name_f task_register_name;

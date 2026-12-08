@@ -8,11 +8,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <utility>
 
 namespace Xsim {
 
@@ -58,6 +61,16 @@ inline bool resolveMapIdentityForFd(int fd, const struct stat& st, MapFileIdenti
     return out.resolved;
 }
 
+inline std::mutex& subvolumeDevMapMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+inline std::unordered_map<dev_t, std::pair<unsigned, unsigned>>& subvolumeDevMapCache() {
+    static std::unordered_map<dev_t, std::pair<unsigned, unsigned>> cache;
+    return cache;
+}
+
 inline bool mapEntryMatchesFd(
         int fd,
         const struct stat& st,
@@ -65,13 +78,31 @@ inline bool mapEntryMatchesFd(
         unsigned mapMinor,
         unsigned long long mapInode,
         MapFileIdentity& cache) {
-    if (mapInode == static_cast<unsigned long long>(st.st_ino) &&
+    const unsigned long long statIno = static_cast<unsigned long long>(st.st_ino);
+    if (mapInode == statIno &&
             mapMajor == major(st.st_dev) &&
             mapMinor == minor(st.st_dev)) {
         return true;
     }
+    if (mapInode == statIno) {
+        std::lock_guard<std::mutex> lock(subvolumeDevMapMutex());
+        auto& devCache = subvolumeDevMapCache();
+        auto it = devCache.find(st.st_dev);
+        if (it != devCache.end() &&
+                it->second.first == mapMajor &&
+                it->second.second == mapMinor) {
+            cache.deviceMajor = mapMajor;
+            cache.deviceMinor = mapMinor;
+            cache.inode = mapInode;
+            cache.resolved = true;
+            return true;
+        }
+    }
     if (!cache.resolved) {
-        resolveMapIdentityForFd(fd, st, cache);
+        if (resolveMapIdentityForFd(fd, st, cache) && cache.inode == statIno) {
+            std::lock_guard<std::mutex> lock(subvolumeDevMapMutex());
+            subvolumeDevMapCache()[st.st_dev] = std::make_pair(cache.deviceMajor, cache.deviceMinor);
+        }
     }
     return cache.resolved &&
         mapInode == cache.inode &&

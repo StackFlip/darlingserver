@@ -53,6 +53,7 @@ struct _vm_map {
  dtape_named_mapping_t* named_mappings;
 	dtape_backing_cache_entry_t* backing_cache;
 	uint32_t backing_cache_count;
+	uint32_t backing_cache_prune_watermark;
 };
 
 typedef struct _vm_map dtape_map_t;
