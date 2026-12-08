@@ -6,6 +6,8 @@
 #ifndef XSIM_EXEC_WITNESS_HPP
 #define XSIM_EXEC_WITNESS_HPP
 
+#include "map_identity.hpp"
+
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -81,10 +83,17 @@ public:
     int executableAddress(uintptr_t& address) const {
         int error = checkLifetime();
         if (error) return error;
+        int exeFd = ::open(("/proc/" + std::to_string(pid_) + "/exe").c_str(), O_RDONLY | O_CLOEXEC);
+        if (exeFd < 0) return errno;
+        struct ExeGuard {
+            int fd;
+            ~ExeGuard() { if (fd >= 0) ::close(fd); }
+        } exeGuard{exeFd};
         struct stat executable{};
-        if (::stat(("/proc/" + std::to_string(pid_) + "/exe").c_str(), &executable)) return errno;
+        if (::fstat(exeFd, &executable)) return errno;
         std::ifstream maps("/proc/" + std::to_string(pid_) + "/maps");
         std::string line;
+        MapFileIdentity mapId{};
         while (std::getline(maps, line)) {
             unsigned long begin, end, offset;
             unsigned deviceMajor, deviceMinor;
@@ -93,8 +102,10 @@ public:
             if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu", &begin, &end,
                     permissions, &offset, &deviceMajor, &deviceMinor, &inode) != 7) continue;
             if (begin < end && permissions[0] == 'r' && permissions[2] == 'x' &&
-                    inode == executable.st_ino && deviceMajor == major(executable.st_dev) &&
-                    deviceMinor == minor(executable.st_dev)) { address = begin; return checkLifetime(); }
+                    mapEntryMatchesFd(exeFd, executable, deviceMajor, deviceMinor, inode, mapId)) {
+                address = begin;
+                return checkLifetime();
+            }
         }
         return ENOTSUP;
     }

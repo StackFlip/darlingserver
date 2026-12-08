@@ -6,6 +6,7 @@
 #ifndef XSIM_MAIN_IMAGE_JOIN_HPP
 #define XSIM_MAIN_IMAGE_JOIN_HPP
 #include "loader_sha256.hpp"
+#include "map_identity.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -141,6 +142,7 @@ inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64
     if (memory < 0) return fail(errno);
     struct Close { int fd; ~Close() { ::close(fd); } } close{memory};
     unsigned char disk[4096], loaded[4096];
+    MapFileIdentity mapId{};
     for (const auto& segment : segments) {
         if (slide > INT64_MAX - segment.vmAddress || segment.fileSize > INT64_MAX - segment.vmAddress - slide)
             return fail(ENOEXEC);
@@ -155,8 +157,8 @@ inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64
                 return cursor >= item.begin && cursor < item.end;
             });
             uint32_t protection = segment.initialProtection;
-            if (map == maps.end() || map->permissions[3] != 'p' || map->inode != before.st_ino ||
-                    map->deviceMajor != major(before.st_dev) || map->deviceMinor != minor(before.st_dev) ||
+            if (map == maps.end() || map->permissions[3] != 'p' ||
+                    !mapEntryMatchesFd(fd, before, map->deviceMajor, map->deviceMinor, map->inode, mapId) ||
                     (protection & 1 && map->permissions[0] != 'r') ||
                     (protection & 2 && map->permissions[1] != 'w') ||
                     (protection & 4 && map->permissions[2] != 'x') ||

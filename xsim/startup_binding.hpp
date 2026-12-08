@@ -6,6 +6,7 @@
 #define XSIM_STARTUP_BINDING_HPP
 #include "exec_witness.hpp"
 #include "loader_sha256.hpp"
+#include "map_identity.hpp"
 #include "proc_platform.hpp"
 #include <algorithm>
 #include <array>
@@ -132,6 +133,8 @@ struct StartupIdentity {
 struct MainReceipt {
     uint64_t device = 0, inode = 0, fileSize = 0, offset = 0, size = 0;
     uintptr_t header = 0;
+    unsigned mapDeviceMajor = 0, mapDeviceMinor = 0;
+    unsigned long long mapInode = 0;
 };
 struct NoStartupInspection {
     void operator()(int, pid_t, uint64_t, uint64_t, uintptr_t) const {}
@@ -198,8 +201,9 @@ public:
                     permissions, &offset, &deviceMajor, &deviceMinor, &inode) != 7) continue;
             if (receipt_.header < begin || receipt_.header >= end) continue;
             matched = end - receipt_.header >= 32 && permissions[0] == 'r' && permissions[2] == 'x' &&
-                permissions[3] == 'p' && inode == receipt_.inode && deviceMajor == major(file.st_dev) &&
-                deviceMinor == minor(file.st_dev) && receipt_.offset >= receipt_.header - begin &&
+                permissions[3] == 'p' && inode == receipt_.mapInode &&
+                deviceMajor == receipt_.mapDeviceMajor &&
+                deviceMinor == receipt_.mapDeviceMinor && receipt_.offset >= receipt_.header - begin &&
                 offset == receipt_.offset - (receipt_.header - begin);
             break;
         }
@@ -253,6 +257,7 @@ public:
         stage_ = "header-mapping";
         std::string line;
         bool matched = false;
+        MapFileIdentity mapId{};
         while (std::getline(maps, line)) {
             unsigned long begin, end, mapOffset;
             unsigned devMajor, devMinor;
@@ -262,8 +267,8 @@ public:
                     permissions, &mapOffset, &devMajor, &devMinor, &inode) != 7) continue;
             if (address < begin || address >= end) continue;
             matched = covered <= end - address && permissions[0] == 'r' &&
-                permissions[2] == 'x' && permissions[3] == 'p' && inode == disk.st_ino &&
-                devMajor == major(disk.st_dev) && devMinor == minor(disk.st_dev) &&
+                permissions[2] == 'x' && permissions[3] == 'p' &&
+                mapEntryMatchesFd(fd, disk, devMajor, devMinor, inode, mapId) &&
                 offset >= address - begin && mapOffset == offset - (address - begin);
             break;
         }
@@ -288,7 +293,17 @@ public:
         observed = current->observe(current->active());
         if (observed.state != ExecWitness::State::OldMmActive || observed.error)
             return observed.error ? observed.error : ESTALE;
-        receipt_ = {disk.st_dev, disk.st_ino, static_cast<uint64_t>(disk.st_size), offset, size, address};
+        receipt_ = {
+            disk.st_dev,
+            disk.st_ino,
+            static_cast<uint64_t>(disk.st_size),
+            offset,
+            size,
+            address,
+            mapId.resolved ? mapId.deviceMajor : major(disk.st_dev),
+            mapId.resolved ? mapId.deviceMinor : minor(disk.st_dev),
+            mapId.resolved ? mapId.inode : static_cast<unsigned long long>(disk.st_ino),
+        };
         main_ = std::move(file); current_ = std::move(current); stage_ = "bound"; return 0;
     }
 };
