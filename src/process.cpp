@@ -249,7 +249,7 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (isWrite) { _catalogMain.invalidate(remoteAddress,length); _signedInstalldMain.invalidate(remoteAddress,length); _signedSpringBoardMain.invalidate(remoteAddress,length); }
+	if (isWrite) { _catalogMain.invalidate(remoteAddress,length); _adhocMain.invalidate(remoteAddress,length); _signedInstalldMain.invalidate(remoteAddress,length); _signedSpringBoardMain.invalidate(remoteAddress,length); }
 	if (isWrite && _signedLsdMain.invalidate(remoteAddress,length))
         processLog.info() << "XSIM_LSD_INVALIDATE pid=" << id() << " reason=server-process-vm-writev address="
             << remoteAddress << " length=" << length << processLog.endLog;
@@ -358,7 +358,7 @@ void DarlingServer::Process::_openStartupLocked(bool witnessedExec) {
         }
     }
     if (!witnessedExec && !witnessedRoot) return;
-    _catalogMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+    _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
     int error = EOVERFLOW;
     if (_startupEpoch != UINT64_MAX) {
         ++_startupEpoch;
@@ -398,7 +398,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
     std::unique_lock lock(_rwlock);
     // A late mandatory commit after untracked same-loader exec cannot retain
     // historical classification. Dropping one's own policy is always safe.
-    if (!_startupBinding.pending()) { _productionAppleMain = false; _catalogMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset(); }
+    if (!_startupBinding.pending()) { _productionAppleMain = false; _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset(); }
     int error = 0;
     struct stat inputStat{};
     int inputStatError = fd < 0 ? EBADF : fstat(fd, &inputStat) ? errno : 0;
@@ -417,8 +417,15 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
             [&](int actualFD, pid_t actualPID, uint64_t actualOffset, uint64_t actualSize, uintptr_t actualHeader) {
                 _catalogMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked());
                 const auto* catalogRec = _catalogMain.current(_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation);
+                bool adhocValid = false;
+                if (!catalogRec) {
+                    adhocValid = _adhocMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked());
+                } else {
+                    _adhocMain.reset();
+                }
                 processLog.debug() << "XSIM_CATALOG_BIND pid=" << actualPID << " nspid=" << _nspid
-                    << " epoch=" << _startupEpoch << " valid=" << bool(catalogRec) << processLog.endLog;
+                    << " epoch=" << _startupEpoch << " valid=" << bool(catalogRec)
+                    << " adhoc_valid=" << adhocValid << processLog.endLog;
                 joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
                     Xsim::approvedStartupMain);
 #ifdef XSIM_CATALOG_PUBLISH_ALL
@@ -497,7 +504,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
 #endif
             });
     }
-    if (error) { _catalogMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); }
+    if (error) { _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); }
     uint32_t proposed = 0;
     _productionAppleMain = !error && joined.verdictMatched &&
         Xsim::productionApplePlatformStatus(Xsim::approvedStartupPlatformProof, true, proposed);
@@ -544,6 +551,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
     if (operation == Xsim::signingPrepareWritable) {
         if (pid || withAudit) return -22;
         caller->_catalogMain.prepareWritable(caller->id(),output,usersize);
+        caller->_adhocMain.prepareWritable(caller->id(),output,usersize);
         caller->_signedInstalldMain.prepareWritable(caller->id(),output,usersize);
         caller->_signedSpringBoardMain.prepareWritable(caller->id(),output,usersize);
         if (caller->_signedLsdMain.prepareWritable(caller->id(),output,usersize))
@@ -618,6 +626,52 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             return -result;
         }
     }
+    {
+        std::unique_lock targetLock(target->_rwlock,std::defer_lock);
+        std::unique_lock callerLock(caller->_rwlock,std::defer_lock);
+        if(target==caller) targetLock.lock(); else std::lock(targetLock,callerLock);
+        if(!caller->_dead && caller->_execTransaction) caller->_resolveExecLocked();
+        if(target!=caller && !target->_dead && target->_execTransaction) target->_resolveExecLocked();
+        std::lock_guard adhocLock(target->_adhocMain.mutex());
+        auto current=target->_startupIdentityLocked();
+        const Xsim::AdhocRecord* adhoc = target->_adhocMain.current(current);
+        if(adhoc && !target->_catalogMain.current(current,Xsim::SignatureCatalog::get().generation) &&
+            !target->_signedLsdMain.valid() && !target->_signedInstalldMain.valid() &&
+            !target->_signedSpringBoardMain.valid()) {
+            if(caller->_dead||target->_dead) return -3;
+            if(caller->_replacementInProgress||caller->_execTransaction||caller->_pendingReplacement||
+                target->_replacementInProgress||target->_execTransaction||target->_pendingReplacement||
+                caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader)||
+                target->_startupBinding.validateCurrent(current,startupLoader)) return -45;
+            uint32_t token[8]{};
+            if(withAudit) {
+                if(!caller->_readOrWriteMemory(false,audit,token,sizeof(token),nullptr,true)) return -14;
+                if(token[5]!=current.auditPid||token[7]!=current.auditVersion) return -3;
+            }
+            std::vector<unsigned char> bytes; int result=0;
+            const char* entSource = "absent";
+            if(operation==1) {
+                if(target!=caller) return -45;
+                target->_adhocMain.invalidate();
+            } else if(operation==11||operation==14) {
+                result=Xsim::identityBytes(true,operation==11?adhoc->identifier.c_str():(adhoc->team.empty()?nullptr:adhoc->team.c_str()),usersize,bytes);
+            } else if(operation==5) {
+                if(usersize!=20) result=22;
+                else bytes.assign(adhoc->cdhash.begin(),adhoc->cdhash.end());
+            } else if(operation==7||operation==16) {
+                result=adhoc->entitlementBytes(operation,simSectionPolicy,usersize,bytes,entSource);
+            } else {
+                uint32_t flags = adhoc->statusFlags;
+                bytes.resize(4);
+                std::memcpy(bytes.data(), &flags, 4);
+            }
+            if(!bytes.empty() && (output||operation!=0) && !caller->_readOrWriteMemory(true,output,bytes.data(),bytes.size(),nullptr,true)) return -14;
+            processLog.debug()<<"XSIM_ADHOC_CSOPS_REPLY caller="<<caller->id()<<" target="<<target->id()
+                <<" audit_pid="<<current.auditPid<<" audit_version="<<current.auditVersion<<" op="<<operation
+                <<" result="<<-result<<" bytes="<<bytes.size()<<" source="<<entSource<<" identity="<<adhoc->identifier<<processLog.endLog;
+            return -result;
+        }
+    }
     Xsim::StartupIdentity callerIdentity{};
     uint32_t token[8]{};
     {
@@ -655,7 +709,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         if (!(targetIdentity == target->_startupIdentityLocked())) return -45;
         if (operation == 1) {
             if (target != caller) return -45;
-            target->_catalogMain.invalidate(); target->_signedLsdMain.invalidate(); target->_signedInstalldMain.invalidate(); target->_signedSpringBoardMain.invalidate(); return 0;
+            target->_catalogMain.invalidate(); target->_adhocMain.invalidate(); target->_signedLsdMain.invalidate(); target->_signedInstalldMain.invalidate(); target->_signedSpringBoardMain.invalidate(); return 0;
         }
         const bool installdValid=target->_signedInstalldMain.valid();
         const bool lsdValid=target->_signedLsdMain.valid();
@@ -813,7 +867,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
     // historical policy before duplicate dedup, including raw same-loader exec.
     if (mainThread && _mainCheckinSeen) {
         _productionAppleMain = false;
-        _catalogMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+        _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
     }
     // This resolver runs before either replacement or fork notification. An EOF
     // is only a listener event, and an active old mm never proves target equality.
@@ -994,7 +1048,7 @@ Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
     }
     if (observed.state == Xsim::ExecWitness::State::Replaced) {
         _productionAppleMain = false;
-        _catalogMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+        _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
         if (_execDarling) _markExecReplacement();
     } else if (_execFailureSeen && observed.state == Xsim::ExecWitness::State::OldMmActive && !observed.error) {
         // OldMmActive includes a genuine exec with a separate CLONE_VM retainer.
@@ -1483,7 +1537,7 @@ void DarlingServer::Process::notifyDead() {
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
         _productionAppleMain = false;
-        _catalogMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+        _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
         _execWitness.reset();
         _execTransaction = 0;
         _execListener.reset();
