@@ -42,6 +42,7 @@
 #include <darlingserver/logging.hpp>
 
 #include "remap_linux.hpp"
+#include "region_backing.hpp"
 
 static DarlingServer::Server* sharedInstancePointer = nullptr;
 
@@ -355,6 +356,37 @@ struct DTapeHooks {
         }
     }
 
+	static bool dtape_hook_task_map_files_blocked(void) {
+		return Xsim::isProcMapFilesBlocked();
+	}
+
+	static bool dtape_hook_task_vma_identity(void* task_context, uintptr_t start, uintptr_t end, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode) {
+		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		Xsim::RegionVmaIdentity vma{};
+		if (!Xsim::lookupProcessVmaIdentity(pid, start, end, vma)) {
+			return false;
+		}
+		if (dev_major) *dev_major = vma.devMajor;
+		if (dev_minor) *dev_minor = vma.devMinor;
+		if (inode) *inode = static_cast<uint64_t>(vma.inode);
+		return true;
+	}
+
+	static int dtape_hook_task_open_region_backing(void* task_context, uintptr_t start, uintptr_t end, bool writable, bool* map_files_blocked, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode, int* cache_fd, bool* cache_writable) {
+		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		Xsim::RegionVmaIdentity vma{};
+		int fd = Xsim::openRegionBackingFd(pid, start, end, writable, map_files_blocked, &vma, cache_fd, cache_writable);
+		if (dev_major) *dev_major = vma.devMajor;
+		if (dev_minor) *dev_minor = vma.devMinor;
+		if (inode) *inode = static_cast<uint64_t>(vma.inode);
+		return fd;
+	}
+
+	static bool dtape_hook_task_vma_inode_mapped(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode) {
+		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		return Xsim::processHasVmaInode(pid, dev_major, dev_minor, static_cast<unsigned long long>(inode));
+	}
+
 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
 		try {
 			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
@@ -484,6 +516,10 @@ struct DTapeHooks {
 		.task_linux_pid = dtape_hook_task_linux_pid,
         .task_remap_info = dtape_hook_task_remap_info,
         .task_remap_file = dtape_hook_task_remap_file,
+        .task_map_files_blocked = dtape_hook_task_map_files_blocked,
+        .task_vma_identity = dtape_hook_task_vma_identity,
+        .task_open_region_backing = dtape_hook_task_open_region_backing,
+        .task_vma_inode_mapped = dtape_hook_task_vma_inode_mapped,
 
 #if DSERVER_EXTENDED_DEBUG
 		.task_register_name = dtape_hook_task_register_name,

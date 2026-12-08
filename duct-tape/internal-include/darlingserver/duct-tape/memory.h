@@ -1,6 +1,7 @@
 #ifndef _DARLINGSERVER_DUCT_TAPE_MEMORY_H_
 #define _DARLINGSERVER_DUCT_TAPE_MEMORY_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <mach/vm_types.h>
 #include <os/refcnt.h>
@@ -32,6 +33,15 @@ typedef struct dtape_named_mapping {
  int maximum;
 } dtape_named_mapping_t;
 
+typedef struct dtape_backing_cache_entry {
+	struct dtape_backing_cache_entry* next;
+	uint32_t dev_major;
+	uint32_t dev_minor;
+	uint64_t inode;
+	int fd;
+	bool writable;
+} dtape_backing_cache_entry_t;
+
 struct _vm_map {
 	uint32_t dtape_page_shift;
 	uint64_t max_offset;
@@ -41,6 +51,8 @@ struct _vm_map {
 	dtape_mutex_t shared_entry_lock;
  dtape_mutex_t named_vm_lock;
  dtape_named_mapping_t* named_mappings;
+	dtape_backing_cache_entry_t* backing_cache;
+	uint32_t backing_cache_count;
 };
 
 typedef struct _vm_map dtape_map_t;

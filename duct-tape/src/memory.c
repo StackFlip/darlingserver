@@ -40,10 +40,12 @@ int memfd_create(const char *name, unsigned int flags);
 int close(int fd);
 int ftruncate(int fd, off_t length);
 int open(const char* path, int flags, ...);
+int fcntl(int fd, int cmd, ...);
 
 #define DTAPE_O_RDONLY 0
 #define DTAPE_O_RDWR 2
 #define DTAPE_O_CLOEXEC 02000000
+#define DTAPE_F_DUPFD_CLOEXEC 1030
 
 #define MAP_ANONYMOUS 0x20
 #define MAP_SHARED 0x01
@@ -101,6 +103,8 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
 	dtape_mutex_init(&map->shared_entry_lock);
  dtape_mutex_init(&map->named_vm_lock);
  map->named_mappings = NULL;
+	map->backing_cache = NULL;
+	map->backing_cache_count = 0;
 
 	return map;
 };
@@ -201,6 +205,15 @@ void dtape_vm_map_destroy(vm_map_t map) {
   free(map->named_mappings);
   map->named_mappings = next;
  }
+	while (map->backing_cache) {
+		dtape_backing_cache_entry_t* next = map->backing_cache->next;
+		if (map->backing_cache->fd >= 0) {
+			close(map->backing_cache->fd);
+		}
+		free(map->backing_cache);
+		map->backing_cache = next;
+	}
+	map->backing_cache_count = 0;
 	if (os_ref_release(&map->map_refcnt) != 0) {
 		panic("VM map still in-use at destruction");
 	}
@@ -507,6 +520,123 @@ boolean_t vm_map_copy_validate_size(vm_map_t dst_map, vm_map_copy_t copy, vm_map
 	return *size == copy->size;
 };
 
+static bool dtape_map_files_blocked = false;
+
+static char* dtape_append_string(char* cursor, const char* text) {
+	while (*text) {
+		*cursor++ = *text++;
+	}
+	return cursor;
+};
+
+static char* dtape_append_number(char* cursor, uint64_t value, unsigned int base) {
+	char digits[32];
+	int count = 0;
+	do {
+		digits[count++] = "0123456789abcdef"[value % base];
+		value /= base;
+	} while (value);
+	while (count) {
+		*cursor++ = digits[--count];
+	}
+	return cursor;
+};
+
+static int dtape_reopen_descriptor_readonly(int fd) {
+	char path[64];
+	char* cursor = path;
+
+	cursor = dtape_append_string(cursor, "/proc/self/fd/");
+	cursor = dtape_append_number(cursor, (uint64_t)fd, 10);
+	*cursor = '\0';
+
+	return open(path, DTAPE_O_RDONLY | DTAPE_O_CLOEXEC);
+};
+
+/* Must be called with named_vm_lock held on map. */
+static void dtape_backing_cache_prune(vm_map_t map, uint32_t threshold) {
+	if (!map || map == kernel_map || map->backing_cache_count <= threshold) {
+		return;
+	}
+	if (!dtape_hooks->task_vma_inode_mapped || !map->dtape_task) {
+		return;
+	}
+	dtape_backing_cache_entry_t** cursor = &map->backing_cache;
+	while (*cursor) {
+		dtape_backing_cache_entry_t* node = *cursor;
+		if (!dtape_hooks->task_vma_inode_mapped(map->dtape_task->context, node->dev_major, node->dev_minor, node->inode)) {
+			*cursor = node->next;
+			if (node->fd >= 0) {
+				close(node->fd);
+			}
+			free(node);
+			if (map->backing_cache_count > 0) {
+				map->backing_cache_count--;
+			}
+		} else {
+			cursor = &node->next;
+		}
+	}
+};
+
+/* Must be called with named_vm_lock held on map. Takes ownership of fd. */
+static void dtape_backing_cache_put(vm_map_t map, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, int fd, bool writable) {
+	if (fd < 0) {
+		return;
+	}
+	if (!map || map == kernel_map || inode == 0) {
+		close(fd);
+		return;
+	}
+	for (dtape_backing_cache_entry_t* node = map->backing_cache; node; node = node->next) {
+		if (node->dev_major == dev_major && node->dev_minor == dev_minor && node->inode == inode) {
+			if (writable && !node->writable) {
+				if (node->fd >= 0) {
+					close(node->fd);
+				}
+				node->fd = fd;
+				node->writable = true;
+			} else {
+				close(fd);
+			}
+			return;
+		}
+	}
+	dtape_backing_cache_prune(map, 64);
+	dtape_backing_cache_entry_t* entry = malloc(sizeof(*entry));
+	if (!entry) {
+		close(fd);
+		return;
+	}
+	entry->dev_major = dev_major;
+	entry->dev_minor = dev_minor;
+	entry->inode = inode;
+	entry->fd = fd;
+	entry->writable = writable;
+	entry->next = map->backing_cache;
+	map->backing_cache = entry;
+	map->backing_cache_count++;
+};
+
+/* Must be called with named_vm_lock held on map. */
+static int dtape_backing_cache_lookup(vm_map_t map, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, bool writable) {
+	if (!map || map == kernel_map || inode == 0) {
+		return -1;
+	}
+	for (dtape_backing_cache_entry_t* node = map->backing_cache; node; node = node->next) {
+		if (node->dev_major == dev_major && node->dev_minor == dev_minor && node->inode == inode) {
+			if (writable && !node->writable) {
+				return -1;
+			}
+			if (!writable && node->writable) {
+				return dtape_reopen_descriptor_readonly(node->fd);
+			}
+			return fcntl(node->fd, DTAPE_F_DUPFD_CLOEXEC, 0);
+		}
+	}
+	return -1;
+};
+
 /* Named-entry extraction and server VM mutation use the same map barrier.
  * The client barrier separately covers local mmap/munmap/mprotect and fork.
  * No thread suspension or copied-page replacement is used for extraction. */
@@ -550,6 +680,9 @@ kern_return_t vm_map_remove(vm_map_t map, vm_map_offset_t start, vm_map_offset_t
    dtape_named_mapping_t* p = *cursor;
    if (start <= p->address && p->address + p->size <= end) {*cursor = p->next; free(p);} else cursor = &p->next;
   }
+  if (map->backing_cache_count > 16) {
+   dtape_backing_cache_prune(map, 16);
+  }
  }
  dtape_named_vm_unlock(map); return result;
 };
@@ -591,36 +724,70 @@ kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach
  * /proc/<pid>/map_files (CAP_SYS_ADMIN) and never copies page contents.
  */
 
-static char* dtape_append_string(char* cursor, const char* text) {
-	while (*text) {
-		*cursor++ = *text++;
-	}
-	return cursor;
-};
-
-static char* dtape_append_number(char* cursor, uint64_t value, unsigned int base) {
-	char digits[32];
-	int count = 0;
-	do {
-		digits[count++] = "0123456789abcdef"[value % base];
-		value /= base;
-	} while (value);
-	while (count) {
-		*cursor++ = digits[--count];
-	}
-	return cursor;
-};
-
-static int dtape_open_region_backing(dtape_task_t* task, const dtape_memory_region_info_t* region, bool writable) {
-	char path[128];
-	char* cursor = path;
-	int pid = dtape_hooks->task_linux_pid(task->context);
+static int dtape_open_region_backing(vm_map_t target_map, const dtape_memory_region_info_t* region, bool writable) {
+	dtape_task_t* task = target_map->dtape_task;
 	uint64_t end = region->start_address + region->page_count * (uint64_t)sysconf(_SC_PAGESIZE);
+	int pid = dtape_hooks->task_linux_pid(task->context);
 
 	if (pid <= 0) {
 		return -1;
 	}
 
+	if (!dtape_map_files_blocked && dtape_hooks->task_map_files_blocked && dtape_hooks->task_map_files_blocked()) {
+		dtape_map_files_blocked = true;
+	}
+
+	if (dtape_map_files_blocked && target_map->backing_cache && dtape_hooks->task_vma_identity) {
+		uint32_t maj = 0, min = 0;
+		uint64_t ino = 0;
+		if (dtape_hooks->task_vma_identity(task->context, region->start_address, end, &maj, &min, &ino) && ino != 0) {
+			int cached = dtape_backing_cache_lookup(target_map, maj, min, ino, writable);
+			if (cached >= 0) {
+				return cached;
+			}
+		}
+	}
+
+	if (dtape_hooks->task_open_region_backing) {
+		bool blocked = false;
+		uint32_t maj = 0, min = 0;
+		uint64_t ino = 0;
+		int cache_fd = -1;
+		bool cache_writable = false;
+		int fd = dtape_hooks->task_open_region_backing(
+			task->context,
+			region->start_address,
+			end,
+			writable,
+			&blocked,
+			&maj,
+			&min,
+			&ino,
+			&cache_fd,
+			&cache_writable);
+		if (blocked) {
+			dtape_map_files_blocked = true;
+		}
+		if (fd < 0 && ino != 0 && target_map->backing_cache) {
+			if (cache_fd >= 0) {
+				close(cache_fd);
+			}
+			return dtape_backing_cache_lookup(target_map, maj, min, ino, writable);
+		}
+		if (fd >= 0 && cache_fd >= 0) {
+			if (ino != 0) {
+				dtape_backing_cache_put(target_map, maj, min, ino, cache_fd, cache_writable);
+			} else {
+				close(cache_fd);
+			}
+		} else if (cache_fd >= 0) {
+			close(cache_fd);
+		}
+		return fd;
+	}
+
+	char path[128];
+	char* cursor = path;
 	cursor = dtape_append_string(cursor, "/proc/");
 	cursor = dtape_append_number(cursor, (uint64_t)pid, 10);
 	cursor = dtape_append_string(cursor, "/map_files/");
@@ -630,17 +797,6 @@ static int dtape_open_region_backing(dtape_task_t* task, const dtape_memory_regi
 	*cursor = '\0';
 
 	return open(path, (writable ? DTAPE_O_RDWR : DTAPE_O_RDONLY) | DTAPE_O_CLOEXEC);
-};
-
-static int dtape_reopen_descriptor_readonly(int fd) {
-	char path[64];
-	char* cursor = path;
-
-	cursor = dtape_append_string(cursor, "/proc/self/fd/");
-	cursor = dtape_append_number(cursor, (uint64_t)fd, 10);
-	*cursor = '\0';
-
-	return open(path, DTAPE_O_RDONLY | DTAPE_O_CLOEXEC);
 };
 
 static vm_prot_t dtape_region_vm_protection(const dtape_memory_region_info_t* region) {
@@ -744,7 +900,7 @@ static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, 
 		protections = (vm_prot_t)granted;
 		/* A COPY snapshot does not supply the missing private SHARE backend. */
 		if (!region.shared) return KERN_NOT_SUPPORTED;
-		fd = dtape_open_region_backing(target_map->dtape_task, &region, (protections & VM_PROT_WRITE) != 0);
+		fd = dtape_open_region_backing(target_map, &region, (protections & VM_PROT_WRITE) != 0);
 		if (fd < 0) return KERN_NOT_SUPPORTED;
 	}
 
@@ -969,6 +1125,25 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
   tracking->maximum = effective_max;
   tracking->next = target_map->named_mappings;
   target_map->named_mappings = tracking;
+  if (!dtape_map_files_blocked && dtape_hooks->task_map_files_blocked && dtape_hooks->task_map_files_blocked()) {
+   dtape_map_files_blocked = true;
+  }
+  if (dtape_map_files_blocked && dtape_hooks->task_vma_identity && IP_VALID(port) && ip_kotype(port) == IKOT_NAMED_ENTRY) {
+   vm_named_entry_t mapped_entry = (vm_named_entry_t)ip_get_kobject(port);
+   if (mapped_entry && mapped_entry->dtape_backing_fd >= 0 && !(mapped_entry->is_copy && copy)) {
+    uint32_t maj = 0, min = 0;
+    uint64_t ino = 0;
+    if (dtape_hooks->task_vma_identity(target_map->dtape_task->context, tracking->address, tracking->address + tracking->size, &maj, &min, &ino) && ino != 0) {
+     bool cache_w = ((effective_max & VM_PROT_WRITE) != 0) && ((mapped_entry->protection & VM_PROT_WRITE) != 0);
+     int cfd = cache_w ? fcntl(mapped_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0)
+                       : ((mapped_entry->protection & VM_PROT_WRITE) ? dtape_reopen_descriptor_readonly(mapped_entry->dtape_backing_fd)
+                                                                     : fcntl(mapped_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0));
+     if (cfd >= 0) {
+      dtape_backing_cache_put(target_map, maj, min, ino, cfd, cache_w);
+     }
+    }
+   }
+  }
  } else free(tracking);
  dtape_named_vm_unlock(target_map); return result;
 };

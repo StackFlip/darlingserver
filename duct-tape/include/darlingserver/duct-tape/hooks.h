@@ -120,6 +120,10 @@ typedef struct dtape_hooks {
 	/* Remap-only hooks: preserve errno and Linux may-permissions. */
 	int (*task_remap_info)(void*, uintptr_t, dtape_memory_region_info_t*, int*, int*);
 	int (*task_remap_file)(void*, int, size_t, int, uintptr_t, size_t, int, int, int, uintptr_t*);
+	bool (*task_map_files_blocked)(void);
+	bool (*task_vma_identity)(void* task_context, uintptr_t start, uintptr_t end, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode);
+	int (*task_open_region_backing)(void* task_context, uintptr_t start, uintptr_t end, bool writable, bool* map_files_blocked, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode, int* cache_fd, bool* cache_writable);
+	bool (*task_vma_inode_mapped)(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode);
 
 #if DSERVER_EXTENDED_DEBUG
 	dtape_hook_task_register_name_f task_register_name;
