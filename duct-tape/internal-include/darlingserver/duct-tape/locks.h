@@ -1,6 +1,7 @@
 #ifndef _DARLINGSERVER_DUCT_TAPE_LOCKS_H_
 #define _DARLINGSERVER_DUCT_TAPE_LOCKS_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/queue.h>
 
@@ -8,6 +9,8 @@
 
 typedef struct dtape_mutex_link {
 	TAILQ_ENTRY(dtape_mutex_link) link;
+	void* thread_context;
+	bool queued;
 } dtape_mutex_link_t;
 
 typedef TAILQ_HEAD(dtape_mutex_head, dtape_mutex_link) dtape_mutex_head_t;

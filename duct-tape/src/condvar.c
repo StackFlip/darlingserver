@@ -12,14 +12,14 @@ void dtape_condvar_init(dtape_condvar_t* condvar) {
 void dtape_condvar_signal(dtape_condvar_t* condvar, size_t count) {
 	libsimple_lock_lock(&condvar->queue_lock);
 	while (count > 0) {
-		dtape_mutex_link_t* link = TAILQ_FIRST(&condvar->queue_head);
-		if (!link) {
+		dtape_mutex_link_t* waiter = TAILQ_FIRST(&condvar->queue_head);
+		if (!waiter) {
 			break;
 		}
 
-		TAILQ_REMOVE(&condvar->queue_head, link, link);
-		dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
-		dtape_hooks->thread_resume(thread->context);
+		TAILQ_REMOVE(&condvar->queue_head, waiter, link);
+		waiter->queued = false;
+		dtape_hooks->thread_resume(waiter->thread_context);
 
 		--count;
 	}
@@ -28,6 +28,10 @@ void dtape_condvar_signal(dtape_condvar_t* condvar, size_t count) {
 
 void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
+	dtape_mutex_link_t waiter = {
+		.thread_context = thread->context,
+		.queued = false,
+	};
 
 	libsimple_lock_lock(&condvar->queue_lock);
 
@@ -38,11 +42,20 @@ void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
 	dtape_mutex_unlock(mutex);
 
 	// add ourselves to the wait queue
-	TAILQ_INSERT_TAIL(&condvar->queue_head, &thread->mutex_link, link);
+	TAILQ_INSERT_TAIL(&condvar->queue_head, &waiter, link);
+	waiter.queued = true;
 
 	// now let's suspend ourselves to wait;
 	// this also drops the queue lock.
 	dtape_hooks->thread_suspend(thread->context, NULL, NULL, &condvar->queue_lock);
+
+	// unlink cleanly if resumed spuriously before dtape_condvar_signal removed us
+	libsimple_lock_lock(&condvar->queue_lock);
+	if (waiter.queued) {
+		TAILQ_REMOVE(&condvar->queue_head, &waiter, link);
+		waiter.queued = false;
+	}
+	libsimple_lock_unlock(&condvar->queue_lock);
 
 	// we've been awoken; reacquire the mutex
 	dtape_mutex_lock(mutex);

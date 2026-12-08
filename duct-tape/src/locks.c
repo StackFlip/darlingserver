@@ -76,8 +76,19 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 		panic("Lock assertion failed (owned but expected not to be owned)");
 	}
 
+	dtape_mutex_link_t waiter = {
+		.thread_context = thread->context,
+		.queued = false,
+	};
+
 	while (true) {
 		libsimple_lock_lock(&mutex->dtape_queue_lock);
+
+		// unlink cleanly if resumed spuriously before dtape_mutex_unlock removed us
+		if (waiter.queued) {
+			TAILQ_REMOVE(&mutex->dtape_queue_head, &waiter, link);
+			waiter.queued = false;
+		}
 
 		if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
 			// lock successfully acquired
@@ -88,7 +99,8 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 		}
 
 		// lock not acquired; let's wait
-		TAILQ_INSERT_TAIL(&mutex->dtape_queue_head, &thread->mutex_link, link);
+		TAILQ_INSERT_TAIL(&mutex->dtape_queue_head, &waiter, link);
+		waiter.queued = true;
 
 		// this call drops the lock
 		dtape_hooks->thread_suspend(thread->context, NULL, NULL, &mutex->dtape_queue_lock);
@@ -150,9 +162,9 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
 	libsimple_lock_lock(&mutex->dtape_queue_lock);
 	mutex->dtape_owner = 0;
 
-	dtape_mutex_link_t* link = TAILQ_FIRST(&mutex->dtape_queue_head);
+	dtape_mutex_link_t* waiter = TAILQ_FIRST(&mutex->dtape_queue_head);
 
-	if (!link) {
+	if (!waiter) {
 		// uncontended case
 		// no one is waiting for the lock, so we don't need to wake anyone up.
 		goto out;
@@ -160,9 +172,9 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
 
 	// contended case
 	// one or more microthreads are waiting; wake the oldest waiter (the one at the head of queue).
-	TAILQ_REMOVE(&mutex->dtape_queue_head, link, link);
-	dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
-	dtape_hooks->thread_resume(thread->context);
+	TAILQ_REMOVE(&mutex->dtape_queue_head, waiter, link);
+	waiter->queued = false;
+	dtape_hooks->thread_resume(waiter->thread_context);
 
 out:
 	libsimple_lock_unlock(&mutex->dtape_queue_lock);

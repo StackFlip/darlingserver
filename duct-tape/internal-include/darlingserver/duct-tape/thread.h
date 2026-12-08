@@ -44,7 +44,6 @@ extern void xsim_mach_aux_free(ipc_kmsg_t);
 struct dtape_thread {
 	void* context;
 	struct xsim_mach_aux_context* mach_aux_context;
-	dtape_mutex_link_t mutex_link;
 	const char* name;
 	uintptr_t pthread_handle;
 	uintptr_t dispatch_qaddr;

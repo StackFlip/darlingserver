@@ -156,6 +156,7 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	/* Pull the thread from any waitqs before marking TH_TERMINATE so
 	 * clear_wait_internal() invokes thread_go() and cancels any armed timer. */
 	dtape_thread_interrupt_wait_locked(&thread->xnu_thread);
+	thread->xnu_thread.active = FALSE;
 	__atomic_fetch_or(&thread->xnu_thread.state, TH_TERMINATE, __ATOMIC_ACQ_REL);
 
 	/*
@@ -172,6 +173,8 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	}
 
 	thread_unlock(&thread->xnu_thread);
+
+	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
 	lck_mtx_destroy(&thread->xnu_thread.mutex, LCK_GRP_NULL);
 
@@ -423,7 +426,9 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 	//         2. we can register the signalfd only when we receive a signal, since we only need to check for pending signals during sigprocess,
 	//            but this means signal processing incurs an additional delay.
 
-	while (thread->xnu_thread.suspend_count > 0) {
+	while (__atomic_load_n(&thread->xnu_thread.suspend_count, __ATOMIC_ACQUIRE) > 0
+	    && thread->xnu_thread.active
+	    && !(__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_TERMINATE)) {
 		dtape_log_debug("sigexc: going to sleep");
 
 		dtape_mutex_lock(&thread->suspension_mutex);
@@ -431,11 +436,21 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 		dtape_mutex_unlock(&thread->suspension_mutex);
 		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
-		// FIXME: possible race condition here between notifying of waiting and actually sleeping
+		libsimple_lock_lock(&thread->wait_publication_lock);
+		if (__atomic_load_n(&thread->xnu_thread.suspend_count, __ATOMIC_ACQUIRE) <= 0
+		    || !thread->xnu_thread.active
+		    || (__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_TERMINATE)) {
+			libsimple_lock_unlock(&thread->wait_publication_lock);
+			dtape_mutex_lock(&thread->suspension_mutex);
+			thread->waiting_suspended = false;
+			dtape_mutex_unlock(&thread->suspension_mutex);
+			dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
+			break;
+		}
 
 		thread->xnu_thread.wait_result = THREAD_WAITING;
 
-		dtape_hooks->thread_suspend(thread->context, NULL, NULL, NULL);
+		dtape_hooks->thread_suspend(thread->context, NULL, NULL, &thread->wait_publication_lock);
 
 		dtape_log_debug("sigexc: woken up");
 
@@ -491,8 +506,10 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 void dtape_thread_dying(dtape_thread_t* thread) {
 	thread_lock(&thread->xnu_thread);
 	dtape_thread_interrupt_wait_locked(&thread->xnu_thread);
+	thread->xnu_thread.active = FALSE;
 	__atomic_fetch_or(&thread->xnu_thread.state, TH_TERMINATE, __ATOMIC_ACQ_REL);
 	thread_unlock(&thread->xnu_thread);
+	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 };
 
 void dtape_thread_abort_wait(dtape_thread_t* thread) {
@@ -1516,7 +1533,10 @@ void thread_hold(thread_t xthread) {
 	dtape_log_debug("sigexc: thread_hold(%p)\n", xthread);
 	// CHECKME: the LKM was always sending the signal whenever thread_hold got called;
 	//          we mimic XNU here instead. check whether this actually works as expected.
-	if (xthread->suspend_count++ == 0) {
+	libsimple_lock_lock(&thread->wait_publication_lock);
+	int16_t prev = xthread->suspend_count++;
+	libsimple_lock_unlock(&thread->wait_publication_lock);
+	if (prev == 0) {
 		// This signal leads to sigexc.c which will end up calling darlingserver;
 		// darlingserver will hold the caller so long as the suspend_count > 0.
 		dtape_hooks->thread_send_signal(thread->context, LINUX_SIGRTMIN);
@@ -1526,9 +1546,6 @@ void thread_hold(thread_t xthread) {
 void thread_release(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	dtape_log_debug("sigexc: thread_release(%p)\n", xthread);
-	if (xthread->suspend_count > 0) {
-		xthread->suspend_count--;
-	}
 	/* XNU wakes a released thread from its suspension park only
 	 * (osfmk/kern/thread_act.c:396-414); a suspended thread is never
 	 * simultaneously in a semaphore wait there. A duct-taped microthread
@@ -1538,17 +1555,25 @@ void thread_release(thread_t xthread) {
 	 * at registration would reach a wait-result conversion. */
 	thread_lock(&thread->xnu_thread);
 	if (__atomic_load_n(&xthread->state, __ATOMIC_ACQUIRE) & TH_WAIT) {
-		xthread->wait_result = THREAD_INTERRUPTED;
-		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
+		dtape_thread_interrupt_wait_locked(&thread->xnu_thread);
 	}
 	thread_unlock(&thread->xnu_thread);
+	libsimple_lock_lock(&thread->wait_publication_lock);
+	if (xthread->suspend_count > 0) {
+		xthread->suspend_count--;
+	}
 	dtape_hooks->thread_resume(thread->context);
+	libsimple_lock_unlock(&thread->wait_publication_lock);
+	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 };
 
 void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	dtape_mutex_lock(&thread->suspension_mutex);
-	while (!thread->waiting_suspended) {
+	while (!thread->waiting_suspended
+	    && __atomic_load_n(&xthread->suspend_count, __ATOMIC_ACQUIRE) > 0
+	    && xthread->active
+	    && !(__atomic_load_n(&xthread->state, __ATOMIC_ACQUIRE) & TH_TERMINATE)) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);
