@@ -138,6 +138,9 @@ namespace DarlingServer {
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
+		std::vector<dtape_semaphore_t*> _execWaiters;
+		void _wakeExecWaitersLocked();
+		void _scheduleWakeExecWaiters();
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
@@ -235,6 +238,7 @@ namespace DarlingServer {
 		void unregisterListeningKqchan(uintptr_t kqchanID);
 
 		bool waitForChildAfterFork();
+		dtape_task_t* lookupTask(bool retain, bool waitForExec);
 
 		bool is64Bit() const;
 		Architecture architecture() const;

@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <string_view>
 #include <cstdio>
+#include <algorithm>
 
 #include <sys/mman.h>
 
@@ -996,11 +997,12 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
         _replacementInProgress = false;
         _execCheckinBlocked = false;
     }
-    if (mainThread) {
-        _mainCheckinSeen = true;
-        _openStartupLocked(didExec);
-    }
+	if (mainThread) {
+		_mainCheckinSeen = true;
+		_openStartupLocked(didExec);
+	}
 	_pendingReplacement = false;
+	_wakeExecWaitersLocked();
 
 	lock.unlock();
 
@@ -1057,6 +1059,13 @@ Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
         _execTransaction = 0;
         _execListener.reset();
         _execCheckinBlocked = true;
+        if (!_execWaiters.empty()) {
+            if (Thread::currentThread() != nullptr) {
+                _wakeExecWaitersLocked();
+            } else {
+                _scheduleWakeExecWaiters();
+            }
+        }
     }
     return observed;
 }
@@ -1118,10 +1127,70 @@ void DarlingServer::Process::unregisterKqchan(std::shared_ptr<Kqchan> kqchan) {
 	_kqchannels.erase(kqchan->_idForProcess());
 };
 
+void DarlingServer::Process::_wakeExecWaitersLocked() {
+	if (_execWaiters.empty()) {
+		return;
+	}
+	auto waiters = std::move(_execWaiters);
+	_execWaiters.clear();
+	for (auto* sem : waiters) {
+		dtape_semaphore_up(sem);
+	}
+}
+
+void DarlingServer::Process::_scheduleWakeExecWaiters() {
+	Thread::kernelAsync([self = shared_from_this()]() {
+		std::unique_lock lock(self->_rwlock);
+		self->_wakeExecWaitersLocked();
+	});
+}
+
 bool DarlingServer::Process::waitForChildAfterFork() {
 	// An interrupted wait did not consume a child-arrival notification.
 	return dtape_semaphore_down_simple(_dtapeForkWaitSemaphore);
 };
+
+dtape_task_t* DarlingServer::Process::lookupTask(bool retain, bool waitForExec) {
+	std::unique_lock lock(_rwlock);
+	if (waitForExec) {
+		auto curThread = Thread::currentThread();
+		auto curProc = curThread ? curThread->process() : nullptr;
+		auto kernelProc = Process::kernelProcess();
+		dtape_task_t* kernelTask = kernelProc ? kernelProc->_dtapeTask : nullptr;
+		if (curThread && curProc && curProc.get() != this && kernelTask) {
+			bool stopWaiting = false;
+			while (!_dead &&
+			       ((_execTransaction != 0 && _execDarling) || _pendingReplacement || _replacementInProgress) &&
+			       !stopWaiting) {
+				dtape_semaphore_t* sem = dtape_semaphore_create(kernelTask, 0);
+				if (!sem) {
+					break;
+				}
+				_execWaiters.push_back(sem);
+				lock.unlock();
+				auto waitRes = dtape_semaphore_down_timeout_ms(sem, 5000);
+				lock.lock();
+				auto it = std::find(_execWaiters.begin(), _execWaiters.end(), sem);
+				if (it != _execWaiters.end()) {
+					_execWaiters.erase(it);
+				}
+				lock.unlock();
+				dtape_semaphore_destroy(sem);
+				lock.lock();
+				if (waitRes != dtape_semaphore_wait_result_ok) {
+					stopWaiting = true;
+				}
+			}
+		}
+	}
+	if (_dead || !_dtapeTask) {
+		return nullptr;
+	}
+	if (retain) {
+		dtape_task_retain(_dtapeTask);
+	}
+	return _dtapeTask;
+}
 
 void DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {
 	std::unique_lock lock(_rwlock);
@@ -1577,6 +1646,7 @@ void DarlingServer::Process::notifyDead() {
 			self->_clearWatchTransactions();
    dtape_watchports_release(self->_pendingSpawnWatches);
    self->_pendingSpawnWatches = nullptr;
+			self->_wakeExecWaitersLocked();
 			task = self->_dtapeTask;
 			self->_dtapeForkWaitSemaphore = nullptr;
 			self->_dtapeTask = nullptr;

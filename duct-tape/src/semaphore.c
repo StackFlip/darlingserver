@@ -62,8 +62,7 @@ void dtape_semaphore_up(dtape_semaphore_t* semaphore) {
 	}
 };
 
-dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore) {
-	kern_return_t kr = semaphore_wait(semaphore->xnu_semaphore);
+static dtape_semaphore_wait_result_t _dtape_semaphore_map_wait_result(kern_return_t kr) {
 	switch (kr) {
 		case KERN_SUCCESS:
 			return dtape_semaphore_wait_result_ok;
@@ -76,12 +75,27 @@ dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore)
 			// dtape_semaphore_down_simple().
 			return dtape_semaphore_wait_result_terminated;
 		case KERN_OPERATION_TIMED_OUT:
-			// No internal waiter arms a deadline today; if one ever does, the
-			// timeout is reported instead of being masked as an error.
+			// No internal waiter arms a deadline in dtape_semaphore_down;
+			// dtape_semaphore_down_timeout_ms reports timeouts truthfully here.
 			return dtape_semaphore_wait_result_timed_out;
 		default:
 			return dtape_semaphore_wait_result_error;
 	}
+};
+
+dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore) {
+	return _dtape_semaphore_map_wait_result(semaphore_wait(semaphore->xnu_semaphore));
+};
+
+dtape_semaphore_wait_result_t dtape_semaphore_down_timeout_ms(dtape_semaphore_t* semaphore, uint32_t timeout_ms) {
+	if (timeout_ms == 0) {
+		return dtape_semaphore_wait_result_timed_out;
+	}
+	mach_timespec_t wait_time = {
+		.tv_sec = timeout_ms / 1000u,
+		.tv_nsec = (clock_res_t)((timeout_ms % 1000u) * 1000000u),
+	};
+	return _dtape_semaphore_map_wait_result(semaphore_timedwait(semaphore->xnu_semaphore, wait_time));
 };
 
 bool dtape_semaphore_down_simple(dtape_semaphore_t* semaphore) {

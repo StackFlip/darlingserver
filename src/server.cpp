@@ -276,10 +276,7 @@ struct DTapeHooks {
 			return nullptr;
 		}
 		auto process = *maybeProcess;
-		if (retain) {
-			dtape_task_retain(process->_dtapeTask);
-		}
-		return process->_dtapeTask;
+		return process->lookupTask(retain, true);
 	};
 
 	static dtape_task_t* dtape_hook_task_lookup_eternal(dtape_eternal_id_t eid, bool retain) {
@@ -289,10 +286,7 @@ struct DTapeHooks {
 			return nullptr;
 		}
 		auto process = *maybeProcess;
-		if (retain) {
-			dtape_task_retain(process->_dtapeTask);
-		}
-		return process->_dtapeTask;
+		return process->lookupTask(retain, false);
 	};
 
 	static void dtape_hook_task_get_memory_info(void* task_context, dtape_memory_info_t* memory_info) {
