@@ -33,6 +33,7 @@
 #include <string_view>
 #include <cstdio>
 #include <algorithm>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <fcntl.h>
@@ -581,9 +582,11 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
 int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, int32_t pid,
         uint32_t operation, uint64_t output, uint64_t usersize, uint64_t audit, bool withAudit) {
     auto perform = [&]() -> int {
-    processLog.info() << "XSIM_CSOPS_REQUEST caller=" << (caller ? caller->id() : -1)
-        << " target=" << pid << " op=" << operation << " output=" << output << " usersize=" << usersize
-        << " audit=" << audit << " with_audit=" << withAudit << processLog.endLog;
+    if (processLog.isEnabled(Log::Type::Info)) {
+        processLog.info() << "XSIM_CSOPS_REQUEST caller=" << (caller ? caller->id() : -1)
+            << " target=" << pid << " op=" << operation << " output=" << output << " usersize=" << usersize
+            << " audit=" << audit << " with_audit=" << withAudit << processLog.endLog;
+    }
     (void)usersize; // XNU STATUS copies exactly four bytes, independent of this size.
 #ifdef XSIM_ENTITLEMENT_SIM_SECTION_POLICY
     constexpr bool simSectionPolicy = true;
@@ -612,12 +615,35 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
     auto target = *found;
     // Catalog publication holds both lifecycle locks via deadlock-safe lock(),
     // and the state lock through copyout. Known retirement cannot race a reply.
-    {
-        std::unique_lock targetLock(target->_rwlock,std::defer_lock);
-        std::unique_lock callerLock(caller->_rwlock,std::defer_lock);
-        if(target==caller) targetLock.lock(); else std::lock(targetLock,callerLock);
-        if(!caller->_dead && caller->_execTransaction) caller->_resolveExecLocked();
-        if(target!=caller && !target->_dead && target->_execTransaction) target->_resolveExecLocked();
+    // Acquire shared lifecycle locks when no exec transaction needs resolution
+    // and operation != 1 so concurrent commitMainImage/csops_status calls do not serialize.
+    auto withPairLifecycleLocks = [&](auto&& body) -> std::optional<int> {
+        if (operation != 1) {
+            std::shared_lock targetShared(target->_rwlock, std::defer_lock);
+            std::shared_lock callerShared(caller->_rwlock, std::defer_lock);
+            if (target == caller) {
+                targetShared.lock();
+            } else {
+                std::lock(targetShared, callerShared);
+            }
+            const bool needExecResolve = (!caller->_dead && caller->_execTransaction) ||
+                (target != caller && !target->_dead && target->_execTransaction);
+            if (!needExecResolve) {
+                return body();
+            }
+        }
+        std::unique_lock targetUnique(target->_rwlock, std::defer_lock);
+        std::unique_lock callerUnique(caller->_rwlock, std::defer_lock);
+        if (target == caller) {
+            targetUnique.lock();
+        } else {
+            std::lock(targetUnique, callerUnique);
+        }
+        if (!caller->_dead && caller->_execTransaction) caller->_resolveExecLocked();
+        if (target != caller && !target->_dead && target->_execTransaction) target->_resolveExecLocked();
+        return body();
+    };
+    if (const auto res = withPairLifecycleLocks([&]() -> std::optional<int> {
         std::lock_guard signingLock(target->_catalogMain.mutex());
         auto current=target->_startupIdentityLocked();
         if(target->_catalogMain.publish(current) && !target->_signedLsdMain.valid() &&
@@ -669,13 +695,11 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                 <<" result="<<-result<<" bytes="<<bytes.size()<<" image="<<r->image<<" identity="<<r->identifier<<processLog.endLog;
             return -result;
         }
+        return std::nullopt;
+    })) {
+        return *res;
     }
-    {
-        std::unique_lock targetLock(target->_rwlock,std::defer_lock);
-        std::unique_lock callerLock(caller->_rwlock,std::defer_lock);
-        if(target==caller) targetLock.lock(); else std::lock(targetLock,callerLock);
-        if(!caller->_dead && caller->_execTransaction) caller->_resolveExecLocked();
-        if(target!=caller && !target->_dead && target->_execTransaction) target->_resolveExecLocked();
+    if (const auto res = withPairLifecycleLocks([&]() -> std::optional<int> {
         std::lock_guard adhocLock(target->_adhocMain.mutex());
         auto current=target->_startupIdentityLocked();
         const Xsim::AdhocRecord* adhoc = target->_adhocMain.current(current);
@@ -715,6 +739,9 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
                 <<" result="<<-result<<" bytes="<<bytes.size()<<" source="<<entSource<<" identity="<<adhoc->identifier<<processLog.endLog;
             return -result;
         }
+        return std::nullopt;
+    })) {
+        return *res;
     }
     Xsim::StartupIdentity callerIdentity{};
     uint32_t token[8]{};
@@ -724,8 +751,10 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         if (caller->_execTransaction) caller->_resolveExecLocked();
         callerIdentity = caller->_startupIdentityLocked();
         int currentError = caller->_startupBinding.validateCurrent(callerIdentity, startupLoader);
-        processLog.info() << "XSIM_CSOPS_CALLER pid=" << caller->id() << " bound=" << caller->_startupBinding.bound()
-            << " current_error=" << currentError << " bind_stage=" << caller->_startupBinding.stage() << processLog.endLog;
+        if (processLog.isEnabled(Log::Type::Info)) {
+            processLog.info() << "XSIM_CSOPS_CALLER pid=" << caller->id() << " bound=" << caller->_startupBinding.bound()
+                << " current_error=" << currentError << " bind_stage=" << caller->_startupBinding.stage() << processLog.endLog;
+        }
         if (caller->_replacementInProgress || caller->_execTransaction || caller->_pendingReplacement || currentError) {
             if (operation == 11) processLog.warning() << "XSIM_CSOPS_BINDING_REFUSAL caller=" << caller->id()
                 << " target_nspid=" << pid << " current_error=" << currentError

@@ -5,6 +5,7 @@
 #include "lsd_load_validity.hpp"
 #include "proc_platform.hpp"
 #include "startup_binding.hpp"
+#include <openssl/evp.h>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -61,25 +62,23 @@ inline void writeCatalogBe32(unsigned char* p, uint32_t v) {
     p[2] = static_cast<unsigned char>((v >> 8) & 0xffU);
     p[3] = static_cast<unsigned char>(v & 0xffU);
 }
-inline std::string catalogSha256Hex(const uint8_t* data, size_t size) {
-    LoaderHash::sha256 state;
-    LoaderHash::sha256_init(&state);
-    size_t at = 0;
-    while (at < size) {
-        unsigned chunk = static_cast<unsigned>(std::min<size_t>(65536, size - at));
-        LoaderHash::sha256_update(&state, data + at, chunk);
-        at += chunk;
+inline std::string catalogSha256HexWithCtx(EVP_MD_CTX* ctx, const uint8_t* data, size_t size) {
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1 ||
+            (size > 0 && EVP_DigestUpdate(ctx, data, size) != 1)) {
+        return {};
     }
     uint8_t digest[32];
-    LoaderHash::sha256_finish(&state, digest);
-    static const char hex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (uint8_t byte : digest) {
-        out += hex[byte >> 4];
-        out += hex[byte & 15];
+    unsigned int digestLen = 0;
+    if (EVP_DigestFinal_ex(ctx, digest, &digestLen) != 1 || digestLen != sizeof(digest)) {
+        return {};
     }
+    std::string out;
+    formatSha256Hex(digest, out);
     return out;
+}
+inline std::string catalogSha256Hex(const uint8_t* data, size_t size) {
+    EvpMdCtx ctx;
+    return catalogSha256HexWithCtx(ctx.ptr, data, size);
 }
 inline constexpr uint32_t kEmptySlot5Len = 189;
 inline constexpr const char* kEmptySlot5Sha = "eda0e349a903d27ba3b4d17ddb7364e137bc8292a2457384a8dfa9a663f78802";
@@ -239,7 +238,8 @@ public:
             before.st_mtim.tv_sec==after.st_mtim.tv_sec && before.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
             before.st_ctim.tv_sec==after.st_ctim.tv_sec && before.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
         ::close(fd); if(!good) return;
-        if(catalogSha256Hex(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size())!=resolvedCatalogSha) return;
+        EvpMdCtx spanCtx;
+        if(catalogSha256HexWithCtx(spanCtx.ptr, reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size())!=resolvedCatalogSha) return;
         size_t cursor = 0;
         std::string line;
         std::vector<std::string> f;
@@ -263,7 +263,7 @@ public:
         if (entGood) entGood = !joinRead(efd, pack.data(), pack.size(), 0);
         ::close(efd);
         if (!entGood) return;
-        if (catalogSha256Hex(pack.data(), pack.size()) != resolvedEntSha) return;
+        if (catalogSha256HexWithCtx(spanCtx.ptr, pack.data(), pack.size()) != resolvedEntSha) return;
 
         auto parseSpan = [&](const std::string& offStr, const std::string& lenStr,
                              const std::string& shaStr, BlobSpan& out) -> bool {
@@ -284,7 +284,7 @@ public:
             }
             if (!catalogHex(shaStr, 64)) return false;
             if (off > pack.size() || len > pack.size() - off) return false;
-            if (catalogSha256Hex(pack.data() + off, len) != shaStr) return false;
+            if (catalogSha256HexWithCtx(spanCtx.ptr, pack.data() + off, len) != shaStr) return false;
             out = BlobSpan{off, len, shaStr};
             return true;
         };

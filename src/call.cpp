@@ -625,6 +625,82 @@ long xsim_linux_pread_cb(void* ctx, void* buf, int length, int64_t offset) {
 	return static_cast<long>(length - remaining);
 }
 
+template<typename Job, typename RunFn, typename CleanupFn>
+class BoundedWorkerPool {
+public:
+	BoundedWorkerPool(size_t workerCount, const char* threadName, RunFn runFn, CleanupFn cleanupFn)
+		: _runFn(std::move(runFn)), _cleanupFn(std::move(cleanupFn)) {
+		_workers.reserve(workerCount);
+		for (size_t i = 0; i < workerCount; ++i) {
+			_workers.emplace_back([this, threadName]() { workerLoop(threadName); });
+		}
+	}
+
+	~BoundedWorkerPool() {
+		{
+			std::lock_guard<std::mutex> lock(_mu);
+			_stopping = true;
+		}
+		_cv.notify_all();
+		for (auto& w : _workers) {
+			if (w.joinable()) {
+				w.join();
+			}
+		}
+		std::lock_guard<std::mutex> lock(_mu);
+		while (!_queue.empty()) {
+			_cleanupFn(_queue.front());
+			_queue.pop_front();
+		}
+	}
+
+	void enqueue(Job&& job) {
+		{
+			std::lock_guard<std::mutex> lock(_mu);
+			if (_stopping) {
+				_cleanupFn(job);
+				return;
+			}
+			_queue.push_back(std::move(job));
+		}
+		_cv.notify_one();
+	}
+
+private:
+	void workerLoop(const char* threadName) {
+		::pthread_setname_np(::pthread_self(), threadName);
+		for (;;) {
+			Job job;
+			{
+				std::unique_lock<std::mutex> lock(_mu);
+				_cv.wait(lock, [this]() { return _stopping || !_queue.empty(); });
+				if (_stopping && _queue.empty()) {
+					return;
+				}
+				job = std::move(_queue.front());
+				_queue.pop_front();
+			}
+			_runFn(std::move(job));
+		}
+	}
+
+	RunFn _runFn;
+	CleanupFn _cleanupFn;
+	std::mutex _mu;
+	std::condition_variable _cv;
+	std::deque<Job> _queue;
+	std::vector<std::thread> _workers;
+	bool _stopping = false;
+};
+
+struct AddFileSigsJob {
+	int fd = -1;
+	DarlingServer::Address replyAddr;
+	xsim_addfilesigs_req_t req{};
+	bool hasStat = false;
+	struct stat st{};
+};
+
 void sendAddFileSigsReply(const DarlingServer::Address& replyAddr, int32_t code, int64_t outFileStart) {
 	DarlingServer::Message reply(sizeof(xsim_addfilesigs_reply_t), 0);
 	reply.setAddress(replyAddr);
@@ -635,6 +711,53 @@ void sendAddFileSigsReply(const DarlingServer::Address& replyAddr, int32_t code,
 	};
 	std::memcpy(reply.data().data(), &payload, sizeof(payload));
 	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+}
+
+auto& getAddFileSigsPool() {
+	static BoundedWorkerPool<AddFileSigsJob, void(*)(AddFileSigsJob&&), void(*)(AddFileSigsJob&)> pool(
+		4,
+		"xsim-filesig",
+		[](AddFileSigsJob&& job) {
+			struct xsim_file_signature sig{
+				job.req.file_start,
+				static_cast<uintptr_t>(job.req.blob_start),
+				static_cast<size_t>(job.req.blob_size),
+			};
+			struct xsim_signature_info info{};
+			long rc = xsim_validate_file_signature(xsim_linux_pread_cb, &job.fd, &sig, &info);
+			if (job.req.cmd == XSIM_F_ADDFILESIGS_RETURN && rc == 0 && job.hasStat && S_ISREG(job.st.st_mode)) {
+				FileSigCacheKey key = makeFileSigKey(job.st, job.req);
+				std::lock_guard<std::mutex> lock(g_fileSigCacheMutex);
+				if (g_fileSigCache.size() >= XSIM_FILESIG_CACHE_MAX && g_fileSigCache.find(key) == g_fileSigCache.end()) {
+					auto oldest = g_fileSigCache.begin();
+					for (auto it = std::next(oldest); it != g_fileSigCache.end(); ++it) {
+						if (it->second.last_used < oldest->second.last_used) {
+							oldest = it;
+						}
+					}
+					g_fileSigCache.erase(oldest);
+				}
+				g_fileSigCache[key] = FileSigCacheEntry{
+					0,
+					static_cast<int64_t>(info.end_offset),
+					++g_fileSigCacheSeq,
+				};
+			}
+			::close(job.fd);
+			if (callLog.isEnabled(DarlingServer::Log::Type::Debug)) {
+				callLog.debug() << "XSIM_ADDFILESIGS hit=0 cmd=" << job.req.cmd << " rc=" << rc
+				                << " blob_size=" << job.req.blob_size << callLog.endLog;
+			}
+			sendAddFileSigsReply(job.replyAddr, static_cast<int32_t>(rc),
+			                     rc == 0 ? static_cast<int64_t>(info.end_offset) : 0);
+		},
+		[](AddFileSigsJob& job) {
+			if (job.fd >= 0) {
+				::close(job.fd);
+				job.fd = -1;
+			}
+		});
+	return pool;
 }
 
 void handleAddFileSigsCall(DarlingServer::Message&& requestMessage) {
@@ -676,40 +799,13 @@ void handleAddFileSigsCall(DarlingServer::Message&& requestMessage) {
 		}
 	}
 
-	std::thread([fd, replyAddr, req, hasStat, st]() {
-		struct xsim_file_signature sig{
-			req.file_start,
-			static_cast<uintptr_t>(req.blob_start),
-			static_cast<size_t>(req.blob_size),
-		};
-		struct xsim_signature_info info{};
-		long rc = xsim_validate_file_signature(xsim_linux_pread_cb, const_cast<int*>(&fd), &sig, &info);
-		if (req.cmd == XSIM_F_ADDFILESIGS_RETURN && rc == 0 && hasStat && S_ISREG(st.st_mode)) {
-			FileSigCacheKey key = makeFileSigKey(st, req);
-			std::lock_guard<std::mutex> lock(g_fileSigCacheMutex);
-			if (g_fileSigCache.size() >= XSIM_FILESIG_CACHE_MAX && g_fileSigCache.find(key) == g_fileSigCache.end()) {
-				auto oldest = g_fileSigCache.begin();
-				for (auto it = std::next(oldest); it != g_fileSigCache.end(); ++it) {
-					if (it->second.last_used < oldest->second.last_used) {
-						oldest = it;
-					}
-				}
-				g_fileSigCache.erase(oldest);
-			}
-			g_fileSigCache[key] = FileSigCacheEntry{
-				0,
-				static_cast<int64_t>(info.end_offset),
-				++g_fileSigCacheSeq,
-			};
-		}
-		::close(fd);
-		if (callLog.isEnabled(DarlingServer::Log::Type::Debug)) {
-			callLog.debug() << "XSIM_ADDFILESIGS hit=0 cmd=" << req.cmd << " rc=" << rc
-			                << " blob_size=" << req.blob_size << callLog.endLog;
-		}
-		sendAddFileSigsReply(replyAddr, static_cast<int32_t>(rc),
-		                     rc == 0 ? static_cast<int64_t>(info.end_offset) : 0);
-	}).detach();
+	AddFileSigsJob job;
+	job.fd = fd;
+	job.replyAddr = replyAddr;
+	job.req = req;
+	job.hasStat = hasStat;
+	job.st = st;
+	getAddFileSigsPool().enqueue(std::move(job));
 }
 
 struct xsim_proc_verify_id_req_t {
@@ -1128,68 +1224,70 @@ void sendMainImageCommitReply(
 	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
 }
 
-class MainImageCommitPool {
-public:
-	static constexpr size_t kMinWorkers = 4;
-	static constexpr size_t kMaxWorkers = 8;
+struct CsopsStatusJob {
+	std::shared_ptr<DarlingServer::Process> caller;
+	std::shared_ptr<DarlingServer::Thread> thread;
+	DarlingServer::Address replyAddr;
+	bool requestShapeValid = false;
+	int32_t headerPid = 0;
+	int32_t pid = 0;
+	uint32_t operation = 0;
+	uint64_t output = 0;
+	uint64_t usersize = 0;
+	uint64_t audit = 0;
+	bool withAudit = false;
+	int32_t linuxPid = 0;
+	int32_t darwinPid = 0;
+};
 
-	MainImageCommitPool() {
-		const size_t hw = static_cast<size_t>(std::thread::hardware_concurrency());
-		const size_t workers = std::min(std::max(kMinWorkers, hw), kMaxWorkers);
-		_workers.reserve(workers);
-		for (size_t i = 0; i < workers; ++i) {
-			_workers.emplace_back([this]() { workerLoop(); });
-		}
-	}
+void sendCsopsStatusReply(const DarlingServer::Address& replyAddr, int32_t code) {
+	DarlingServer::Message reply(sizeof(dserver_rpc_reply_csops_status_t), 0);
+	reply.setAddress(replyAddr);
+	auto* replyStruct = reinterpret_cast<dserver_rpc_reply_csops_status_t*>(reply.data().data());
+	replyStruct->header.number = dserver_callnum_csops_status;
+	replyStruct->header.code = code;
+	SavedReplyCapture::recordUnowned(reply);
+	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+}
 
-	~MainImageCommitPool() {
-		{
-			std::lock_guard<std::mutex> lock(_mu);
-			_stopping = true;
-		}
-		_cv.notify_all();
-		for (auto& w : _workers) {
-			if (w.joinable()) {
-				w.join();
+auto& getCsopsStatusPool() {
+	static BoundedWorkerPool<CsopsStatusJob, void(*)(CsopsStatusJob&&), void(*)(CsopsStatusJob&)> pool(
+		4,
+		"xsim-csops",
+		[](CsopsStatusJob&& job) {
+			const bool statsOn = DarlingServer::Call::callStatsEnabled();
+			const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+			int code = -3;
+			if (!job.requestShapeValid) {
+				code = -22;
+			} else if (job.caller && job.thread && job.thread->process() == job.caller &&
+					job.headerPid == job.caller->nsid()) {
+				code = DarlingServer::Process::codeSigningStatus(
+					job.caller, job.pid, job.operation, job.output, job.usersize, job.audit, job.withAudit);
 			}
-		}
-		std::lock_guard<std::mutex> lock(_mu);
-		while (!_queue.empty()) {
-			if (_queue.front().imageFd >= 0) {
-				::close(_queue.front().imageFd);
+			sendCsopsStatusReply(job.replyAddr, code);
+			if (statsOn) {
+				DarlingServer::Call::recordCallExecStats(
+					dserver_callnum_csops_status,
+					xsimCallStatNowNs() - t0,
+					/*isInline=*/true,
+					/*isKernel=*/false,
+					/*isResume=*/false,
+					job.linuxPid,
+					job.darwinPid);
 			}
-			_queue.pop_front();
-		}
-	}
+		},
+		[](CsopsStatusJob&) {});
+	return pool;
+}
 
-	void enqueue(MainImageCommitJob&& job) {
-		{
-			std::lock_guard<std::mutex> lock(_mu);
-			if (_stopping) {
-				if (job.imageFd >= 0) {
-					::close(job.imageFd);
-				}
-				return;
-			}
-			_queue.push_back(std::move(job));
-		}
-		_cv.notify_one();
-	}
-
-private:
-	void workerLoop() {
-		::pthread_setname_np(::pthread_self(), "xsim-main-img");
-		for (;;) {
-			MainImageCommitJob job;
-			{
-				std::unique_lock<std::mutex> lock(_mu);
-				_cv.wait(lock, [this]() { return _stopping || !_queue.empty(); });
-				if (_stopping && _queue.empty()) {
-					return;
-				}
-				job = std::move(_queue.front());
-				_queue.pop_front();
-			}
+auto& getMainImageCommitPool() {
+	static const size_t workers = std::min<size_t>(
+		std::max<size_t>(4, static_cast<size_t>(std::thread::hardware_concurrency())), 8);
+	static BoundedWorkerPool<MainImageCommitJob, void(*)(MainImageCommitJob&&), void(*)(MainImageCommitJob&)> pool(
+		workers,
+		"xsim-main-img",
+		[](MainImageCommitJob&& job) {
 			const bool statsOn = DarlingServer::Call::callStatsEnabled();
 			const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
 			uint64_t epoch = 0;
@@ -1222,18 +1320,13 @@ private:
 					job.linuxPid,
 					job.darwinPid);
 			}
-		}
-	}
-
-	std::mutex _mu;
-	std::condition_variable _cv;
-	std::deque<MainImageCommitJob> _queue;
-	std::vector<std::thread> _workers;
-	bool _stopping = false;
-};
-
-MainImageCommitPool& getMainImageCommitPool() {
-	static MainImageCommitPool pool;
+		},
+		[](MainImageCommitJob& job) {
+			if (job.imageFd >= 0) {
+				::close(job.imageFd);
+				job.imageFd = -1;
+			}
+		});
 	return pool;
 }
 
@@ -1569,6 +1662,32 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		job.linuxPid = job.process->id();
 		job.darwinPid = job.process->nsid();
 		getMainImageCommitPool().enqueue(std::move(job));
+		return nullptr;
+	}
+
+	if (header->number == dserver_callnum_csops_status) {
+		const size_t msgSize = requestMessage.data().size();
+		const bool requestShapeValid =
+			(msgSize == sizeof(dserver_rpc_call_csops_status_t)) &&
+			(requestMessage.descriptorCount() == 0);
+		CsopsStatusJob job;
+		job.caller = std::move(process);
+		job.thread = std::move(thread);
+		job.replyAddr = requestMessage.address();
+		job.requestShapeValid = requestShapeValid;
+		job.headerPid = header->pid;
+		job.linuxPid = job.caller ? job.caller->id() : requestMessage.pid();
+		job.darwinPid = job.caller ? job.caller->nsid() : header->pid;
+		if (msgSize >= sizeof(dserver_rpc_call_csops_status_t)) {
+			const auto* callStruct = reinterpret_cast<const dserver_rpc_call_csops_status_t*>(header);
+			job.pid = callStruct->body.pid;
+			job.operation = callStruct->body.operation;
+			job.output = callStruct->body.output;
+			job.usersize = callStruct->body.usersize;
+			job.audit = callStruct->body.audit;
+			job.withAudit = callStruct->body.with_audit;
+		}
+		getCsopsStatusPool().enqueue(std::move(job));
 		return nullptr;
 	}
 
