@@ -342,7 +342,8 @@ void DarlingServer::Call::Sandbox::processCall() {
        op=="process-info-rusage" || op=="distributed-notification-post" ||
        op=="iokit-open*" || op=="iokit-open-user-client" || op=="iokit-get-properties" ||
        op=="network-outbound" || op=="network-inbound" || op=="sysctl-read" ||
-       op=="syscall-unix" || op=="dynamic-code-generation" || op=="mach-register")
+       op=="syscall-unix" || op=="dynamic-code-generation" || op=="mach-register" ||
+       op=="lsopen")
      return true;
     return false;
    };
