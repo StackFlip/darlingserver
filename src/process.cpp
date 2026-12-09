@@ -29,9 +29,19 @@
 
 #include <fstream>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 #include <cstdio>
 #include <algorithm>
+#include <thread>
+#include <vector>
+#include <fcntl.h>
+#include "../xsim/procmap_query.hpp"
+#include "../xsim/region_backing.hpp"
+
+extern "C" int xsim_dserver_mig_stats_enabled(void);
+extern "C" uint64_t xsim_dserver_mono_ns(void);
+extern "C" void xsim_dserver_record_phase_stat(int32_t kind, uint64_t ns);
 
 #include <sys/mman.h>
 
@@ -124,6 +134,13 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
 };
 
 DarlingServer::Process::~Process() {
+	clearRegisteredBackings();
+	clearNamedMappings();
+	{
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		_mapsFd.reset();
+		_linuxPidFd.reset();
+	}
 	processLog.info() << *this << ": process being destroyed" << processLog.endLog;
 };
 
@@ -396,7 +413,11 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         uintptr_t header, uint64_t& epoch, uint32_t& auditPid, uint32_t& auditVersion) {
     Xsim::OwnedDescriptor owned(fd);
     epoch = 0; auditPid = 0; auditVersion = 0;
-    std::unique_lock lock(_rwlock);
+    // Warm SHA-256 and page cache before taking any Process lock so concurrent
+    // lookupTask()/readMemory()/verifyExtendedId() calls on tid 19 never stall.
+    Xsim::prewarmCatalogHash(fd, offset, size);
+    std::unique_lock<std::mutex> commitGuard(_startupCommitLock);
+    std::shared_lock lock(_rwlock);
     // A late mandatory commit after untracked same-loader exec cannot retain
     // historical classification. Dropping one's own policy is always safe.
     if (!_startupBinding.pending()) { _productionAppleMain = false; _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset(); }
@@ -414,21 +435,40 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
     else {
         // consume adopts immediately and owns this FD on every return path.
         owned.value = -1;
+        const bool profilePhases = xsim_dserver_mig_stats_enabled() != 0;
+        const uint64_t tConsume0 = profilePhases ? xsim_dserver_mono_ns() : 0;
         error = _startupBinding.consume(fd, _startupIdentityLocked(), startupLoader, offset, size, header,
             [&](int actualFD, pid_t actualPID, uint64_t actualOffset, uint64_t actualSize, uintptr_t actualHeader) {
+                const uint64_t tCat0 = profilePhases ? xsim_dserver_mono_ns() : 0;
                 _catalogMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked());
                 const auto* catalogRec = _catalogMain.current(_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation);
+                if (profilePhases) {
+                    xsim_dserver_record_phase_stat(1, xsim_dserver_mono_ns() - tCat0);
+                }
                 bool adhocValid = false;
                 if (!catalogRec) {
+                    const uint64_t tAd0 = profilePhases ? xsim_dserver_mono_ns() : 0;
                     adhocValid = _adhocMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked());
+                    if (profilePhases) {
+                        xsim_dserver_record_phase_stat(2, xsim_dserver_mono_ns() - tAd0);
+                    }
                 } else {
                     _adhocMain.reset();
                 }
                 processLog.debug() << "XSIM_CATALOG_BIND pid=" << actualPID << " nspid=" << _nspid
                     << " epoch=" << _startupEpoch << " valid=" << bool(catalogRec)
                     << " adhoc_valid=" << adhocValid << processLog.endLog;
-                joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
-                    Xsim::approvedStartupMain);
+                if (inputStatError == 0 &&
+                        static_cast<uint64_t>(inputStat.st_size) == Xsim::approvedStartupMain.fileSize &&
+                        actualOffset == Xsim::approvedStartupMain.offset &&
+                        actualSize == Xsim::approvedStartupMain.size) {
+                    const uint64_t tSt0 = profilePhases ? xsim_dserver_mono_ns() : 0;
+                    joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
+                        Xsim::approvedStartupMain);
+                    if (profilePhases) {
+                        xsim_dserver_record_phase_stat(3, xsim_dserver_mono_ns() - tSt0);
+                    }
+                }
 #ifdef XSIM_CATALOG_PUBLISH_ALL
                 if (catalogRec) {
                     if (catalogMatchesApproved(catalogRec, Xsim::approvedSpringBoardLoadMain, 90368,
@@ -504,6 +544,9 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
                 }
 #endif
             });
+        if (profilePhases) {
+            xsim_dserver_record_phase_stat(0, xsim_dserver_mono_ns() - tConsume0);
+        }
     }
     if (error) { _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); }
     uint32_t proposed = 0;
@@ -869,6 +912,10 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
     if (mainThread && _mainCheckinSeen) {
         _productionAppleMain = false;
         _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+        clearRegisteredBackings();
+        clearNamedMappings();
+        std::lock_guard<std::mutex> fdLock(_procFdLock);
+        _mapsFd.reset();
     }
     // This resolver runs before either replacement or fork notification. An EOF
     // is only a listener event, and an active old mm never proves target equality.
@@ -996,6 +1043,8 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
         _execFailureSeen = false;
         _replacementInProgress = false;
         _execCheckinBlocked = false;
+        std::lock_guard<std::mutex> fdLock(_procFdLock);
+        _mapsFd.reset();
     }
 	if (mainThread) {
 		_mainCheckinSeen = true;
@@ -1032,6 +1081,12 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 void DarlingServer::Process::_markExecReplacement() {
     if (_pendingReplacement) return;
     _pendingReplacement = true;
+    clearRegisteredBackings();
+    clearNamedMappings();
+    {
+        std::lock_guard<std::mutex> fdLock(_procFdLock);
+        _mapsFd.reset();
+    }
     processLog.debug() << *this << ": accepted witnessed exec transaction " << _execTransaction << processLog.endLog;
     _sandboxForks.clear();
     XsimTokens::Service::get().retire(_watchBirthSequence);
@@ -1151,6 +1206,20 @@ bool DarlingServer::Process::waitForChildAfterFork() {
 };
 
 dtape_task_t* DarlingServer::Process::lookupTask(bool retain, bool waitForExec) {
+	{
+		std::shared_lock sharedLock(_rwlock);
+		const bool needsWait = waitForExec && !_dead &&
+			((_execTransaction != 0 && _execDarling) || _pendingReplacement || _replacementInProgress);
+		if (!needsWait) {
+			if (_dead || !_dtapeTask) {
+				return nullptr;
+			}
+			if (retain) {
+				dtape_task_retain(_dtapeTask);
+			}
+			return _dtapeTask;
+		}
+	}
 	std::unique_lock lock(_rwlock);
 	if (waitForExec) {
 		auto curThread = Thread::currentThread();
@@ -1257,17 +1326,65 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
 	return info;
 };
 
-static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uintptr_t& endAddress, std::string_view* permsOut, uint64_t* mapOffsetOut, uint32_t* devMajorOut = nullptr, uint32_t* devMinorOut = nullptr, uint64_t* inodeOut = nullptr) {
-	const char* p = line.c_str();
-	char* endPtr = nullptr;
-
-	unsigned long long start = std::strtoull(p, &endPtr, 16);
-	if (endPtr == p || *endPtr != '-') {
+static bool parseMapsHex(const char*& p, const char* end, uint64_t& out) {
+	if (p >= end) {
 		return false;
 	}
-	p = endPtr + 1;
-	unsigned long long end = std::strtoull(p, &endPtr, 16);
-	if (endPtr == p) {
+	uint64_t val = 0;
+	size_t digits = 0;
+	while (p < end) {
+		unsigned char c = static_cast<unsigned char>(*p);
+		unsigned digit;
+		if (c >= '0' && c <= '9') {
+			digit = static_cast<unsigned>(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			digit = static_cast<unsigned>(c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			digit = static_cast<unsigned>(c - 'A' + 10);
+		} else {
+			break;
+		}
+		val = (val << 4) | digit;
+		++p;
+		++digits;
+	}
+	if (digits == 0) {
+		return false;
+	}
+	out = val;
+	return true;
+}
+
+static bool parseMapsDec(const char*& p, const char* end, uint64_t& out) {
+	if (p >= end) {
+		return false;
+	}
+	uint64_t val = 0;
+	size_t digits = 0;
+	while (p < end) {
+		unsigned char c = static_cast<unsigned char>(*p);
+		if (c < '0' || c > '9') {
+			break;
+		}
+		val = val * 10ULL + static_cast<uint64_t>(c - '0');
+		++p;
+		++digits;
+	}
+	if (digits == 0) {
+		return false;
+	}
+	out = val;
+	return true;
+}
+
+static bool parseMapsLineSlice(const char* p, const char* lineEnd, uintptr_t& startAddress, uintptr_t& endAddress, std::string_view* permsOut = nullptr, uint64_t* mapOffsetOut = nullptr, uint32_t* devMajorOut = nullptr, uint32_t* devMinorOut = nullptr, uint64_t* inodeOut = nullptr) {
+	uint64_t start = 0;
+	uint64_t end = 0;
+	if (!parseMapsHex(p, lineEnd, start) || p >= lineEnd || *p != '-') {
+		return false;
+	}
+	++p;
+	if (!parseMapsHex(p, lineEnd, end)) {
 		return false;
 	}
 
@@ -1278,16 +1395,15 @@ static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uint
 		return true;
 	}
 
-	p = endPtr;
-	if (*p != ' ' && *p != '\t') {
+	if (p >= lineEnd || (*p != ' ' && *p != '\t')) {
 		return false;
 	}
-	while (*p == ' ' || *p == '\t') {
+	while (p < lineEnd && (*p == ' ' || *p == '\t')) {
 		++p;
 	}
 
 	const char* permsStart = p;
-	while (*p == 'r' || *p == 'w' || *p == 'x' || *p == 'p' || *p == 's' || *p == '-') {
+	while (p < lineEnd && (*p == 'r' || *p == 'w' || *p == 'x' || *p == 'p' || *p == 's' || *p == '-')) {
 		++p;
 	}
 	if (p == permsStart) {
@@ -1297,51 +1413,49 @@ static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uint
 		*permsOut = std::string_view(permsStart, static_cast<size_t>(p - permsStart));
 	}
 
-	if (*p != ' ' && *p != '\t') {
+	if (p >= lineEnd || (*p != ' ' && *p != '\t')) {
 		return false;
 	}
-	while (*p == ' ' || *p == '\t') {
+	while (p < lineEnd && (*p == ' ' || *p == '\t')) {
 		++p;
 	}
 
-	unsigned long long offset = std::strtoull(p, &endPtr, 16);
-	if (endPtr == p) {
+	uint64_t offset = 0;
+	if (!parseMapsHex(p, lineEnd, offset)) {
 		return false;
 	}
 	if (mapOffsetOut) {
-		*mapOffsetOut = static_cast<uint64_t>(offset);
+		*mapOffsetOut = offset;
 	}
 
 	if (!devMajorOut && !devMinorOut && !inodeOut) {
 		return true;
 	}
 
-	p = endPtr;
-	if (*p != ' ' && *p != '\t') {
+	if (p >= lineEnd || (*p != ' ' && *p != '\t')) {
 		return false;
 	}
-	while (*p == ' ' || *p == '\t') {
+	while (p < lineEnd && (*p == ' ' || *p == '\t')) {
 		++p;
 	}
-	unsigned long long devMajor = std::strtoull(p, &endPtr, 16);
-	if (endPtr == p || *endPtr != ':') {
+	uint64_t devMajor = 0;
+	if (!parseMapsHex(p, lineEnd, devMajor) || p >= lineEnd || *p != ':') {
 		return false;
 	}
-	p = endPtr + 1;
-	unsigned long long devMinor = std::strtoull(p, &endPtr, 16);
-	if (endPtr == p) {
+	++p;
+	uint64_t devMinor = 0;
+	if (!parseMapsHex(p, lineEnd, devMinor)) {
 		return false;
 	}
 
-	p = endPtr;
-	if (*p != ' ' && *p != '\t') {
+	if (p >= lineEnd || (*p != ' ' && *p != '\t')) {
 		return false;
 	}
-	while (*p == ' ' || *p == '\t') {
+	while (p < lineEnd && (*p == ' ' || *p == '\t')) {
 		++p;
 	}
-	unsigned long long inode = std::strtoull(p, &endPtr, 10);
-	if (endPtr == p) {
+	uint64_t inode = 0;
+	if (!parseMapsDec(p, lineEnd, inode)) {
 		return false;
 	}
 
@@ -1352,10 +1466,473 @@ static bool parseMapsLine(const std::string& line, uintptr_t& startAddress, uint
 		*devMinorOut = static_cast<uint32_t>(devMinor);
 	}
 	if (inodeOut) {
-		*inodeOut = static_cast<uint64_t>(inode);
+		*inodeOut = inode;
 	}
 	return true;
 }
+
+template <class Callback>
+static void scanProcessMaps(pid_t pid, Callback&& callback) {
+	char path[64];
+	std::snprintf(path, sizeof(path), "/proc/%d/maps", static_cast<int>(pid));
+	int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return;
+	}
+	std::vector<char> buf(65536);
+	size_t used = 0;
+	bool stop = false;
+	for (;;) {
+		if (used == buf.size()) {
+			if (buf.size() >= 1024u * 1024u) {
+				break;
+			}
+			buf.resize(buf.size() * 2);
+		}
+		ssize_t n = ::read(fd, buf.data() + used, buf.size() - used);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			break;
+		}
+		const size_t avail = used + static_cast<size_t>(n);
+		const char* cur = buf.data();
+		const char* limit = buf.data() + avail;
+		while (cur < limit) {
+			const void* nlPtr = std::memchr(cur, '\n', static_cast<size_t>(limit - cur));
+			if (!nlPtr && n > 0) {
+				break;
+			}
+			const char* lineEnd = nlPtr ? static_cast<const char*>(nlPtr) : limit;
+			if (!callback(cur, lineEnd)) {
+				stop = true;
+				break;
+			}
+			cur = nlPtr ? (lineEnd + 1) : limit;
+		}
+		if (stop || n == 0) {
+			break;
+		}
+		used = static_cast<size_t>(limit - cur);
+		if (used > 0 && cur != buf.data()) {
+			std::memmove(buf.data(), cur, used);
+		}
+	}
+	::close(fd);
+}
+
+std::shared_ptr<DarlingServer::FD> DarlingServer::Process::cachedProcMapsFd() const {
+	if (_pid <= 0 || isDead()) {
+		return nullptr;
+	}
+	{
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		if (_mapsFd) {
+			return _mapsFd;
+		}
+	}
+	int fd = Xsim::openProcMapsFd(_pid);
+	if (fd < 0) {
+		return nullptr;
+	}
+	auto holder = std::make_shared<FD>(fd);
+	if (isDead()) {
+		return nullptr;
+	}
+	std::shared_ptr<FD> result;
+	{
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		if (!_mapsFd) {
+			_mapsFd = holder;
+		}
+		result = _mapsFd;
+	}
+	if (isDead()) {
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		_mapsFd.reset();
+		return nullptr;
+	}
+	return result;
+};
+
+void DarlingServer::Process::invalidateProcMapsFd(const std::shared_ptr<FD>& stale) const {
+	std::lock_guard<std::mutex> fdLock(_procFdLock);
+	if (_mapsFd == stale) {
+		_mapsFd.reset();
+	}
+};
+
+std::shared_ptr<DarlingServer::FD> DarlingServer::Process::cachedLinuxPidFd() const {
+	if (_pid <= 0 || isDead()) {
+		return nullptr;
+	}
+	{
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		if (_linuxPidFd) {
+			return _linuxPidFd;
+		}
+	}
+	int fd = static_cast<int>(::syscall(SYS_pidfd_open, _pid, 0U));
+	if (fd < 0) {
+		return nullptr;
+	}
+	auto holder = std::make_shared<FD>(fd);
+	if (isDead()) {
+		return nullptr;
+	}
+	std::shared_ptr<FD> result;
+	{
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		if (!_linuxPidFd) {
+			_linuxPidFd = holder;
+		}
+		result = _linuxPidFd;
+	}
+	if (isDead()) {
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		_linuxPidFd.reset();
+		return nullptr;
+	}
+	return result;
+};
+
+int DarlingServer::Process::registerBackingFd(uintptr_t address, uint64_t size, int fd) {
+	struct LocalFdGuard {
+		int fd;
+		~LocalFdGuard() {
+			if (fd >= 0) {
+				::close(fd);
+			}
+		}
+		int release() {
+			int out = fd;
+			fd = -1;
+			return out;
+		}
+	} owned{fd};
+
+	(void)size;
+	if (owned.fd < 0 || address == 0 || (address & 4095ULL) != 0) {
+		return -EINVAL;
+	}
+	if (isDead() || _pid <= 0) {
+		return -ESRCH;
+	}
+	int fl = ::fcntl(owned.fd, F_GETFL);
+	if (fl < 0) {
+		return -EBADF;
+	}
+	int acc = fl & O_ACCMODE;
+	if (acc == O_WRONLY) {
+		return -EINVAL;
+	}
+	const bool fdWritable = (acc == O_RDWR);
+
+	Xsim::xsim_procmap_query q{};
+	auto qres = Xsim::ProcmapQueryResult::Unsupported;
+	if (Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+		if (auto mapsFd = cachedProcMapsFd()) {
+			qres = Xsim::procmapQueryFd(mapsFd->fd(), static_cast<uint64_t>(address), 0, q);
+			if (qres == Xsim::ProcmapQueryResult::Unsupported &&
+					Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+				invalidateProcMapsFd(mapsFd);
+				qres = Xsim::procmapQueryPid(_pid, static_cast<uint64_t>(address), 0, q);
+			}
+		} else {
+			qres = Xsim::ProcmapQueryResult::NotFound;
+		}
+	}
+	if (qres == Xsim::ProcmapQueryResult::Unsupported) {
+		return -ENOSYS;
+	}
+	if (qres == Xsim::ProcmapQueryResult::NotFound) {
+		return -EFAULT;
+	}
+	if ((q.vma_flags & Xsim::kProcmapQueryVmaShared) == 0 || q.inode == 0) {
+		return -EINVAL;
+	}
+
+	struct stat st{};
+	if (::fstat(owned.fd, &st) != 0) {
+		return -EBADF;
+	}
+	Xsim::MapFileIdentity idCache{};
+	if (!Xsim::mapEntryMatchesFd(owned.fd, st, q.dev_major, q.dev_minor, q.inode, idCache)) {
+		return -EINVAL;
+	}
+	::fcntl(owned.fd, F_SETFD, FD_CLOEXEC);
+
+	auto fdObj = std::make_shared<FD>(owned.release());
+	std::shared_ptr<FD> oldFd;
+	bool needPrune = false;
+	const RegisteredBackingKey key{q.dev_major, q.dev_minor, q.inode};
+	{
+		std::lock_guard<std::mutex> lock(_backingCacheLock);
+		auto it = _registeredBackings.find(key);
+		if (it != _registeredBackings.end()) {
+			if (fdWritable && !it->second.writable) {
+				oldFd = std::move(it->second.fd);
+				it->second.fd = std::move(fdObj);
+				it->second.writable = true;
+			}
+		} else {
+			_registeredBackings.emplace(key, RegisteredBackingEntry{std::move(fdObj), fdWritable});
+			needPrune = (_registeredBackings.size() >= _registeredBackingsPruneWatermark);
+		}
+	}
+	oldFd.reset();
+	fdObj.reset();
+	if (isDead()) {
+		clearRegisteredBackings();
+		return -ESRCH;
+	}
+	if (needPrune && !_backingPruneInFlight.exchange(true, std::memory_order_acq_rel)) {
+		pruneRegisteredBackings();
+		_backingPruneInFlight.store(false, std::memory_order_release);
+	}
+	return 0;
+}
+
+void DarlingServer::Process::pruneRegisteredBackings() {
+	if (isDead() || _pid <= 0) {
+		return;
+	}
+	std::vector<Xsim::RegionVmaIdentity> keys;
+	{
+		std::lock_guard<std::mutex> lock(_backingCacheLock);
+		if (_registeredBackings.empty()) {
+			return;
+		}
+		keys.reserve(_registeredBackings.size());
+		for (const auto& [k, _] : _registeredBackings) {
+			keys.push_back(Xsim::RegionVmaIdentity{
+				k.devMajor,
+				k.devMinor,
+				static_cast<unsigned long long>(k.inode),
+				k.inode != 0,
+			});
+		}
+	}
+	std::unique_ptr<bool[]> keep(new bool[keys.size()]);
+	for (size_t i = 0; i < keys.size(); ++i) {
+		keep[i] = true;
+	}
+	auto mapsFd = cachedProcMapsFd();
+	Xsim::filterMappedSharedVmaInodes(_pid, keys.data(), keep.get(), keys.size(), mapsFd ? mapsFd->fd() : -1);
+
+	std::vector<std::shared_ptr<FD>> toDrop;
+	{
+		std::lock_guard<std::mutex> lock(_backingCacheLock);
+		for (size_t i = 0; i < keys.size(); ++i) {
+			if (!keep[i]) {
+				const RegisteredBackingKey k{keys[i].devMajor, keys[i].devMinor, static_cast<uint64_t>(keys[i].inode)};
+				auto it = _registeredBackings.find(k);
+				if (it != _registeredBackings.end()) {
+					toDrop.push_back(std::move(it->second.fd));
+					_registeredBackings.erase(it);
+				}
+			}
+		}
+		const size_t nextWm = _registeredBackings.size() + 128;
+		_registeredBackingsPruneWatermark = nextWm < 256 ? 256 : nextWm;
+	}
+}
+
+void DarlingServer::Process::cacheRegisteredBackingFd(uint32_t devMajor, uint32_t devMinor, uint64_t inode, int fd, bool writable) {
+	if (fd < 0) {
+		return;
+	}
+	if (inode == 0 || isDead()) {
+		::close(fd);
+		return;
+	}
+	auto fdObj = std::make_shared<FD>(fd);
+	std::shared_ptr<FD> oldFd;
+	bool triggerAsyncPrune = false;
+	const RegisteredBackingKey key{devMajor, devMinor, inode};
+	{
+		std::lock_guard<std::mutex> lock(_backingCacheLock);
+		auto it = _registeredBackings.find(key);
+		if (it != _registeredBackings.end()) {
+			if (writable && !it->second.writable) {
+				oldFd = std::move(it->second.fd);
+				it->second.fd = std::move(fdObj);
+				it->second.writable = true;
+			}
+		} else {
+			_registeredBackings.emplace(key, RegisteredBackingEntry{std::move(fdObj), writable});
+			if (_registeredBackings.size() >= _registeredBackingsPruneWatermark &&
+					!_backingPruneInFlight.exchange(true, std::memory_order_acq_rel)) {
+				triggerAsyncPrune = true;
+			}
+		}
+	}
+	oldFd.reset();
+	fdObj.reset();
+	if (isDead()) {
+		clearRegisteredBackings();
+		if (triggerAsyncPrune) {
+			_backingPruneInFlight.store(false, std::memory_order_release);
+		}
+		return;
+	}
+	if (triggerAsyncPrune) {
+		std::thread([self = shared_from_this()]() {
+			if (!self->isDead()) {
+				self->pruneRegisteredBackings();
+			}
+			self->_backingPruneInFlight.store(false, std::memory_order_release);
+		}).detach();
+	}
+}
+
+bool DarlingServer::Process::hasRegisteredBacking(uint32_t devMajor, uint32_t devMinor, uint64_t inode, bool writable) const {
+	if (inode == 0) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(_backingCacheLock);
+	const RegisteredBackingKey key{devMajor, devMinor, inode};
+	auto it = _registeredBackings.find(key);
+	if (it == _registeredBackings.end()) {
+		return false;
+	}
+	return !writable || it->second.writable;
+}
+
+int DarlingServer::Process::lookupRegisteredBackingFd(uint32_t devMajor, uint32_t devMinor, uint64_t inode, bool writable) const {
+	if (inode == 0) {
+		return -1;
+	}
+	std::shared_ptr<FD> holder;
+	bool entryWritable = false;
+	{
+		std::lock_guard<std::mutex> lock(_backingCacheLock);
+		const RegisteredBackingKey key{devMajor, devMinor, inode};
+		auto it = _registeredBackings.find(key);
+		if (it == _registeredBackings.end()) {
+			return -1;
+		}
+		if (writable && !it->second.writable) {
+			return -1;
+		}
+		holder = it->second.fd;
+		entryWritable = it->second.writable;
+	}
+	if (!holder || holder->fd() < 0) {
+		return -1;
+	}
+	if (!writable && entryWritable) {
+		return Xsim::reopenDescriptorReadonly(holder->fd());
+	}
+	return ::fcntl(holder->fd(), F_DUPFD_CLOEXEC, 0);
+}
+
+void DarlingServer::Process::clearRegisteredBackings() {
+	std::unordered_map<RegisteredBackingKey, RegisteredBackingEntry, RegisteredBackingKeyHash> dropped;
+	{
+		std::lock_guard<std::mutex> lock(_backingCacheLock);
+		dropped.swap(_registeredBackings);
+		_registeredBackingsPruneWatermark = 256;
+	}
+}
+
+bool DarlingServer::Process::namedMappingOverlap(uint64_t address, uint64_t size) const {
+	if (size > UINT64_MAX - address) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(_namedMappingsLock);
+	for (const auto& entry : _namedMappings) {
+		if (address < entry.address + entry.size && entry.address < address + size) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool DarlingServer::Process::namedMappingHasPartialOverlap(uint64_t start, uint64_t end) const {
+	std::lock_guard<std::mutex> lock(_namedMappingsLock);
+	for (const auto& entry : _namedMappings) {
+		if (start < entry.address + entry.size && entry.address < end &&
+				(start > entry.address || end < entry.address + entry.size)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void DarlingServer::Process::namedMappingAdd(uint64_t address, uint64_t size, int maximum) {
+	std::lock_guard<std::mutex> lock(_namedMappingsLock);
+	_namedMappings.push_back(NamedMappingEntry{address, size, maximum});
+}
+
+void DarlingServer::Process::namedMappingRemoveCovered(uint64_t start, uint64_t end) {
+	std::lock_guard<std::mutex> lock(_namedMappingsLock);
+	_namedMappings.erase(
+		std::remove_if(_namedMappings.begin(), _namedMappings.end(), [start, end](const NamedMappingEntry& entry) {
+			return start <= entry.address && entry.address + entry.size <= end;
+		}),
+		_namedMappings.end());
+}
+
+int DarlingServer::Process::namedMappingCheckProtect(uint64_t start, uint64_t size, bool setMaximum, int newProtection) const {
+	if (size > UINT64_MAX - start) {
+		return 0;
+	}
+	std::lock_guard<std::mutex> lock(_namedMappingsLock);
+	for (const auto& entry : _namedMappings) {
+		if (start < entry.address + entry.size && entry.address < start + size) {
+			if (setMaximum) {
+				return 46; // KERN_NOT_SUPPORTED
+			}
+			if ((newProtection & ~entry.maximum) != 0) {
+				return 2; // KERN_PROTECTION_FAILURE
+			}
+		}
+	}
+	return 0;
+}
+
+int DarlingServer::Process::untrackNamedMappingVerified(uint64_t address, uint64_t size) {
+	if (size == 0 || (address & 4095ULL) != 0 || (size & 4095ULL) != 0 || address > UINT64_MAX - size) {
+		return -EINVAL;
+	}
+	if (isDead() || _pid <= 0) {
+		return -ESRCH;
+	}
+	const uint64_t end = address + size;
+	if (namedMappingHasPartialOverlap(address, end)) {
+		return -ENOTSUP;
+	}
+	if (!Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+		return -ENOSYS;
+	}
+	Xsim::xsim_procmap_query q{};
+	auto qres = Xsim::ProcmapQueryResult::Unsupported;
+	if (auto mapsFd = cachedProcMapsFd()) {
+		qres = Xsim::procmapQueryFd(mapsFd->fd(), address, Xsim::kProcmapQueryCoveringOrNextVma, q);
+		if (qres == Xsim::ProcmapQueryResult::Unsupported &&
+				Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+			invalidateProcMapsFd(mapsFd);
+			qres = Xsim::procmapQueryPid(_pid, address, Xsim::kProcmapQueryCoveringOrNextVma, q);
+		}
+	} else {
+		qres = Xsim::ProcmapQueryResult::NotFound;
+	}
+	if (qres == Xsim::ProcmapQueryResult::Unsupported) {
+		return -ENOSYS;
+	}
+	if (qres == Xsim::ProcmapQueryResult::Found && q.vma_start < end) {
+		return -EBUSY;
+	}
+	namedMappingRemoveCovered(address, end);
+	return 0;
+}
+
+void DarlingServer::Process::clearNamedMappings() {
+	std::lock_guard<std::mutex> lock(_namedMappingsLock);
+	_namedMappings.clear();
+};
 
 DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
 	if (isDead()) {
@@ -1363,31 +1940,68 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	}
 
 	MemoryRegionInfo info;
-	std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
-	std::string line;
-
-	uintptr_t endAddress;
-
-	while (std::getline(file, line)) {
-		std::string_view perms;
-
-		if (!parseMapsLine(line, info.startAddress, endAddress, &perms, &info.mapOffset, &info.devMajor, &info.devMinor, &info.inode)) {
-			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
-			continue;
+	static const long kPageSize = ::sysconf(_SC_PAGESIZE);
+	Xsim::xsim_procmap_query q{};
+	auto qres = Xsim::ProcmapQueryResult::Unsupported;
+	if (Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+		if (auto mapsFd = cachedProcMapsFd()) {
+			qres = Xsim::procmapQueryFd(mapsFd->fd(), static_cast<uint64_t>(address), 0, q);
+			if (qres == Xsim::ProcmapQueryResult::Unsupported &&
+					Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+				invalidateProcMapsFd(mapsFd);
+				qres = Xsim::procmapQueryPid(_pid, static_cast<uint64_t>(address), 0, q);
+			}
+		} else {
+			qres = Xsim::ProcmapQueryResult::NotFound;
 		}
-
-		if (info.startAddress > address) {
-			break;
-		}
-
-		if (endAddress <= address) {
-			continue;
-		}
-
-		info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
-
+	}
+	if (qres == Xsim::ProcmapQueryResult::Found) {
+		info.startAddress = static_cast<uintptr_t>(q.vma_start);
+		info.pageCount = (q.vma_end - q.vma_start) / kPageSize;
 		info.protection = 0;
+		if (q.vma_flags & Xsim::kProcmapQueryVmaReadable) {
+			info.protection |= PROT_READ;
+		}
+		if (q.vma_flags & Xsim::kProcmapQueryVmaWritable) {
+			info.protection |= PROT_WRITE;
+		}
+		if (q.vma_flags & Xsim::kProcmapQueryVmaExecutable) {
+			info.protection |= PROT_EXEC;
+		}
+		info.shared = (q.vma_flags & Xsim::kProcmapQueryVmaShared) != 0;
+		info.mapOffset = q.vma_offset;
+		info.devMajor = q.dev_major;
+		info.devMinor = q.dev_minor;
+		info.inode = q.inode;
+		return info;
+	}
+	if (qres == Xsim::ProcmapQueryResult::NotFound) {
+		processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
+		throw std::system_error(EFAULT, std::generic_category());
+	}
 
+	bool found = false;
+
+	scanProcessMaps(_pid, [&](const char* lineStart, const char* lineEnd) {
+		uintptr_t startAddr = 0;
+		uintptr_t endAddr = 0;
+		if (!parseMapsLineSlice(lineStart, lineEnd, startAddr, endAddr)) {
+			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+			return true;
+		}
+		if (startAddr > address) {
+			return false;
+		}
+		if (endAddr <= address) {
+			return true;
+		}
+		std::string_view perms;
+		if (!parseMapsLineSlice(lineStart, lineEnd, info.startAddress, endAddr, &perms, &info.mapOffset, &info.devMajor, &info.devMinor, &info.inode)) {
+			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+			return true;
+		}
+		info.pageCount = (endAddr - info.startAddress) / sysconf(_SC_PAGESIZE);
+		info.protection = 0;
 		if (perms.find('r') != std::string_view::npos) {
 			info.protection |= PROT_READ;
 		}
@@ -1397,9 +2011,12 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 		if (perms.find('x') != std::string_view::npos) {
 			info.protection |= PROT_EXEC;
 		}
-
 		info.shared = perms.find('s') != std::string_view::npos;
+		found = true;
+		return false;
+	});
 
+	if (found) {
 		return info;
 	}
 
@@ -1571,28 +2188,47 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call getNextRegion");
 	}
 
-	std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
-	std::string line;
-
-	while (std::getline(file, line)) {
+	uintptr_t nextAddress = 0;
+	if (address < UINT64_MAX && Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+		auto mapsFd = cachedProcMapsFd();
+		if (!mapsFd) {
+			return 0;
+		}
+		Xsim::xsim_procmap_query q{};
+		auto qres = Xsim::procmapQueryFd(mapsFd->fd(), static_cast<uint64_t>(address) + 1ULL, Xsim::kProcmapQueryCoveringOrNextVma, q);
+		if (qres == Xsim::ProcmapQueryResult::Found && q.vma_start <= static_cast<uint64_t>(address)) {
+			if (q.vma_end > static_cast<uint64_t>(address)) {
+				qres = Xsim::procmapQueryFd(mapsFd->fd(), q.vma_end, Xsim::kProcmapQueryCoveringOrNextVma, q);
+			} else {
+				qres = Xsim::ProcmapQueryResult::NotFound;
+			}
+		}
+		if (qres == Xsim::ProcmapQueryResult::Unsupported &&
+				Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+			invalidateProcMapsFd(mapsFd);
+		}
+		if (qres == Xsim::ProcmapQueryResult::Found) {
+			return q.vma_start > static_cast<uint64_t>(address) ? static_cast<uintptr_t>(q.vma_start) : 0;
+		}
+		if (qres == Xsim::ProcmapQueryResult::NotFound) {
+			return 0;
+		}
+	}
+	scanProcessMaps(_pid, [&](const char* lineStart, const char* lineEnd) {
 		uintptr_t startAddress = 0;
 		uintptr_t endAddress = 0;
-
-		if (!parseMapsLine(line, startAddress, endAddress, nullptr, nullptr)) {
+		if (!parseMapsLineSlice(lineStart, lineEnd, startAddress, endAddress)) {
 			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
-			continue;
+			return true;
 		}
-
 		if (startAddress <= address) {
-			continue;
+			return true;
 		}
+		nextAddress = startAddress;
+		return false;
+	});
 
-		// /proc/<pid>/maps is sorted in ascending order, so as soon as we find a line with a starting address greater than `address`, that's the next region
-
-		return startAddress;
-	}
-
-	return 0;
+	return nextAddress;
 };
 
 void DarlingServer::Process::notifyDead() {
@@ -1617,6 +2253,14 @@ void DarlingServer::Process::notifyDead() {
 
 		// clear out all kqchannels we own
 		_kqchannels.clear();
+	}
+
+	clearRegisteredBackings();
+	clearNamedMappings();
+	{
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		_mapsFd.reset();
+		_linuxPidFd.reset();
 	}
 
 	// keep ourselves alive until the duct-taped context is done

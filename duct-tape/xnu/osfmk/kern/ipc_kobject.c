@@ -111,6 +111,9 @@
 #ifdef __DARLING__
 #include <device/xsim_iokit_power_server.h>
 extern void dtape_iokit_power_no_senders(mach_msg_header_t *);
+extern int xsim_dserver_mig_stats_enabled(void);
+extern uint64_t xsim_dserver_mono_ns(void);
+extern void xsim_dserver_record_mig_stat(int32_t msgh_id, uint64_t ns);
 #else
 #include <device/device_server.h>
 #endif
@@ -477,7 +480,17 @@ ipc_kobject_server(
 			}
 #endif /* CONFIG_MACF */
 
+#ifdef __DARLING__
+			if (__builtin_expect(xsim_dserver_mig_stats_enabled(), 0)) {
+				uint64_t _xsim_t0 = xsim_dserver_mono_ns();
+				(*ptr->routine)(request->ikm_header, reply->ikm_header);
+				xsim_dserver_record_mig_stat(request_msgh_id, xsim_dserver_mono_ns() - _xsim_t0);
+			} else {
+				(*ptr->routine)(request->ikm_header, reply->ikm_header);
+			}
+#else
 			(*ptr->routine)(request->ikm_header, reply->ikm_header);
+#endif
 
 #if CONFIG_MACF
 skip_kobjcall:

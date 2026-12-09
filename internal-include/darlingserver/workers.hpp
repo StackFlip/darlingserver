@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <chrono>
 #include <optional>
+#include <atomic>
 
 #include <darlingserver/config.hpp>
 
@@ -41,7 +42,10 @@ namespace DarlingServer {
 		std::function<void(WorkItem)> _workerFunction;
 		std::unordered_map<std::thread::id, std::thread> _workerThreads;
 		size_t _threadsAvailable = 0;
+		size_t _waiters = 0;
 		std::condition_variable _cv;
+		std::atomic<bool> _hasWork{false};
+		std::atomic<size_t> _spinningWorkers{0};
 		bool _dying = false;
 
 		static constexpr unsigned int minimumThreads() {
@@ -72,11 +76,48 @@ namespace DarlingServer {
 			std::unique_lock lock(_queueMutex, std::defer_lock);
 
 			while (true) {
+				bool countedSpin = false;
+				if (permanent && !_hasWork.load(std::memory_order_acquire)) {
+					_spinningWorkers.fetch_add(1, std::memory_order_acq_rel);
+					countedSpin = true;
+					for (unsigned spin = 0; spin < 128; ++spin) {
+						if (_hasWork.load(std::memory_order_acquire)) {
+							break;
+						}
+#if defined(__x86_64__) || defined(__i386__)
+						__builtin_ia32_pause();
+#endif
+					}
+				}
+
 				// acquire the lock for the condition variable
 				lock.lock();
+				if (countedSpin) {
+					_spinningWorkers.fetch_sub(1, std::memory_order_release);
+				}
+
+				if (_dying) {
+					return;
+				}
+
+				if (!_workItems.empty()) {
+					while (!_workItems.empty() && localBatch.size() < 16) {
+						localBatch.push_back(std::move(_workItems.front()));
+						_workItems.pop();
+					}
+					_hasWork.store(!_workItems.empty(), std::memory_order_relaxed);
+					lock.unlock();
+
+					for (auto& item : localBatch) {
+						_workerFunction(std::move(item));
+					}
+					localBatch.clear();
+					continue;
+				}
 
 				// we're going to wait for work, so we're available
 				++_threadsAvailable;
+				++_waiters;
 
 				bool waitResult;
 				auto predicate = [&, this]() {
@@ -92,6 +133,7 @@ namespace DarlingServer {
 							localBatch.push_back(std::move(_workItems.front()));
 							_workItems.pop();
 						}
+						_hasWork.store(!_workItems.empty(), std::memory_order_relaxed);
 						--_threadsAvailable;
 						return true;
 					}
@@ -108,6 +150,8 @@ namespace DarlingServer {
 					// temporary workers wait for a certain period of time for work; if there's no work available after that period, they die
 					waitResult = _cv.wait_for(lock, temporaryWorkerWaitPeriod(), predicate);
 				}
+
+				--_waiters;
 
 				// if the queue is being destroyed, let the thread die
 				if (_dying) {
@@ -167,16 +211,17 @@ namespace DarlingServer {
 		void push(WorkItem workItem) {
 			std::unique_lock lock(_queueMutex);
 			_workItems.push(std::move(workItem));
+			_hasWork.store(true, std::memory_order_release);
 
 			// if there are no threads available to perform the work AND we have less than the
 			// maximum number of worker threads currently active, spawn a temporary worker thread.
-			if (_threadsAvailable == 0 && _workerThreads.size() < maximumThreads()) {
+			if (_threadsAvailable == 0 && _spinningWorkers.load(std::memory_order_acquire) == 0 && _workerThreads.size() < maximumThreads()) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
 
 				// note that we don't need to notify anyone in this case, since we want the new worker thread
 				// to take care of the new work item (it's not a problem if another thread gets to it first, though).
-			} else if (_threadsAvailable > 0) {
+			} else if (_waiters > 0) {
 				// otherwise, notify one of the available threads that there's work available
 				lock.unlock();
 				_cv.notify_one();
@@ -193,11 +238,12 @@ namespace DarlingServer {
 				_workItems.push(std::move(workItem));
 			}
 			items.clear();
+			_hasWork.store(true, std::memory_order_release);
 
-			if (_threadsAvailable == 0 && _workerThreads.size() < maximumThreads()) {
+			if (_threadsAvailable == 0 && _spinningWorkers.load(std::memory_order_acquire) == 0 && _workerThreads.size() < maximumThreads()) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
-			} else if (_threadsAvailable > 0) {
+			} else if (_waiters > 0) {
 				lock.unlock();
 				_cv.notify_one();
 			}

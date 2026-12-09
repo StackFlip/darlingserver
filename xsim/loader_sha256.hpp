@@ -2,6 +2,29 @@
 #ifndef XSIM_LOADER_SHA256_HPP
 #define XSIM_LOADER_SHA256_HPP
 #include <cstdint>
+#ifdef XSIM_USE_OPENSSL_SHA256
+#include <openssl/sha.h>
+namespace Xsim { namespace LoaderHash {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+struct sha256 {
+    SHA256_CTX ctx;
+};
+
+static inline void sha256_init(struct sha256 *s) {
+    ::SHA256_Init(&s->ctx);
+}
+
+static inline void sha256_update(struct sha256 *s, const uint8_t *p, unsigned size) {
+    ::SHA256_Update(&s->ctx, p, size);
+}
+
+static inline void sha256_finish(struct sha256 *s, uint8_t hash[32]) {
+    ::SHA256_Final(hash, &s->ctx);
+}
+#pragma GCC diagnostic pop
+} }
+#else
 namespace Xsim { namespace LoaderHash {
 struct sha256 {
     uint32_t state[8];
@@ -81,4 +104,5 @@ static void sha256_finish(struct sha256 *s, uint8_t hash[32]) {
 }
 
 } }
+#endif
 #endif

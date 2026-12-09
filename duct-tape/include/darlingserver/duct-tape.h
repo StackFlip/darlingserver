@@ -63,6 +63,32 @@ uint32_t dtape_watchports_count(dtape_task_t*);
 int dtape_fileport_makeport(dtape_task_t*, int*, uint32_t*);
 void dtape_fileport_deallocate_name(dtape_task_t*, uint32_t);
 int dtape_fileport_makefd(dtape_task_t*, uint32_t, int*);
+int dtape_task_map_named_fast(
+	dtape_task_t* task,
+	uint32_t port_name,
+	uint64_t reserved_addr,
+	uint64_t reserved_size,
+	uint64_t initial_size,
+	uint64_t mask,
+	int flags,
+	uint64_t offset,
+	int copy,
+	int cur_protection,
+	int max_protection,
+	int inheritance,
+	int* out_fd,
+	uint64_t* out_file_offset,
+	uint64_t* out_map_size,
+	uint64_t* out_within_page,
+	int* out_linux_prot,
+	int* out_effective_max);
+int dtape_task_make_named_copy_fast(
+	dtape_task_t* task,
+	int backing_fd,
+	uint64_t map_size,
+	uint64_t data_offset,
+	uint32_t protections,
+	uint32_t* out_port_name);
 int dtape_workloop_sync_ipc_validate(dtape_task_t*, uint32_t, uint64_t*);
 void dtape_sync_ipc_init(void);
 void dtape_sync_ipc_task_dying(dtape_task_t*);

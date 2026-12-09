@@ -14,8 +14,11 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <mutex>
 #include <string>
 #include <unistd.h>
+#include <unordered_map>
+
 namespace {
 struct short_bsd {
     uint32_t pid,parent,group,status;
@@ -24,7 +27,7 @@ struct short_bsd {
 };
 static_assert(sizeof(short_bsd)==64,"published short-BSD process ABI");
 struct linux_stat {
-    uint32_t pid,parent,flags;uint64_t start;
+    uint32_t pid,parent,pgrp,flags;uint64_t start;
     char state;
     uint8_t command_len;
     char command[16];
@@ -118,7 +121,7 @@ bool parse_stat_buf(const char* data,size_t len,linux_stat& result)
     const char* p=end+1;
     const char* limit=data+len;
     size_t word_idx=0;
-    bool got_state=false,got_parent=false,got_flags=false,got_start=false;
+    bool got_state=false,got_parent=false,got_pgrp=false,got_flags=false,got_start=false;
     while(p<limit) {
         while(p<limit&&is_ascii_space(*p))++p;
         if(p>=limit)break;
@@ -132,6 +135,9 @@ bool parse_stat_buf(const char* data,size_t len,linux_stat& result)
         } else if(word_idx==1) {
             if(!parse_u32_token(tok,tlen,result.parent))return false;
             got_parent=true;
+        } else if(word_idx==2) {
+            if(!parse_u32_token(tok,tlen,result.pgrp))return false;
+            got_pgrp=true;
         } else if(word_idx==6) {
             if(!parse_u32_token(tok,tlen,result.flags))return false;
             got_flags=true;
@@ -142,7 +148,7 @@ bool parse_stat_buf(const char* data,size_t len,linux_stat& result)
         }
         ++word_idx;
     }
-    return got_state&&got_parent&&got_flags&&got_start&&result.start!=0;
+    return got_state&&got_parent&&got_pgrp&&got_flags&&got_start&&result.start!=0;
 }
 bool read_stat_fd(int fd,linux_stat& result)
 {
@@ -152,6 +158,64 @@ bool read_stat_fd(int fd,linux_stat& result)
     size_t len=0;
     if(!read_proc_fd(fd,stack_buf,sizeof(stack_buf),overflow,16384,data,len))return false;
     return parse_stat_buf(data,len,result);
+}
+bool read_stat_once_fd(int fd,linux_stat& result)
+{
+    char stack_buf[2048];
+    for(;;) {
+        ssize_t n=::pread(fd,stack_buf,sizeof(stack_buf)-1,0);
+        if(n<0) {
+            if(errno==EINTR)continue;
+            break;
+        }
+        if(n>0&&static_cast<size_t>(n)<sizeof(stack_buf)-1) {
+            stack_buf[n]='\0';
+            return parse_stat_buf(stack_buf,static_cast<size_t>(n),result);
+        }
+        break;
+    }
+    if(::lseek(fd,0,SEEK_SET)!=0)return false;
+    return read_stat_fd(fd,result);
+}
+struct ScopedFd {
+    int fd=-1;
+    explicit ScopedFd(int f):fd(f){}
+    ~ScopedFd(){if(fd>=0)::close(fd);}
+    ScopedFd(const ScopedFd&)=delete;
+    ScopedFd& operator=(const ScopedFd&)=delete;
+};
+struct PgidCacheKey {
+    uint32_t pid=0,pgrp=0;
+    uint64_t start=0;
+    bool operator==(const PgidCacheKey& o)const{return pid==o.pid&&pgrp==o.pgrp&&start==o.start;}
+};
+struct PgidCacheKeyHash {
+    size_t operator()(const PgidCacheKey& k)const noexcept {
+        uint64_t h=0x9e3779b97f4a7c15ULL;
+        h^=static_cast<uint64_t>(k.pid)+0x9e3779b97f4a7c15ULL+(h<<6)+(h>>2);
+        h^=static_cast<uint64_t>(k.pgrp)+0x9e3779b97f4a7c15ULL+(h<<6)+(h>>2);
+        h^=k.start+0x9e3779b97f4a7c15ULL+(h<<6)+(h>>2);
+        return static_cast<size_t>(h);
+    }
+};
+bool lookup_cached_darwin_pgid(uint32_t linux_pid,uint64_t start,uint32_t linux_pgrp,uint32_t& out_pgid)
+{
+    static std::mutex mu;
+    static std::unordered_map<PgidCacheKey,uint32_t,PgidCacheKeyHash> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it=cache.find(PgidCacheKey{linux_pid,linux_pgrp,start});
+    if(it==cache.end())return false;
+    out_pgid=it->second;
+    return true;
+}
+void store_cached_darwin_pgid(uint32_t linux_pid,uint64_t start,uint32_t linux_pgrp,uint32_t darwin_pgid)
+{
+    if(!darwin_pgid||!start)return;
+    static std::mutex mu;
+    static std::unordered_map<PgidCacheKey,uint32_t,PgidCacheKeyHash> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    if(cache.size()>=1024)cache.clear();
+    cache.emplace(PgidCacheKey{linux_pid,linux_pgrp,start},darwin_pgid);
 }
 bool read_stat(const char* path,linux_stat& result)
 {
@@ -338,30 +402,69 @@ static int short_bsd_info(void* context,int32_t pid,uint64_t address,int32_t siz
     if(process->isDead())return -3;
     char stat_path[64];
     std::snprintf(stat_path,sizeof(stat_path),"/proc/%ld/stat",static_cast<long>(process->id()));
+    ScopedFd stat_guard(::open(stat_path,O_RDONLY|O_CLOEXEC));
+    if(stat_guard.fd<0)return -3;
     linux_stat first{},last{};
-    if(!read_stat(stat_path,first)||first.pid!=static_cast<uint32_t>(process->id()))return -3;
+    if(!read_stat_once_fd(stat_guard.fd,first)||first.pid!=static_cast<uint32_t>(process->id()))return -3;
     constexpr size_t kNsCap=32;
     uint32_t ids[kNsCap],groups[kNsCap];
     size_t ids_len=0,groups_len=0;
-    if(!namespace_ids(first.pid,ids,ids_len,groups,groups_len,kNsCap)||ids[ids_len-1]!=static_cast<uint32_t>(pid))return -45;
-    short_bsd info{};info.pid=pid;info.group=groups[groups_len-1];
-    if(first.parent) {
-        uint32_t parents[kNsCap],parent_groups[kNsCap];
-        size_t parents_len=0,parent_groups_len=0;
-        if(!namespace_ids(first.parent,parents,parents_len,parent_groups,parent_groups_len,kNsCap))return -45;
-        if(parents_len==ids_len)info.parent=parents[parents_len-1];
-        else if(parents_len>ids_len)return -45;
+    bool selfNsLoaded=false,selfNsOk=false;
+    auto ensureSelfNs=[&]() -> bool {
+        if(!selfNsLoaded) {
+            selfNsLoaded=true;
+            selfNsOk=namespace_ids(first.pid,ids,ids_len,groups,groups_len,kNsCap)&&
+                ids_len>0&&ids[ids_len-1]==static_cast<uint32_t>(pid);
+        }
+        return selfNsOk;
+    };
+    short_bsd info{};info.pid=pid;
+    if(first.pgrp) {
+        if(auto pgProc=DarlingServer::processRegistry().lookupEntryByID(static_cast<pid_t>(first.pgrp));
+                pgProc&&!(*pgProc)->isDead()) {
+            info.group=static_cast<uint32_t>((*pgProc)->nsid());
+        } else {
+            uint32_t cached_pgid=0;
+            if(lookup_cached_darwin_pgid(first.pid,first.start,first.pgrp,cached_pgid)) {
+                info.group=cached_pgid;
+            }
+        }
     }
-    int result=process_status(first.pid,info.status);if(result)return result;
+    if(!info.group) {
+        if(!ensureSelfNs())return -45;
+        info.group=groups[groups_len-1];
+        if(first.pgrp)store_cached_darwin_pgid(first.pid,first.start,first.pgrp,info.group);
+    }
+    if(first.parent) {
+        if(auto parentProc=process->parentProcess();
+                parentProc&&static_cast<uint32_t>(parentProc->id())==first.parent&&!parentProc->isDead()) {
+            info.parent=static_cast<uint32_t>(parentProc->nsid());
+        } else if(auto regParent=DarlingServer::processRegistry().lookupEntryByID(static_cast<pid_t>(first.parent));
+                regParent&&!(*regParent)->isDead()) {
+            info.parent=static_cast<uint32_t>((*regParent)->nsid());
+        } else {
+            if(!ensureSelfNs())return -45;
+            uint32_t parents[kNsCap],parent_groups[kNsCap];
+            size_t parents_len=0,parent_groups_len=0;
+            if(!namespace_ids(first.parent,parents,parents_len,parent_groups,parent_groups_len,kNsCap))return -45;
+            if(parents_len==ids_len)info.parent=parents[parents_len-1];
+            else if(parents_len>ids_len)return -45;
+        }
+    }
+    if(first.state=='R'||first.state=='S'||first.state=='D'||first.state=='I')info.status=2;
+    else if(first.state=='T'||first.state=='t')info.status=4;
+    else {
+        int result=process_status(first.pid,info.status);if(result)return result;
+    }
     struct xsim_credentials credentials{};
-    result=process->credentialSnapshot(&credentials);if(result)return result;
+    int result=process->credentialSnapshot(&credentials);if(result)return result;
     info.uid=credentials.uid[XSIM_EFFECTIVE_ID];info.real_uid=credentials.uid[XSIM_REAL_ID];info.saved_uid=credentials.uid[XSIM_SAVED_ID];
     info.gid=credentials.gid[XSIM_EFFECTIVE_ID];info.real_gid=credentials.gid[XSIM_REAL_ID];info.saved_gid=credentials.gid[XSIM_SAVED_ID];
     if(process->is64Bit())info.flags|=0x4;
     if(!(first.flags&0x40))info.flags|=0x4000;
     if(credentials.changed)info.flags|=0x100;
     if(first.command_len)std::memcpy(info.command,first.command,first.command_len);
-    if(!read_stat(stat_path,last)||first.start!=last.start||first.parent!=last.parent||first.pid!=last.pid||process->isDead())return -3;
+    if(!read_stat_once_fd(stat_guard.fd,last)||first.start!=last.start||first.parent!=last.parent||first.pid!=last.pid||process->isDead())return -3;
     if(!caller->writeMemory(address,&info,sizeof(info)))return -14;
     return sizeof(info);
 }

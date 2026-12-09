@@ -358,9 +358,11 @@ struct DTapeHooks {
 	}
 
 	static bool dtape_hook_task_vma_identity(void* task_context, uintptr_t start, uintptr_t end, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode) {
-		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		auto* proc = static_cast<DarlingServer::Process*>(task_context);
+		int pid = proc->id();
+		auto mapsFd = proc->cachedProcMapsFd();
 		Xsim::RegionVmaIdentity vma{};
-		if (!Xsim::lookupProcessVmaIdentity(pid, start, end, vma)) {
+		if (!Xsim::lookupProcessVmaIdentity(pid, start, end, vma, mapsFd ? mapsFd->fd() : -1)) {
 			return false;
 		}
 		if (dev_major) *dev_major = vma.devMajor;
@@ -370,7 +372,10 @@ struct DTapeHooks {
 	}
 
 	static int dtape_hook_task_open_region_backing(void* task_context, uintptr_t start, uintptr_t end, bool writable, bool* map_files_blocked, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode, int* cache_fd, bool* cache_writable, char* diag_buf, size_t diag_size) {
-		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		auto* proc = static_cast<DarlingServer::Process*>(task_context);
+		int pid = proc->id();
+		auto mapsFd = proc->cachedProcMapsFd();
+		auto pidFd = proc->cachedLinuxPidFd();
 		Xsim::RegionVmaIdentity known{
 			dev_major ? *dev_major : 0U,
 			dev_minor ? *dev_minor : 0U,
@@ -389,7 +394,9 @@ struct DTapeHooks {
 			cache_fd,
 			cache_writable,
 			known.valid ? &known : nullptr,
-			(diag_buf && diag_size > 0) ? &diag : nullptr);
+			(diag_buf && diag_size > 0) ? &diag : nullptr,
+			mapsFd ? mapsFd->fd() : -1,
+			pidFd ? pidFd->fd() : -1);
 		if (dev_major) *dev_major = vma.devMajor;
 		if (dev_minor) *dev_minor = vma.devMinor;
 		if (inode) *inode = static_cast<uint64_t>(vma.inode);
@@ -400,15 +407,19 @@ struct DTapeHooks {
 	}
 
 	static bool dtape_hook_task_vma_inode_mapped(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode) {
-		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
-		return Xsim::processHasVmaInode(pid, dev_major, dev_minor, static_cast<unsigned long long>(inode));
+		auto* proc = static_cast<DarlingServer::Process*>(task_context);
+		int pid = proc->id();
+		auto mapsFd = proc->cachedProcMapsFd();
+		return Xsim::processHasVmaInode(pid, dev_major, dev_minor, static_cast<unsigned long long>(inode), mapsFd ? mapsFd->fd() : -1);
 	}
 
 	static void dtape_hook_task_filter_mapped_vma_inodes(void* task_context, const dtape_vma_inode_key_t* keys, bool* still_mapped, size_t count) {
-		int pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		auto* proc = static_cast<DarlingServer::Process*>(task_context);
+		int pid = proc->id();
 		if (!keys || !still_mapped || count == 0) {
 			return;
 		}
+		auto mapsFd = proc->cachedProcMapsFd();
 		std::vector<Xsim::RegionVmaIdentity> vmas;
 		vmas.reserve(count);
 		for (size_t i = 0; i < count; ++i) {
@@ -419,7 +430,39 @@ struct DTapeHooks {
 				keys[i].inode != 0,
 			});
 		}
-		Xsim::filterMappedSharedVmaInodes(pid, vmas.data(), still_mapped, count);
+		Xsim::filterMappedSharedVmaInodes(pid, vmas.data(), still_mapped, count, mapsFd ? mapsFd->fd() : -1);
+	}
+
+	static int dtape_hook_task_lookup_registered_backing(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, bool writable) {
+		return static_cast<DarlingServer::Process*>(task_context)->lookupRegisteredBackingFd(dev_major, dev_minor, inode, writable);
+	}
+
+	static bool dtape_hook_task_has_registered_backing(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, bool writable) {
+		return static_cast<DarlingServer::Process*>(task_context)->hasRegisteredBacking(dev_major, dev_minor, inode, writable);
+	}
+
+	static void dtape_hook_task_cache_registered_backing(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, int fd, bool writable) {
+		static_cast<DarlingServer::Process*>(task_context)->cacheRegisteredBackingFd(dev_major, dev_minor, inode, fd, writable);
+	}
+
+	static bool dtape_hook_task_named_overlap(void* task_context, uint64_t address, uint64_t size) {
+		return static_cast<DarlingServer::Process*>(task_context)->namedMappingOverlap(address, size);
+	}
+
+	static bool dtape_hook_task_named_has_partial_overlap(void* task_context, uint64_t start, uint64_t end) {
+		return static_cast<DarlingServer::Process*>(task_context)->namedMappingHasPartialOverlap(start, end);
+	}
+
+	static void dtape_hook_task_named_add(void* task_context, uint64_t address, uint64_t size, int maximum) {
+		static_cast<DarlingServer::Process*>(task_context)->namedMappingAdd(address, size, maximum);
+	}
+
+	static void dtape_hook_task_named_remove_covered(void* task_context, uint64_t start, uint64_t end) {
+		static_cast<DarlingServer::Process*>(task_context)->namedMappingRemoveCovered(start, end);
+	}
+
+	static int dtape_hook_task_named_check_protect(void* task_context, uint64_t start, uint64_t size, bool set_maximum, int new_protection) {
+		return static_cast<DarlingServer::Process*>(task_context)->namedMappingCheckProtect(start, size, set_maximum, new_protection);
 	}
 
 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
@@ -556,6 +599,14 @@ struct DTapeHooks {
         .task_open_region_backing = dtape_hook_task_open_region_backing,
         .task_vma_inode_mapped = dtape_hook_task_vma_inode_mapped,
         .task_filter_mapped_vma_inodes = dtape_hook_task_filter_mapped_vma_inodes,
+        .task_lookup_registered_backing = dtape_hook_task_lookup_registered_backing,
+        .task_has_registered_backing = dtape_hook_task_has_registered_backing,
+        .task_cache_registered_backing = dtape_hook_task_cache_registered_backing,
+        .task_named_overlap = dtape_hook_task_named_overlap,
+        .task_named_has_partial_overlap = dtape_hook_task_named_has_partial_overlap,
+        .task_named_add = dtape_hook_task_named_add,
+        .task_named_remove_covered = dtape_hook_task_named_remove_covered,
+        .task_named_check_protect = dtape_hook_task_named_check_protect,
 
 #if DSERVER_EXTENDED_DEBUG
 		.task_register_name = dtape_hook_task_register_name,
@@ -674,6 +725,8 @@ void DarlingServer::Server::start() {
 	// force the kernel process to be created now
 	Process::kernelProcess();
 
+	(void)Xsim::SignatureCatalog::get();
+
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
 
@@ -780,11 +833,9 @@ void DarlingServer::Server::start() {
 
 				// check whether the monitor is still valid
 				_monitorsLock.lock();
-				for (const auto& mon: _monitors) {
-					if (mon.get() == monitor) {
-						aliveMonitor = mon;
-						break;
-					}
+				auto it = _monitors.find(monitor);
+				if (it != _monitors.end()) {
+					aliveMonitor = it->second;
 				}
 				_monitorsLock.unlock();
 
@@ -853,17 +904,8 @@ void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
 };
 
 void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
-	bool valid = true;
-
 	_monitorsLock.lock();
-	for (size_t i = 0; i < _monitors.size(); ++i) {
-		if (_monitors[i].get() == monitor.get()) {
-			valid = false;
-			break;
-		}
-	}
-
-	if (!valid) {
+	if (_monitors.find(monitor.get()) != _monitors.end()) {
 		_monitorsLock.unlock();
 		return;
 	}
@@ -883,28 +925,20 @@ void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
 
 	monitor->_lock.unlock();
 
-	_monitors.push_back(monitor);
+	_monitors.emplace(monitor.get(), monitor);
 
 	_monitorsLock.unlock();
 };
 
 void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
-	bool valid = false;
-
 	_monitorsLock.lock();
-	for (size_t i = 0; i < _monitors.size(); ++i) {
-		if (_monitors[i].get() == monitor.get()) {
-			valid = true;
-			_monitorsWaitingToDie.push_back(monitor);
-			_monitors.erase(_monitors.begin() + i);
-			break;
-		}
-	}
-
-	if (!valid) {
+	auto it = _monitors.find(monitor.get());
+	if (it == _monitors.end()) {
 		_monitorsLock.unlock();
 		return;
 	}
+	_monitorsWaitingToDie.push_back(it->second);
+	_monitors.erase(it);
 
 	if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");

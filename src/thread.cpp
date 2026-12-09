@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/mman.h>
@@ -62,6 +63,21 @@ static thread_local dtape_thread_t* xsimCachedDtapeThread = nullptr;
 static thread_local dtape_task_t* xsimCachedDtapeTask = nullptr;
 static thread_local bool returningToThreadTop = false;
 static thread_local bool inlineCallActive = false;
+
+static thread_local bool tlsWorkStatsActive = false;
+static thread_local uint64_t tlsWorkStartNs = 0;
+static thread_local uint32_t tlsWorkCallNum = 0;
+static thread_local bool tlsWorkIsInline = false;
+static thread_local bool tlsWorkIsKernel = false;
+static thread_local bool tlsWorkIsResume = false;
+static thread_local int32_t tlsWorkLinuxPid = 0;
+static thread_local int32_t tlsWorkDarwinPid = 0;
+
+static inline uint64_t xsimMonoNs() {
+	struct timespec ts{};
+	::clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
 
 static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 	using Number = DarlingServer::Call::Number;
@@ -674,6 +690,20 @@ void DarlingServer::Thread::doWork() {
 	runInline = !_suspended && !_continuationCallback && !_stack.isValid() &&
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
 		isInlineSafeCall(_pendingCall->number());
+	tlsWorkStatsActive = Call::callStatsEnabled();
+	if (tlsWorkStatsActive) {
+		tlsWorkStartNs = xsimMonoNs();
+		tlsWorkIsInline = runInline;
+		tlsWorkIsKernel = (_process && _process->id() < 0);
+		tlsWorkLinuxPid = _process ? _process->id() : -1;
+		tlsWorkDarwinPid = _process ? _process->nsid() : -1;
+		tlsWorkIsResume = (!runInline && _suspended && (_pendingCallOverride || !_pendingCall || _activeCall));
+		if (runInline || !tlsWorkIsResume) {
+			tlsWorkCallNum = _pendingCall ? static_cast<uint32_t>(_pendingCall->number()) : 0U;
+		} else {
+			tlsWorkCallNum = _activeCall ? static_cast<uint32_t>(_activeCall->number()) : 0U;
+		}
+	}
 	if (runInline) {
 		_activeCall = std::move(_pendingCall);
 		_pendingCall = nullptr;
@@ -793,6 +823,7 @@ void DarlingServer::Thread::doWork() {
 		} else {
 			if (!_pendingCall) {
 				// if we don't actually have a pending call, we have nothing to do
+				tlsWorkStatsActive = false;
 				goto doneWorking;
 			}
 			_suspended = false;
@@ -837,6 +868,19 @@ void DarlingServer::Thread::doWork() {
 
 doneWorking:
 	// we must be holding `_rwlock` when we get here
+	if (_running && tlsWorkStatsActive) {
+		tlsWorkStatsActive = false;
+		Call::recordCallExecStats(
+			tlsWorkCallNum,
+			xsimMonoNs() - tlsWorkStartNs,
+			tlsWorkIsInline,
+			tlsWorkIsKernel,
+			tlsWorkIsResume,
+			tlsWorkLinuxPid,
+			tlsWorkDarwinPid
+		);
+	}
+	tlsWorkStatsActive = false;
 	if (_running) {
 		dtape_thread_exiting(_dtapeThread);
 		currentThreadVar = nullptr;

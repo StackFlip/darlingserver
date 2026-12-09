@@ -125,6 +125,14 @@ typedef struct dtape_hooks {
 	int (*task_open_region_backing)(void* task_context, uintptr_t start, uintptr_t end, bool writable, bool* map_files_blocked, uint32_t* dev_major, uint32_t* dev_minor, uint64_t* inode, int* cache_fd, bool* cache_writable, char* diag_buf, size_t diag_size);
 	bool (*task_vma_inode_mapped)(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode);
 	void (*task_filter_mapped_vma_inodes)(void* task_context, const dtape_vma_inode_key_t* keys, bool* still_mapped, size_t count);
+	int (*task_lookup_registered_backing)(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, bool writable);
+	bool (*task_has_registered_backing)(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, bool writable);
+	void (*task_cache_registered_backing)(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, int fd, bool writable);
+	bool (*task_named_overlap)(void* task_context, uint64_t address, uint64_t size);
+	bool (*task_named_has_partial_overlap)(void* task_context, uint64_t start, uint64_t end);
+	void (*task_named_add)(void* task_context, uint64_t address, uint64_t size, int maximum);
+	void (*task_named_remove_covered)(void* task_context, uint64_t start, uint64_t end);
+	int (*task_named_check_protect)(void* task_context, uint64_t start, uint64_t size, bool set_maximum, int new_protection);
 
 #if DSERVER_EXTENDED_DEBUG
 	dtape_hook_task_register_name_f task_register_name;

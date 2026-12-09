@@ -32,20 +32,25 @@
 #include <darlingserver/kqchan.hpp>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <pthread.h>
 #include <vector>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <string>
 #include <cerrno>
+#include <ctime>
 #include <cstring>
 #include <iterator>
 #include <mutex>
 #include <sys/stat.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -95,6 +100,10 @@ namespace {
 
 constexpr uint32_t XSIM_DSERVER_CALLNUM_ADDFILESIGS = 0x5853000AU;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID = 0x5853000BU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD = 0x5853000CU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_UNTRACK_NAMED = 0x5853000DU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_MAP_NAMED = 0x5853000EU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY = 0x5853000FU;
 constexpr uint32_t XSIM_F_ADDFILESIGS = 83U;
 constexpr uint32_t XSIM_F_ADDFILESIGS_RETURN = 97U;
 constexpr size_t XSIM_FILESIG_CACHE_MAX = 256;
@@ -106,8 +115,47 @@ constexpr size_t XSIM_CALL_STAT_S2C_SLOT = XSIM_CALL_STAT_XSIM_BASE + XSIM_CALL_
 constexpr size_t XSIM_CALL_STAT_PUSH_REPLY_SLOT = XSIM_CALL_STAT_S2C_SLOT + 1;
 constexpr size_t XSIM_CALL_STAT_OTHER_SLOT = XSIM_CALL_STAT_PUSH_REPLY_SLOT + 1;
 constexpr size_t XSIM_CALL_STAT_SLOTS = XSIM_CALL_STAT_OTHER_SLOT + 1;
+constexpr size_t XSIM_CALL_STAT_PID_SLOTS = 1024;
+constexpr size_t XSIM_CALL_STAT_MIG_SLOTS = 256;
+constexpr uint64_t XSIM_CALL_STAT_DUMP_INTERVAL_NS = 2000000000ULL;
+
+inline uint64_t xsimCallStatNowNs() {
+	struct timespec ts{};
+	::clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+inline size_t callStatSlot(uint32_t callnum) {
+	const uint32_t masked = callnum & 0x7fffffffU;
+	if (masked < XSIM_CALL_STAT_LOW_LIMIT) {
+		return masked;
+	}
+	if (callnum >= 0x58530001U && callnum < 0x58530001U + XSIM_CALL_STAT_XSIM_COUNT) {
+		return XSIM_CALL_STAT_XSIM_BASE + (callnum - 0x58530001U);
+	}
+	if (callnum == dserver_callnum_s2c) {
+		return XSIM_CALL_STAT_S2C_SLOT;
+	}
+	if (callnum == dserver_callnum_push_reply) {
+		return XSIM_CALL_STAT_PUSH_REPLY_SLOT;
+	}
+	return XSIM_CALL_STAT_OTHER_SLOT;
+}
 
 void dumpCallStats();
+
+struct PidStatSlot {
+	std::atomic<int32_t> linux_pid{0};
+	std::atomic<int32_t> darwin_pid{0};
+	std::atomic<uint64_t> count{0};
+	std::atomic<uint64_t> total_ns{0};
+};
+
+struct MigStatSlot {
+	std::atomic<int32_t> msgh_id{0};
+	std::atomic<uint64_t> count{0};
+	std::atomic<uint64_t> total_ns{0};
+};
 
 struct xsim_call_stats_t {
 	bool enabled = false;
@@ -115,6 +163,20 @@ struct xsim_call_stats_t {
 	std::atomic<uint64_t> total{0};
 	std::atomic<uint64_t> counts[XSIM_CALL_STAT_SLOTS]{};
 	std::atomic<uint32_t> raw_callnums[XSIM_CALL_STAT_SLOTS]{};
+	std::atomic<uint64_t> exec_counts[XSIM_CALL_STAT_SLOTS]{};
+	std::atomic<uint64_t> total_ns[XSIM_CALL_STAT_SLOTS]{};
+	std::atomic<uint64_t> inline_counts[XSIM_CALL_STAT_SLOTS]{};
+	std::atomic<uint64_t> fiber_counts[XSIM_CALL_STAT_SLOTS]{};
+	std::atomic<uint64_t> kernel_async_count{0};
+	std::atomic<uint64_t> kernel_async_ns{0};
+	std::atomic<uint64_t> fiber_resume_count{0};
+	std::atomic<uint64_t> fiber_resume_ns{0};
+	std::atomic<uint64_t> last_dump_ns{0};
+	PidStatSlot pid_slots[XSIM_CALL_STAT_PID_SLOTS]{};
+	MigStatSlot mig_slots[XSIM_CALL_STAT_MIG_SLOTS]{};
+	std::atomic<uint64_t> phase_counts[6]{};
+	std::atomic<uint64_t> phase_ns[6]{};
+	std::unordered_map<int32_t, std::string> comm_cache;
 	std::mutex write_mutex;
 
 	xsim_call_stats_t() {
@@ -122,6 +184,7 @@ struct xsim_call_stats_t {
 		if (path != nullptr && path[0] != '\0') {
 			enabled = true;
 			output_path = path;
+			last_dump_ns.store(xsimCallStatNowNs(), std::memory_order_relaxed);
 			std::atexit(dumpCallStats);
 		}
 	}
@@ -132,12 +195,96 @@ xsim_call_stats_t& getCallStats() {
 	return stats;
 }
 
+std::string sanitizeJsonString(const std::string& input) {
+	std::string out;
+	out.reserve(input.size());
+	for (unsigned char c : input) {
+		if (c == '"' || c == '\\') {
+			out.push_back('_');
+		} else if (c >= 0x20U && c < 0x7fU) {
+			out.push_back(static_cast<char>(c));
+		} else if (c == '\t' || c == ' ') {
+			out.push_back(' ');
+		}
+	}
+	return out;
+}
+
+std::string readPidLabel(int32_t linuxPid, std::unordered_map<int32_t, std::string>& cache) {
+	if (linuxPid < 0) {
+		return "kernel_async";
+	}
+	if (linuxPid == 0) {
+		return "unknown";
+	}
+	auto cachedIt = cache.find(linuxPid);
+	if (cachedIt != cache.end() && cachedIt->second != "mldr" && cachedIt->second != "exited") {
+		return cachedIt->second;
+	}
+	std::string cmdline;
+	{
+		std::ifstream cmdFile("/proc/" + std::to_string(linuxPid) + "/cmdline", std::ios::binary);
+		if (cmdFile.is_open()) {
+			std::string raw((std::istreambuf_iterator<char>(cmdFile)), std::istreambuf_iterator<char>());
+			for (char& ch : raw) {
+				if (ch == '\0') {
+					ch = ' ';
+				}
+			}
+			while (!raw.empty() && raw.back() == ' ') {
+				raw.pop_back();
+			}
+			if (raw.size() > 140) {
+				raw = raw.substr(raw.size() - 140);
+			}
+			cmdline = sanitizeJsonString(raw);
+		}
+	}
+	std::string comm;
+	{
+		std::ifstream commFile("/proc/" + std::to_string(linuxPid) + "/comm");
+		if (commFile.is_open()) {
+			std::getline(commFile, comm);
+			comm = sanitizeJsonString(comm);
+		}
+	}
+	std::string label;
+	if (!cmdline.empty() && !comm.empty() && cmdline.find(comm) == std::string::npos) {
+		label = comm + " [" + cmdline + "]";
+	} else if (!cmdline.empty()) {
+		label = cmdline;
+	} else if (!comm.empty()) {
+		label = comm;
+	}
+	if (!label.empty()) {
+		cache[linuxPid] = label;
+		return label;
+	}
+	auto it = cache.find(linuxPid);
+	if (it != cache.end()) {
+		return it->second;
+	}
+	return "exited";
+}
+
 const char* callStatName(uint32_t raw) {
 	if (raw == XSIM_DSERVER_CALLNUM_ADDFILESIGS) {
 		return "XSIM_DSERVER_CALLNUM_ADDFILESIGS";
 	}
 	if (raw == XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID) {
 		return "XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID";
+	}
+	if (raw == XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD) {
+		return "XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD";
+	}
+	if (raw == XSIM_DSERVER_CALLNUM_UNTRACK_NAMED) {
+		return "XSIM_DSERVER_CALLNUM_UNTRACK_NAMED";
+	}
+	if (raw == XSIM_DSERVER_CALLNUM_MAP_NAMED) {
+		return "XSIM_DSERVER_CALLNUM_MAP_NAMED";
+	}
+	if (raw == XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY) {
+		return "XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY";
 	}
 	if (raw == dserver_callnum_invalid) {
 		return "other";
@@ -155,43 +302,182 @@ void dumpCallStats() {
 	struct StatEntry {
 		uint32_t raw;
 		uint64_t count;
+		uint64_t exec_count;
+		uint64_t total_ns;
+		uint64_t inline_count;
+		uint64_t fiber_count;
 	};
 	std::vector<StatEntry> entries;
 	entries.reserve(64);
 	for (size_t i = 0; i < XSIM_CALL_STAT_OTHER_SLOT; ++i) {
 		uint64_t count = stats.counts[i].load(std::memory_order_relaxed);
-		if (count == 0) {
+		uint64_t execCount = stats.exec_counts[i].load(std::memory_order_relaxed);
+		uint64_t totalNs = stats.total_ns[i].load(std::memory_order_relaxed);
+		if (count == 0 && execCount == 0 && totalNs == 0) {
 			continue;
 		}
 		uint32_t raw = stats.raw_callnums[i].load(std::memory_order_relaxed);
-		entries.push_back(StatEntry{raw, count});
+		entries.push_back(StatEntry{
+			raw,
+			count,
+			execCount,
+			totalNs,
+			stats.inline_counts[i].load(std::memory_order_relaxed),
+			stats.fiber_counts[i].load(std::memory_order_relaxed),
+		});
 	}
 	std::sort(entries.begin(), entries.end(), [](const StatEntry& a, const StatEntry& b) {
+		if (a.total_ns != b.total_ns) {
+			return a.total_ns > b.total_ns;
+		}
 		if (a.count != b.count) {
 			return a.count > b.count;
 		}
 		return a.raw < b.raw;
 	});
+	struct PidEntry {
+		int32_t linux_pid;
+		int32_t darwin_pid;
+		uint64_t count;
+		uint64_t total_ns;
+		std::string comm;
+	};
+	std::vector<PidEntry> pidEntries;
+	pidEntries.reserve(128);
+	for (size_t i = 0; i < XSIM_CALL_STAT_PID_SLOTS; ++i) {
+		int32_t lpid = stats.pid_slots[i].linux_pid.load(std::memory_order_acquire);
+		if (lpid == 0) {
+			continue;
+		}
+		uint64_t cnt = stats.pid_slots[i].count.load(std::memory_order_relaxed);
+		uint64_t ns = stats.pid_slots[i].total_ns.load(std::memory_order_relaxed);
+		if (cnt == 0 && ns == 0) {
+			continue;
+		}
+		int32_t dpid = stats.pid_slots[i].darwin_pid.load(std::memory_order_relaxed);
+		pidEntries.push_back(PidEntry{
+			lpid,
+			dpid,
+			cnt,
+			ns,
+			std::string(),
+		});
+	}
+	std::sort(pidEntries.begin(), pidEntries.end(), [](const PidEntry& a, const PidEntry& b) {
+		if (a.total_ns != b.total_ns) {
+			return a.total_ns > b.total_ns;
+		}
+		if (a.count != b.count) {
+			return a.count > b.count;
+		}
+		return a.linux_pid < b.linux_pid;
+	});
+	if (pidEntries.size() > 40) {
+		pidEntries.resize(40);
+	}
+	for (auto& p : pidEntries) {
+		p.comm = readPidLabel(p.linux_pid, stats.comm_cache);
+	}
+	struct MigEntry {
+		int32_t msgh_id;
+		uint64_t count;
+		uint64_t total_ns;
+	};
+	std::vector<MigEntry> migEntries;
+	migEntries.reserve(64);
+	for (size_t i = 0; i < XSIM_CALL_STAT_MIG_SLOTS; ++i) {
+		int32_t mid = stats.mig_slots[i].msgh_id.load(std::memory_order_acquire);
+		if (mid == 0) {
+			continue;
+		}
+		uint64_t cnt = stats.mig_slots[i].count.load(std::memory_order_relaxed);
+		uint64_t ns = stats.mig_slots[i].total_ns.load(std::memory_order_relaxed);
+		if (cnt == 0 && ns == 0) {
+			continue;
+		}
+		migEntries.push_back(MigEntry{mid, cnt, ns});
+	}
+	std::sort(migEntries.begin(), migEntries.end(), [](const MigEntry& a, const MigEntry& b) {
+		if (a.total_ns != b.total_ns) {
+			return a.total_ns > b.total_ns;
+		}
+		if (a.count != b.count) {
+			return a.count > b.count;
+		}
+		return a.msgh_id < b.msgh_id;
+	});
+	if (migEntries.size() > 30) {
+		migEntries.resize(30);
+	}
 	const uint64_t total = stats.total.load(std::memory_order_relaxed);
 	const uint64_t other = stats.counts[XSIM_CALL_STAT_OTHER_SLOT].load(std::memory_order_relaxed);
+	const uint64_t kernelAsyncCount = stats.kernel_async_count.load(std::memory_order_relaxed);
+	const uint64_t kernelAsyncNs = stats.kernel_async_ns.load(std::memory_order_relaxed);
+	const uint64_t fiberResumeCount = stats.fiber_resume_count.load(std::memory_order_relaxed);
+	const uint64_t fiberResumeNs = stats.fiber_resume_ns.load(std::memory_order_relaxed);
 	const std::string tmpPath = stats.output_path + ".tmp";
 	std::ofstream out(tmpPath, std::ios::out | std::ios::trunc);
 	if (!out.is_open()) {
 		return;
 	}
-	out << "{\n  \"total\": " << total << ",\n  \"other\": " << other << ",\n  \"calls\": [\n";
+	out << "{\n  \"total\": " << total
+	    << ",\n  \"other\": " << other
+	    << ",\n  \"kernel_async\": {\"count\": " << kernelAsyncCount << ", \"total_ns\": " << kernelAsyncNs << "}"
+	    << ",\n  \"fiber_resumes\": {\"count\": " << fiberResumeCount << ", \"total_ns\": " << fiberResumeNs << "}"
+	    << ",\n  \"calls\": [\n";
 	for (size_t i = 0; i < entries.size(); ++i) {
 		const auto& e = entries[i];
 		out << "    {\"number\": \"0x" << std::hex << e.raw << std::dec
 		    << "\", \"raw\": " << e.raw
 		    << ", \"name\": \"" << callStatName(e.raw)
-		    << "\", \"count\": " << e.count << "}";
+		    << "\", \"count\": " << e.count
+		    << ", \"exec_count\": " << e.exec_count
+		    << ", \"total_ns\": " << e.total_ns
+		    << ", \"inline_count\": " << e.inline_count
+		    << ", \"fiber_count\": " << e.fiber_count << "}";
 		if (i + 1 < entries.size()) {
 			out << ",";
 		}
 		out << "\n";
 	}
-	out << "  ]\n}\n";
+	out << "  ],\n  \"top_pids\": [\n";
+	for (size_t i = 0; i < pidEntries.size(); ++i) {
+		const auto& p = pidEntries[i];
+		out << "    {\"linux_pid\": " << p.linux_pid
+		    << ", \"darwin_pid\": " << p.darwin_pid
+		    << ", \"comm\": \"" << p.comm
+		    << "\", \"count\": " << p.count
+		    << ", \"total_ns\": " << p.total_ns << "}";
+		if (i + 1 < pidEntries.size()) {
+			out << ",";
+		}
+		out << "\n";
+	}
+	out << "  ],\n  \"top_mig\": [\n";
+	for (size_t i = 0; i < migEntries.size(); ++i) {
+		const auto& m = migEntries[i];
+		out << "    {\"msgh_id\": " << m.msgh_id
+		    << ", \"count\": " << m.count
+		    << ", \"total_ns\": " << m.total_ns << "}";
+		if (i + 1 < migEntries.size()) {
+			out << ",";
+		}
+		out << "\n";
+	}
+	static constexpr const char* kPhaseNames[6] = {
+		"consume", "catalog_bind", "adhoc_bind", "startup_inspect", "catalog_init", "exec_open"
+	};
+	out << "  ],\n  \"phase_stats\": {\n";
+	for (size_t i = 0; i < 6; ++i) {
+		out << "    \"" << kPhaseNames[i] << "\": {\"count\": "
+		    << stats.phase_counts[i].load(std::memory_order_relaxed)
+		    << ", \"total_ns\": " << stats.phase_ns[i].load(std::memory_order_relaxed) << "}";
+		if (i + 1 < 6) {
+			out << ",";
+		}
+		out << "\n";
+	}
+	out << "  }\n}\n";
 	out.close();
 	if (!out.good()) {
 		return;
@@ -205,24 +491,23 @@ inline void recordCallStat(uint32_t callnum) {
 	if (__builtin_expect(!stats.enabled, 1)) {
 		return;
 	}
-	size_t slot = XSIM_CALL_STAT_OTHER_SLOT;
-	const uint32_t masked = callnum & 0x7fffffffU;
-	if (masked < XSIM_CALL_STAT_LOW_LIMIT) {
-		slot = masked;
-	} else if (callnum >= 0x58530001U && callnum < 0x58530001U + XSIM_CALL_STAT_XSIM_COUNT) {
-		slot = XSIM_CALL_STAT_XSIM_BASE + (callnum - 0x58530001U);
-	} else if (callnum == dserver_callnum_s2c) {
-		slot = XSIM_CALL_STAT_S2C_SLOT;
-	} else if (callnum == dserver_callnum_push_reply) {
-		slot = XSIM_CALL_STAT_PUSH_REPLY_SLOT;
-	}
+	size_t slot = callStatSlot(callnum);
 	if (slot != XSIM_CALL_STAT_OTHER_SLOT && stats.raw_callnums[slot].load(std::memory_order_relaxed) == 0) {
 		stats.raw_callnums[slot].store(callnum, std::memory_order_relaxed);
 	}
 	stats.counts[slot].fetch_add(1, std::memory_order_relaxed);
 	const uint64_t total = stats.total.fetch_add(1, std::memory_order_relaxed) + 1;
-	if (total == 1000 || total == 5000 || (total % 25000U) == 0) {
+	if ((total % 200000U) == 0) {
+		stats.last_dump_ns.store(xsimCallStatNowNs(), std::memory_order_relaxed);
 		dumpCallStats();
+	} else if ((total & 4095U) == 0) {
+		uint64_t nowNs = xsimCallStatNowNs();
+		uint64_t prevNs = stats.last_dump_ns.load(std::memory_order_relaxed);
+		if (nowNs >= prevNs && (nowNs - prevNs) >= XSIM_CALL_STAT_DUMP_INTERVAL_NS) {
+			if (stats.last_dump_ns.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed)) {
+				dumpCallStats();
+			}
+		}
 	}
 }
 
@@ -489,7 +774,588 @@ void handleProcVerifyIdCall(DarlingServer::Message&& requestMessage) {
 	}).detach();
 }
 
+struct xsim_register_backing_fd_req_t {
+	uint32_t number;
+	int32_t pid;
+	int32_t tid;
+	uint32_t architecture;
+	uint64_t address;
+	uint64_t size;
+	uint32_t flags;
+	int32_t fd_index;
+};
+
+struct xsim_untrack_named_req_t {
+	uint32_t number;
+	int32_t pid;
+	int32_t tid;
+	uint32_t architecture;
+	uint64_t address;
+	uint64_t size;
+};
+
+struct xsim_vm_fast_reply_t {
+	uint32_t number;
+	int32_t code;
+};
+
+static_assert(sizeof(xsim_register_backing_fd_req_t) == 40, "unexpected xsim_register_backing_fd_req_t size");
+static_assert(sizeof(xsim_untrack_named_req_t) == 32, "unexpected xsim_untrack_named_req_t size");
+static_assert(sizeof(xsim_vm_fast_reply_t) == 8, "unexpected xsim_vm_fast_reply_t size");
+static_assert(sizeof(dserver_s2c_call_mmap_t) == 48, "unexpected dserver_s2c_call_mmap_t size");
+static_assert(sizeof(dserver_s2c_reply_mmap_t) == 40, "unexpected dserver_s2c_reply_mmap_t size");
+static_assert(sizeof(dserver_s2c_call_munmap_t) == 24, "unexpected dserver_s2c_call_munmap_t size");
+static_assert(sizeof(dserver_s2c_reply_munmap_t) == 28, "unexpected dserver_s2c_reply_munmap_t size");
+static_assert(sizeof(dserver_s2c_call_mprotect_t) == 32, "unexpected dserver_s2c_call_mprotect_t size");
+static_assert(sizeof(dserver_s2c_reply_mprotect_t) == 28, "unexpected dserver_s2c_reply_mprotect_t size");
+static_assert(sizeof(dserver_s2c_call_msync_t) == 32, "unexpected dserver_s2c_call_msync_t size");
+static_assert(sizeof(dserver_s2c_reply_msync_t) == 28, "unexpected dserver_s2c_reply_msync_t size");
+
+void sendVmFastReply(const DarlingServer::Address& replyAddr, uint32_t number, int32_t code) {
+	DarlingServer::Message reply(sizeof(xsim_vm_fast_reply_t), 0);
+	reply.setAddress(replyAddr);
+	xsim_vm_fast_reply_t payload{number, code};
+	std::memcpy(reply.data().data(), &payload, sizeof(payload));
+	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+}
+
+void handleRegisterBackingFdCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_register_backing_fd_req_t) ||
+	    requestMessage.descriptors().size() != 1) {
+		sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD, -EINVAL);
+		return;
+	}
+	xsim_register_backing_fd_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	if (req.fd_index != 0) {
+		sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD, -EINVAL);
+		return;
+	}
+	int fd = requestMessage.extractDescriptorAtIndex(0);
+	if (fd < 0) {
+		sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD, -EBADF);
+		return;
+	}
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found) {
+		::close(fd);
+		sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD, -ESRCH);
+		return;
+	}
+	int rc = (*found)->registerBackingFd(static_cast<uintptr_t>(req.address), req.size, fd);
+	sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD, rc);
+}
+
+void handleUntrackNamedCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_untrack_named_req_t) ||
+	    !requestMessage.descriptors().empty()) {
+		sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_UNTRACK_NAMED, -EINVAL);
+		return;
+	}
+	xsim_untrack_named_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found) {
+		sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_UNTRACK_NAMED, -ESRCH);
+		return;
+	}
+	int rc = (*found)->untrackNamedMappingVerified(req.address, req.size);
+	sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_UNTRACK_NAMED, rc);
+}
+
+struct xsim_map_named_req_t {
+	uint32_t number;
+	int32_t pid;
+	int32_t tid;
+	uint32_t architecture;
+	uint32_t port_name;
+	uint32_t flags;
+	uint64_t initial_size;
+	uint64_t offset;
+	uint64_t reserved_addr;
+	uint64_t reserved_size;
+	uint32_t copy;
+	int32_t cur_protection;
+	int32_t max_protection;
+	int32_t inheritance;
+	uint32_t mask;
+	uint32_t pad0;
+};
+
+struct xsim_map_named_reply_t {
+	uint32_t number;
+	int32_t code;
+	uint64_t file_offset;
+	uint64_t map_size;
+	uint64_t within_page;
+	int32_t linux_prot;
+	int32_t effective_max;
+	int32_t fd_index;
+	int32_t pad0;
+};
+
+static_assert(sizeof(xsim_map_named_req_t) == 80, "unexpected xsim_map_named_req_t size");
+static_assert(sizeof(xsim_map_named_reply_t) == 48, "unexpected xsim_map_named_reply_t size");
+
+void sendMapNamedReply(
+	const DarlingServer::Address& replyAddr,
+	int32_t code,
+	uint64_t fileOffset,
+	uint64_t mapSize,
+	uint64_t withinPage,
+	int32_t linuxProt,
+	int32_t effectiveMax,
+	int sendFd
+) {
+	DarlingServer::Message reply(sizeof(xsim_map_named_reply_t), (sendFd >= 0) ? 1 : 0);
+	reply.setAddress(replyAddr);
+	int32_t fdIndex = -1;
+	if (sendFd >= 0) {
+		reply.pushDescriptor(sendFd);
+		fdIndex = 0;
+	}
+	xsim_map_named_reply_t payload{
+		XSIM_DSERVER_CALLNUM_MAP_NAMED,
+		code,
+		fileOffset,
+		mapSize,
+		withinPage,
+		linuxProt,
+		effectiveMax,
+		fdIndex,
+		0,
+	};
+	std::memcpy(reply.data().data(), &payload, sizeof(payload));
+	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+}
+
+void handleMapNamedCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_map_named_req_t) ||
+	    !requestMessage.descriptors().empty()) {
+		sendMapNamedReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0, 0, 0, 0, 0, -1);
+		return;
+	}
+	xsim_map_named_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
+		sendMapNamedReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0, 0, 0, 0, 0, -1);
+		return;
+	}
+	std::shared_ptr<DarlingServer::Process> process = *found;
+	DarlingServer::Thread::kernelAsync([process, req, replyAddr]() {
+		const bool statsOn = DarlingServer::Call::callStatsEnabled();
+		const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+		int32_t code = 46; /* KERN_NOT_SUPPORTED */
+		int sendFd = -1;
+		uint64_t fileOffset = 0;
+		uint64_t mapSize = 0;
+		uint64_t withinPage = 0;
+		int linuxProt = 0;
+		int effectiveMax = 0;
+		dtape_task_t* task = process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
+		if (task) {
+			code = dtape_task_map_named_fast(
+				task,
+				req.port_name,
+				req.reserved_addr,
+				req.reserved_size,
+				req.initial_size,
+				static_cast<uint64_t>(req.mask),
+				static_cast<int>(req.flags),
+				req.offset,
+				static_cast<int>(req.copy),
+				req.cur_protection,
+				req.max_protection,
+				req.inheritance,
+				&sendFd,
+				&fileOffset,
+				&mapSize,
+				&withinPage,
+				&linuxProt,
+				&effectiveMax);
+			dtape_task_release(task);
+		}
+		if (code != 0 && sendFd >= 0) {
+			::close(sendFd);
+			sendFd = -1;
+		}
+		sendMapNamedReply(replyAddr, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax, sendFd);
+		if (statsOn) {
+			DarlingServer::Call::recordCallExecStats(
+				XSIM_DSERVER_CALLNUM_MAP_NAMED,
+				xsimCallStatNowNs() - t0,
+				/*isInline=*/true,
+				/*isKernel=*/false,
+				/*isResume=*/false,
+				process->id(),
+				process->nsid());
+		}
+	});
+}
+
+struct xsim_make_named_copy_req_t {
+	uint32_t number;
+	int32_t pid;
+	int32_t tid;
+	uint32_t architecture;
+	int32_t fd_index;
+	uint32_t protections;
+	uint64_t map_size;
+	uint64_t data_offset;
+};
+
+struct xsim_make_named_copy_reply_t {
+	uint32_t number;
+	int32_t code;
+	uint32_t port_name;
+	uint32_t reserved;
+};
+
+static_assert(sizeof(xsim_make_named_copy_req_t) == 40, "unexpected xsim_make_named_copy_req_t size");
+static_assert(sizeof(xsim_make_named_copy_reply_t) == 16, "unexpected xsim_make_named_copy_reply_t size");
+
+void sendMakeNamedCopyReply(
+	const DarlingServer::Address& replyAddr,
+	int32_t code,
+	uint32_t portName
+) {
+	DarlingServer::Message reply(sizeof(xsim_make_named_copy_reply_t), 0);
+	reply.setAddress(replyAddr);
+	xsim_make_named_copy_reply_t payload{
+		XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY,
+		code,
+		portName,
+		0,
+	};
+	std::memcpy(reply.data().data(), &payload, sizeof(payload));
+	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+}
+
+void handleMakeNamedCopyCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_make_named_copy_req_t) ||
+	    requestMessage.descriptors().size() != 1) {
+		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+		return;
+	}
+	xsim_make_named_copy_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	if (req.fd_index != 0) {
+		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+		return;
+	}
+	int fd = requestMessage.extractDescriptorAtIndex(0);
+	if (fd < 0) {
+		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+		return;
+	}
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
+		::close(fd);
+		sendMakeNamedCopyReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0);
+		return;
+	}
+	std::shared_ptr<DarlingServer::Process> process = *found;
+	DarlingServer::Thread::kernelAsync([process, req, fd, replyAddr]() {
+		const bool statsOn = DarlingServer::Call::callStatsEnabled();
+		const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+		int32_t code = 46; /* KERN_NOT_SUPPORTED */
+		uint32_t portName = 0;
+		dtape_task_t* task = process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
+		if (task) {
+			code = dtape_task_make_named_copy_fast(
+				task,
+				fd,
+				req.map_size,
+				req.data_offset,
+				req.protections,
+				&portName);
+			dtape_task_release(task);
+		} else {
+			::close(fd);
+		}
+		if (code != 0) {
+			portName = 0;
+		}
+		sendMakeNamedCopyReply(replyAddr, code, portName);
+		if (statsOn) {
+			DarlingServer::Call::recordCallExecStats(
+				XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY,
+				xsimCallStatNowNs() - t0,
+				/*isInline=*/true,
+				/*isKernel=*/false,
+				/*isResume=*/false,
+				process->id(),
+				process->nsid());
+		}
+	});
+}
+
+struct MainImageCommitJob {
+	std::shared_ptr<DarlingServer::Process> process;
+	DarlingServer::Address replyAddr;
+	int imageFd = -1;
+	bool callerMain = false;
+	uint64_t offset = 0;
+	uint64_t size = 0;
+	uintptr_t header = 0;
+	int32_t linuxPid = 0;
+	int32_t darwinPid = 0;
+};
+
+void sendMainImageCommitReply(
+	const DarlingServer::Address& replyAddr,
+	int code,
+	uint64_t epoch,
+	uint32_t auditPid,
+	uint32_t auditVersion,
+	uint32_t closed
+) {
+	DarlingServer::Message reply(sizeof(dserver_rpc_reply_main_image_commit_t), 0);
+	reply.setAddress(replyAddr);
+	auto* replyStruct = reinterpret_cast<dserver_rpc_reply_main_image_commit_t*>(reply.data().data());
+	replyStruct->header.number = dserver_callnum_main_image_commit;
+	replyStruct->header.code = code;
+	replyStruct->body.epoch = epoch;
+	replyStruct->body.audit_pid = auditPid;
+	replyStruct->body.audit_version = auditVersion;
+	replyStruct->body.closed = closed;
+	SavedReplyCapture::recordUnowned(reply);
+	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+}
+
+class MainImageCommitPool {
+public:
+	static constexpr size_t kWorkerCount = 4;
+
+	MainImageCommitPool() {
+		_workers.reserve(kWorkerCount);
+		for (size_t i = 0; i < kWorkerCount; ++i) {
+			_workers.emplace_back([this]() { workerLoop(); });
+		}
+	}
+
+	~MainImageCommitPool() {
+		{
+			std::lock_guard<std::mutex> lock(_mu);
+			_stopping = true;
+		}
+		_cv.notify_all();
+		for (auto& w : _workers) {
+			if (w.joinable()) {
+				w.join();
+			}
+		}
+		std::lock_guard<std::mutex> lock(_mu);
+		while (!_queue.empty()) {
+			if (_queue.front().imageFd >= 0) {
+				::close(_queue.front().imageFd);
+			}
+			_queue.pop_front();
+		}
+	}
+
+	void enqueue(MainImageCommitJob&& job) {
+		{
+			std::lock_guard<std::mutex> lock(_mu);
+			if (_stopping) {
+				if (job.imageFd >= 0) {
+					::close(job.imageFd);
+				}
+				return;
+			}
+			_queue.push_back(std::move(job));
+		}
+		_cv.notify_one();
+	}
+
+private:
+	void workerLoop() {
+		::pthread_setname_np(::pthread_self(), "xsim-main-img");
+		for (;;) {
+			MainImageCommitJob job;
+			{
+				std::unique_lock<std::mutex> lock(_mu);
+				_cv.wait(lock, [this]() { return _stopping || !_queue.empty(); });
+				if (_stopping && _queue.empty()) {
+					return;
+				}
+				job = std::move(_queue.front());
+				_queue.pop_front();
+			}
+			const bool statsOn = DarlingServer::Call::callStatsEnabled();
+			const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+			uint64_t epoch = 0;
+			uint32_t auditPid = 0;
+			uint32_t auditVersion = 0;
+			int code = -ESRCH;
+			uint32_t closed = 0;
+			if (job.process) {
+				code = job.process->commitMainImage(
+					job.imageFd,
+					job.callerMain,
+					job.offset,
+					job.size,
+					job.header,
+					epoch,
+					auditPid,
+					auditVersion);
+				closed = 1;
+			} else if (job.imageFd >= 0) {
+				::close(job.imageFd);
+			}
+			sendMainImageCommitReply(job.replyAddr, code, epoch, auditPid, auditVersion, closed);
+			if (statsOn) {
+				DarlingServer::Call::recordCallExecStats(
+					dserver_callnum_main_image_commit,
+					xsimCallStatNowNs() - t0,
+					/*isInline=*/true,
+					/*isKernel=*/false,
+					/*isResume=*/false,
+					job.linuxPid,
+					job.darwinPid);
+			}
+		}
+	}
+
+	std::mutex _mu;
+	std::condition_variable _cv;
+	std::deque<MainImageCommitJob> _queue;
+	std::vector<std::thread> _workers;
+	bool _stopping = false;
+};
+
+MainImageCommitPool& getMainImageCommitPool() {
+	static MainImageCommitPool pool;
+	return pool;
+}
+
 } // namespace
+
+extern "C" int xsim_dserver_mig_stats_enabled(void) {
+	return getCallStats().enabled ? 1 : 0;
+}
+
+extern "C" uint64_t xsim_dserver_mono_ns(void) {
+	return xsimCallStatNowNs();
+}
+
+extern "C" void xsim_dserver_record_phase_stat(int32_t kind, uint64_t ns) {
+	auto& stats = getCallStats();
+	if (__builtin_expect(!stats.enabled, 1) || kind < 0 || kind >= 6) {
+		return;
+	}
+	stats.phase_counts[kind].fetch_add(1, std::memory_order_relaxed);
+	stats.phase_ns[kind].fetch_add(ns, std::memory_order_relaxed);
+}
+
+extern "C" void xsim_dserver_record_mig_stat(int32_t msgh_id, uint64_t ns) {
+	auto& stats = getCallStats();
+	if (__builtin_expect(!stats.enabled, 1) || msgh_id == 0) {
+		return;
+	}
+	const uint32_t mask = static_cast<uint32_t>(XSIM_CALL_STAT_MIG_SLOTS - 1U);
+	uint32_t idx = (static_cast<uint32_t>(msgh_id) * 2654435761U) & mask;
+	for (size_t probe = 0; probe < XSIM_CALL_STAT_MIG_SLOTS; ++probe) {
+		auto& slot = stats.mig_slots[idx];
+		int32_t cur = slot.msgh_id.load(std::memory_order_acquire);
+		if (cur == msgh_id) {
+			slot.count.fetch_add(1, std::memory_order_relaxed);
+			slot.total_ns.fetch_add(ns, std::memory_order_relaxed);
+			return;
+		}
+		if (cur == 0) {
+			int32_t expected = 0;
+			if (slot.msgh_id.compare_exchange_strong(expected, msgh_id, std::memory_order_acq_rel)) {
+				slot.count.fetch_add(1, std::memory_order_relaxed);
+				slot.total_ns.fetch_add(ns, std::memory_order_relaxed);
+				return;
+			}
+			if (expected == msgh_id) {
+				slot.count.fetch_add(1, std::memory_order_relaxed);
+				slot.total_ns.fetch_add(ns, std::memory_order_relaxed);
+				return;
+			}
+		}
+		idx = (idx + 1U) & mask;
+	}
+}
+
+bool DarlingServer::Call::callStatsEnabled() {
+	return getCallStats().enabled;
+}
+
+void DarlingServer::Call::recordCallExecStats(
+	uint32_t callnum,
+	uint64_t execNs,
+	bool isInline,
+	bool isKernel,
+	bool isResume,
+	int32_t linuxPid,
+	int32_t darwinPid
+) {
+	auto& stats = getCallStats();
+	if (__builtin_expect(!stats.enabled, 1)) {
+		return;
+	}
+	if (isKernel) {
+		stats.kernel_async_count.fetch_add(1, std::memory_order_relaxed);
+		stats.kernel_async_ns.fetch_add(execNs, std::memory_order_relaxed);
+	}
+	if (isResume) {
+		stats.fiber_resume_count.fetch_add(1, std::memory_order_relaxed);
+		stats.fiber_resume_ns.fetch_add(execNs, std::memory_order_relaxed);
+	}
+	if (callnum != dserver_callnum_invalid) {
+		const size_t slot = callStatSlot(callnum);
+		if (slot != XSIM_CALL_STAT_OTHER_SLOT &&
+		    stats.raw_callnums[slot].load(std::memory_order_relaxed) == 0) {
+			stats.raw_callnums[slot].store(callnum, std::memory_order_relaxed);
+		}
+		stats.total_ns[slot].fetch_add(execNs, std::memory_order_relaxed);
+		if (!isResume) {
+			stats.exec_counts[slot].fetch_add(1, std::memory_order_relaxed);
+			if (isInline) {
+				stats.inline_counts[slot].fetch_add(1, std::memory_order_relaxed);
+			} else {
+				stats.fiber_counts[slot].fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+	const int32_t pidKey = isKernel ? -1 : linuxPid;
+	if (pidKey != 0) {
+		const uint32_t mask = static_cast<uint32_t>(XSIM_CALL_STAT_PID_SLOTS - 1U);
+		uint32_t idx = (static_cast<uint32_t>(pidKey) * 2654435761U) & mask;
+		for (size_t probe = 0; probe < XSIM_CALL_STAT_PID_SLOTS; ++probe) {
+			auto& slot = stats.pid_slots[idx];
+			int32_t cur = slot.linux_pid.load(std::memory_order_acquire);
+			if (cur == pidKey) {
+				slot.count.fetch_add(1, std::memory_order_relaxed);
+				slot.total_ns.fetch_add(execNs, std::memory_order_relaxed);
+				break;
+			}
+			if (cur == 0) {
+				int32_t expected = 0;
+				if (slot.linux_pid.compare_exchange_strong(expected, pidKey, std::memory_order_acq_rel)) {
+					slot.darwin_pid.store(isKernel ? 0 : darwinPid, std::memory_order_relaxed);
+					slot.count.fetch_add(1, std::memory_order_relaxed);
+					slot.total_ns.fetch_add(execNs, std::memory_order_relaxed);
+					break;
+				}
+				if (expected == pidKey) {
+					slot.count.fetch_add(1, std::memory_order_relaxed);
+					slot.total_ns.fetch_add(execNs, std::memory_order_relaxed);
+					break;
+				}
+			}
+			idx = (idx + 1U) & mask;
+		}
+	}
+}
 
 std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
 	if (requestMessage.data().size() < sizeof(dserver_rpc_callhdr_t)) {
@@ -504,6 +1370,22 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 	if (header->number == XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID) {
 		handleProcVerifyIdCall(std::move(requestMessage));
+		return nullptr;
+	}
+	if (header->number == XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD) {
+		handleRegisterBackingFdCall(std::move(requestMessage));
+		return nullptr;
+	}
+	if (header->number == XSIM_DSERVER_CALLNUM_UNTRACK_NAMED) {
+		handleUntrackNamedCall(std::move(requestMessage));
+		return nullptr;
+	}
+	if (header->number == XSIM_DSERVER_CALLNUM_MAP_NAMED) {
+		handleMapNamedCall(std::move(requestMessage));
+		return nullptr;
+	}
+	if (header->number == XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY) {
+		handleMakeNamedCopyCall(std::move(requestMessage));
 		return nullptr;
 	}
 	std::shared_ptr<Call> result = nullptr;
@@ -639,6 +1521,53 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
         Server::sharedInstance().sendMessage(std::move(reply));
         return nullptr;
     }
+
+	if (header->number == dserver_callnum_main_image_commit) {
+		const size_t msgSize = requestMessage.data().size();
+		bool descriptorShapeValid = false;
+		int imageFd = -1;
+		uint64_t offset = 0;
+		uint64_t size = 0;
+		uintptr_t imgHeader = 0;
+		if (msgSize >= sizeof(dserver_rpc_call_main_image_commit_t)) {
+			const auto* callStruct = reinterpret_cast<const dserver_rpc_call_main_image_commit_t*>(header);
+			descriptorShapeValid = (msgSize == sizeof(dserver_rpc_call_main_image_commit_t)) &&
+				requestMessage.descriptorCount() == 1 &&
+				callStruct->body.image == 0;
+			if (callStruct->body.image >= 0 &&
+				static_cast<size_t>(callStruct->body.image) < requestMessage.descriptorCount()) {
+				imageFd = requestMessage.extractDescriptorAtIndex(callStruct->body.image);
+			}
+			offset = callStruct->body.offset;
+			size = callStruct->body.size;
+			imgHeader = callStruct->body.header;
+		}
+		if (!process) {
+			if (imageFd >= 0) {
+				::close(imageFd);
+			}
+			sendMainImageCommitReply(requestMessage.address(), -ESRCH, 0, 0, 0, 0);
+			return nullptr;
+		}
+		const bool callerMain = thread &&
+			thread->process() == process &&
+			thread->id() == process->id() &&
+			header->pid == process->nsid() &&
+			header->tid == header->pid &&
+			descriptorShapeValid;
+		MainImageCommitJob job;
+		job.process = std::move(process);
+		job.replyAddr = requestMessage.address();
+		job.imageFd = imageFd;
+		job.callerMain = callerMain;
+		job.offset = offset;
+		job.size = size;
+		job.header = imgHeader;
+		job.linuxPid = job.process->id();
+		job.darwinPid = job.process->nsid();
+		getMainImageCommitPool().enqueue(std::move(job));
+		return nullptr;
+	}
 
 	if (callLog.isEnabled(DarlingServer::Log::Type::Debug)) {
 		auto pidString = (process) ? (std::to_string(process->id()) + " (" + std::to_string(process->nsid()) + ")") : (std::to_string(header->pid) + " (-1)");

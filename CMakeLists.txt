@@ -159,6 +159,7 @@ add_dependencies(darlingserver
 target_link_libraries(darlingserver PRIVATE
 	darlingserver_duct_tape
 	xsim_codesign
+	crypto
 )
 
 if (XSIM_RUNTIME_CATALOG)
@@ -172,6 +173,9 @@ endif()
 target_compile_options(darlingserver PRIVATE
 	-pthread
 	-std=c++17
+)
+target_compile_definitions(darlingserver PRIVATE
+	XSIM_USE_OPENSSL_SHA256=1
 )
 if (DSERVER_OPTIMIZE)
 	target_compile_options(darlingserver PRIVATE -O2)

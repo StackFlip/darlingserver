@@ -95,11 +95,51 @@ namespace DarlingServer {
 			uint64_t inode = 0;
 		};
 
+		struct RegisteredBackingKey {
+			uint32_t devMajor = 0;
+			uint32_t devMinor = 0;
+			uint64_t inode = 0;
+
+			bool operator==(const RegisteredBackingKey& other) const noexcept {
+				return devMajor == other.devMajor && devMinor == other.devMinor && inode == other.inode;
+			}
+		};
+
+		struct RegisteredBackingKeyHash {
+			size_t operator()(const RegisteredBackingKey& key) const noexcept {
+				uint64_t h = key.inode;
+				h ^= (static_cast<uint64_t>(key.devMajor) << 32) ^ static_cast<uint64_t>(key.devMinor);
+				h *= 0x9e3779b97f4a7c15ULL;
+				return static_cast<size_t>(h ^ (h >> 32));
+			}
+		};
+
+		struct RegisteredBackingEntry {
+			std::shared_ptr<FD> fd;
+			bool writable = false;
+		};
+
+		struct NamedMappingEntry {
+			uint64_t address = 0;
+			uint64_t size = 0;
+			int maximum = 0;
+		};
+
 	private:
 		pid_t _pid;
 		pid_t _nspid;
 		EternalID _eid;
 		std::shared_ptr<FD> _pidfd;
+		mutable std::mutex _procFdLock;
+		mutable std::shared_ptr<FD> _mapsFd;
+		mutable std::shared_ptr<FD> _linuxPidFd;
+		mutable std::mutex _backingCacheLock;
+		std::unordered_map<RegisteredBackingKey, RegisteredBackingEntry, RegisteredBackingKeyHash> _registeredBackings;
+		size_t _registeredBackingsPruneWatermark = 256;
+		std::atomic<bool> _backingPruneInFlight{false};
+		mutable std::mutex _namedMappingsLock;
+		std::vector<NamedMappingEntry> _namedMappings;
+		std::mutex _startupCommitLock;
 		mutable std::shared_mutex _rwlock;
 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 		std::string _cachedVchrootPath;
@@ -245,6 +285,24 @@ namespace DarlingServer {
 
 		MemoryInfo memoryInfo() const;
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+		std::shared_ptr<FD> cachedProcMapsFd() const;
+		void invalidateProcMapsFd(const std::shared_ptr<FD>& stale) const;
+		std::shared_ptr<FD> cachedLinuxPidFd() const;
+
+		int registerBackingFd(uintptr_t address, uint64_t size, int fd);
+		void cacheRegisteredBackingFd(uint32_t devMajor, uint32_t devMinor, uint64_t inode, int fd, bool writable);
+		bool hasRegisteredBacking(uint32_t devMajor, uint32_t devMinor, uint64_t inode, bool writable) const;
+		int lookupRegisteredBackingFd(uint32_t devMajor, uint32_t devMinor, uint64_t inode, bool writable) const;
+		void pruneRegisteredBackings();
+		void clearRegisteredBackings();
+
+		bool namedMappingOverlap(uint64_t address, uint64_t size) const;
+		bool namedMappingHasPartialOverlap(uint64_t start, uint64_t end) const;
+		void namedMappingAdd(uint64_t address, uint64_t size, int maximum);
+		void namedMappingRemoveCovered(uint64_t start, uint64_t end);
+		int namedMappingCheckProtect(uint64_t start, uint64_t size, bool setMaximum, int newProtection) const;
+		int untrackNamedMappingVerified(uint64_t address, uint64_t size);
+		void clearNamedMappings();
 
 		std::shared_ptr<Process> tracerProcess() const;
 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);

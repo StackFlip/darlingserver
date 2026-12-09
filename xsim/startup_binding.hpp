@@ -8,6 +8,7 @@
 #include "loader_sha256.hpp"
 #include "map_identity.hpp"
 #include "proc_platform.hpp"
+#include "procmap_query.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -189,23 +190,37 @@ public:
         if (::fstat(main_->value, &file)) return errno;
         if (static_cast<uint64_t>(file.st_dev) != receipt_.device || file.st_ino != receipt_.inode)
             return ESTALE;
-        std::ifstream maps("/proc/" + std::to_string(pid_) + "/maps");
-        std::string line;
         bool matched = false;
-        while (std::getline(maps, line)) {
-            unsigned long begin, end, offset;
-            unsigned deviceMajor, deviceMinor;
-            unsigned long long inode;
-            char permissions[5]{};
-            if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu", &begin, &end,
-                    permissions, &offset, &deviceMajor, &deviceMinor, &inode) != 7) continue;
-            if (receipt_.header < begin || receipt_.header >= end) continue;
-            matched = end - receipt_.header >= 32 && permissions[0] == 'r' && permissions[2] == 'x' &&
-                permissions[3] == 'p' && inode == receipt_.mapInode &&
-                deviceMajor == receipt_.mapDeviceMajor &&
-                deviceMinor == receipt_.mapDeviceMinor && receipt_.offset >= receipt_.header - begin &&
-                offset == receipt_.offset - (receipt_.header - begin);
-            break;
+        xsim_procmap_query q{};
+        const auto qres = procmapQueryPid(pid_, static_cast<uint64_t>(receipt_.header), 0, q);
+        if (qres == ProcmapQueryResult::Found) {
+            matched = q.vma_end - receipt_.header >= 32 &&
+                (q.vma_flags & kProcmapQueryVmaReadable) &&
+                (q.vma_flags & kProcmapQueryVmaExecutable) &&
+                !(q.vma_flags & kProcmapQueryVmaShared) &&
+                q.inode == receipt_.mapInode &&
+                q.dev_major == receipt_.mapDeviceMajor &&
+                q.dev_minor == receipt_.mapDeviceMinor &&
+                receipt_.offset >= receipt_.header - q.vma_start &&
+                q.vma_offset == receipt_.offset - (receipt_.header - q.vma_start);
+        } else if (qres == ProcmapQueryResult::Unsupported) {
+            std::ifstream maps("/proc/" + std::to_string(pid_) + "/maps");
+            std::string line;
+            while (std::getline(maps, line)) {
+                unsigned long begin, end, offset;
+                unsigned deviceMajor, deviceMinor;
+                unsigned long long inode;
+                char permissions[5]{};
+                if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu", &begin, &end,
+                        permissions, &offset, &deviceMajor, &deviceMinor, &inode) != 7) continue;
+                if (receipt_.header < begin || receipt_.header >= end) continue;
+                matched = end - receipt_.header >= 32 && permissions[0] == 'r' && permissions[2] == 'x' &&
+                    permissions[3] == 'p' && inode == receipt_.mapInode &&
+                    deviceMajor == receipt_.mapDeviceMajor &&
+                    deviceMinor == receipt_.mapDeviceMinor && receipt_.offset >= receipt_.header - begin &&
+                    offset == receipt_.offset - (receipt_.header - begin);
+                break;
+            }
         }
         if (!matched) return ESTALE;
         if ((error = loader.matches(pid_))) return error;
@@ -253,24 +268,36 @@ public:
                 header[5] > size - sizeof(header)) return ENOEXEC;
         size_t covered = sizeof(header) + header[5];
         if (address > static_cast<uintptr_t>(INT64_MAX) - covered) return EINVAL;
-        std::ifstream maps("/proc/" + std::to_string(pid_) + "/maps");
         stage_ = "header-mapping";
-        std::string line;
         bool matched = false;
         MapFileIdentity mapId{};
-        while (std::getline(maps, line)) {
-            unsigned long begin, end, mapOffset;
-            unsigned devMajor, devMinor;
-            unsigned long long inode;
-            char permissions[5]{};
-            if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu", &begin, &end,
-                    permissions, &mapOffset, &devMajor, &devMinor, &inode) != 7) continue;
-            if (address < begin || address >= end) continue;
-            matched = covered <= end - address && permissions[0] == 'r' &&
-                permissions[2] == 'x' && permissions[3] == 'p' &&
-                mapEntryMatchesFd(fd, disk, devMajor, devMinor, inode, mapId) &&
-                offset >= address - begin && mapOffset == offset - (address - begin);
-            break;
+        xsim_procmap_query q{};
+        const auto qres = procmapQueryPid(pid_, static_cast<uint64_t>(address), 0, q);
+        if (qres == ProcmapQueryResult::Found) {
+            matched = covered <= q.vma_end - address &&
+                (q.vma_flags & kProcmapQueryVmaReadable) &&
+                (q.vma_flags & kProcmapQueryVmaExecutable) &&
+                !(q.vma_flags & kProcmapQueryVmaShared) &&
+                mapEntryMatchesFd(fd, disk, q.dev_major, q.dev_minor, q.inode, mapId) &&
+                offset >= address - q.vma_start &&
+                q.vma_offset == offset - (address - q.vma_start);
+        } else if (qres == ProcmapQueryResult::Unsupported) {
+            std::ifstream maps("/proc/" + std::to_string(pid_) + "/maps");
+            std::string line;
+            while (std::getline(maps, line)) {
+                unsigned long begin, end, mapOffset;
+                unsigned devMajor, devMinor;
+                unsigned long long inode;
+                char permissions[5]{};
+                if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu", &begin, &end,
+                        permissions, &mapOffset, &devMajor, &devMinor, &inode) != 7) continue;
+                if (address < begin || address >= end) continue;
+                matched = covered <= end - address && permissions[0] == 'r' &&
+                    permissions[2] == 'x' && permissions[3] == 'p' &&
+                    mapEntryMatchesFd(fd, disk, devMajor, devMinor, inode, mapId) &&
+                    offset >= address - begin && mapOffset == offset - (address - begin);
+                break;
+            }
         }
         if (!matched) return ESTALE;
         stage_ = "header-bytes";

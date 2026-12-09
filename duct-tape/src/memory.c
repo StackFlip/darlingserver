@@ -13,6 +13,9 @@
 
 #include <mach_debug/mach_debug.h>
 #include <kern/ipc_kobject.h>
+#include <ipc/ipc_object.h>
+#include <ipc/ipc_port.h>
+#include <mach/mach_port.h>
 #include <mach/memory_object_types.h>
 
 struct zone {
@@ -653,16 +656,24 @@ static int dtape_backing_cache_lookup(vm_map_t map, uint32_t dev_major, uint32_t
 	if (!map || map == kernel_map || inode == 0) {
 		return -1;
 	}
-	for (dtape_backing_cache_entry_t* node = map->backing_cache; node; node = node->next) {
+	dtape_backing_cache_entry_t** prev = &map->backing_cache;
+	for (dtape_backing_cache_entry_t* node = map->backing_cache; node; ) {
 		if (node->dev_major == dev_major && node->dev_minor == dev_minor && node->inode == inode) {
 			if (writable && !node->writable) {
 				return -1;
+			}
+			if (node != map->backing_cache) {
+				*prev = node->next;
+				node->next = map->backing_cache;
+				map->backing_cache = node;
 			}
 			if (!writable && node->writable) {
 				return dtape_reopen_descriptor_readonly(node->fd);
 			}
 			return fcntl(node->fd, DTAPE_F_DUPFD_CLOEXEC, 0);
 		}
+		prev = &node->next;
+		node = node->next;
 	}
 	return -1;
 };
@@ -698,17 +709,27 @@ static kern_return_t vm_map_remove_xsim_unlocked(vm_map_t map, vm_map_offset_t s
 kern_return_t vm_map_remove(vm_map_t map, vm_map_offset_t start, vm_map_offset_t end, boolean_t flags) {
  dtape_named_vm_lock(map);
  if (map && map != kernel_map) {
-  for (dtape_named_mapping_t* p = map->named_mappings; p; p = p->next)
-   if (start < p->address + p->size && p->address < end && (start > p->address || end < p->address + p->size)) {
+  if (dtape_hooks->task_named_has_partial_overlap && map->dtape_task) {
+   if (dtape_hooks->task_named_has_partial_overlap(map->dtape_task->context, start, end)) {
     dtape_named_vm_unlock(map); return KERN_NOT_SUPPORTED;
    }
+  } else {
+   for (dtape_named_mapping_t* p = map->named_mappings; p; p = p->next)
+    if (start < p->address + p->size && p->address < end && (start > p->address || end < p->address + p->size)) {
+     dtape_named_vm_unlock(map); return KERN_NOT_SUPPORTED;
+    }
+  }
  }
  kern_return_t result = vm_map_remove_xsim_unlocked(map, start, end, flags);
  if (result == KERN_SUCCESS && map && map != kernel_map) {
-  dtape_named_mapping_t** cursor = &map->named_mappings;
-  while (*cursor) {
-   dtape_named_mapping_t* p = *cursor;
-   if (start <= p->address && p->address + p->size <= end) {*cursor = p->next; free(p);} else cursor = &p->next;
+  if (dtape_hooks->task_named_remove_covered && map->dtape_task) {
+   dtape_hooks->task_named_remove_covered(map->dtape_task->context, start, end);
+  } else {
+   dtape_named_mapping_t** cursor = &map->named_mappings;
+   while (*cursor) {
+    dtape_named_mapping_t* p = *cursor;
+    if (start <= p->address && p->address + p->size <= end) {*cursor = p->next; free(p);} else cursor = &p->next;
+   }
   }
  }
  dtape_named_vm_unlock(map); return result;
@@ -751,13 +772,46 @@ kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach
  * /proc/<pid>/map_files (CAP_SYS_ADMIN) and never copies page contents.
  */
 
-static int dtape_open_region_backing(vm_map_t target_map, const dtape_memory_region_info_t* region, bool writable) {
+static int dtape_open_region_backing(vm_map_t target_map, const dtape_memory_region_info_t* region, bool writable, uint32_t* out_maj, uint32_t* out_min, uint64_t* out_ino, int* out_kind) {
 	dtape_task_t* task = target_map->dtape_task;
 	uint64_t end = region->start_address + region->page_count * (uint64_t)sysconf(_SC_PAGESIZE);
 	int pid = dtape_hooks->task_linux_pid(task->context);
 
+	if (out_maj) *out_maj = region->dev_major;
+	if (out_min) *out_min = region->dev_minor;
+	if (out_ino) *out_ino = region->inode;
+	if (out_kind) *out_kind = 4;
+
 	if (pid <= 0) {
 		return -1;
+	}
+
+	if (dtape_hooks->task_lookup_registered_backing) {
+		if (region->inode != 0) {
+			int reg_fd = dtape_hooks->task_lookup_registered_backing(
+				task->context, region->dev_major, region->dev_minor, region->inode, writable);
+			if (reg_fd >= 0) {
+				if (out_kind) *out_kind = 3;
+				if (out_maj) *out_maj = region->dev_major;
+				if (out_min) *out_min = region->dev_minor;
+				if (out_ino) *out_ino = region->inode;
+				return reg_fd;
+			}
+		} else if (dtape_hooks->task_vma_identity) {
+			uint32_t maj = 0, min = 0;
+			uint64_t ino = 0;
+			if (dtape_hooks->task_vma_identity(task->context, region->start_address, end, &maj, &min, &ino) && ino != 0) {
+				int reg_fd = dtape_hooks->task_lookup_registered_backing(
+					task->context, maj, min, ino, writable);
+				if (reg_fd >= 0) {
+					if (out_kind) *out_kind = 3;
+					if (out_maj) *out_maj = maj;
+					if (out_min) *out_min = min;
+					if (out_ino) *out_ino = ino;
+					return reg_fd;
+				}
+			}
+		}
 	}
 
 	if (!dtape_map_files_blocked && dtape_hooks->task_map_files_blocked && dtape_hooks->task_map_files_blocked()) {
@@ -768,6 +822,10 @@ static int dtape_open_region_backing(vm_map_t target_map, const dtape_memory_reg
 		if (region->inode != 0) {
 			int cached = dtape_backing_cache_lookup(target_map, region->dev_major, region->dev_minor, region->inode, writable);
 			if (cached >= 0) {
+				if (out_kind) *out_kind = 3;
+				if (out_maj) *out_maj = region->dev_major;
+				if (out_min) *out_min = region->dev_minor;
+				if (out_ino) *out_ino = region->inode;
 				return cached;
 			}
 		} else if (dtape_hooks->task_vma_identity) {
@@ -776,6 +834,10 @@ static int dtape_open_region_backing(vm_map_t target_map, const dtape_memory_reg
 			if (dtape_hooks->task_vma_identity(task->context, region->start_address, end, &maj, &min, &ino) && ino != 0) {
 				int cached = dtape_backing_cache_lookup(target_map, maj, min, ino, writable);
 				if (cached >= 0) {
+					if (out_kind) *out_kind = 3;
+					if (out_maj) *out_maj = maj;
+					if (out_min) *out_min = min;
+					if (out_ino) *out_ino = ino;
 					return cached;
 				}
 			}
@@ -805,18 +867,29 @@ static int dtape_open_region_backing(vm_map_t target_map, const dtape_memory_reg
 		if (blocked) {
 			dtape_map_files_blocked = true;
 		}
+		if (out_maj) *out_maj = maj;
+		if (out_min) *out_min = min;
+		if (out_ino) *out_ino = ino;
 		if (fd < 0 && ino != 0 && target_map->backing_cache) {
 			if (cache_fd >= 0) {
 				close(cache_fd);
 			}
 			fd = dtape_backing_cache_lookup(target_map, maj, min, ino, writable);
 			if (fd >= 0) {
+				if (out_kind) *out_kind = 3;
 				return fd;
 			}
 		}
+		if (fd >= 0 && out_kind) {
+			*out_kind = 4;
+		}
 		if (fd >= 0 && cache_fd >= 0) {
 			if (ino != 0) {
-				dtape_backing_cache_put(target_map, maj, min, ino, cache_fd, cache_writable);
+				if (dtape_hooks->task_cache_registered_backing) {
+					dtape_hooks->task_cache_registered_backing(task->context, maj, min, ino, cache_fd, cache_writable);
+				} else {
+					dtape_backing_cache_put(target_map, maj, min, ino, cache_fd, cache_writable);
+				}
 			} else {
 				close(cache_fd);
 			}
@@ -877,6 +950,54 @@ static int dtape_linux_protection(vm_prot_t protection) {
 #include "named-create.h"
 #include "memory-entry-share.h"
 
+static kern_return_t dtape_alloc_named_entry_port(
+	boolean_t make_copy,
+	uint64_t data_offset,
+	vm_prot_t protections,
+	uint64_t map_size,
+	int fd,
+	uint64_t backing_offset,
+	uint32_t backing_maj,
+	uint32_t backing_min,
+	uint64_t backing_ino,
+	ipc_port_t* out_handle
+) {
+	vm_named_entry_t entry = kalloc(sizeof(*entry));
+	if (!entry) {
+		close(fd);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	memset(entry, 0, sizeof(*entry));
+	named_entry_lock_init(entry);
+	entry->backing.copy = VM_MAP_COPY_NULL;
+	entry->is_object = FALSE;
+	entry->is_sub_map = FALSE;
+	entry->is_copy = make_copy;
+	entry->internal = FALSE;
+	entry->offset = 0;
+	entry->data_offset = data_offset;
+	entry->protection = protections;
+	entry->size = map_size;
+	entry->ref_count = 1;
+	entry->dtape_purgable_state = VM_PURGABLE_DENY;
+	entry->dtape_backing_fd = fd;
+	entry->dtape_backing_offset = backing_offset;
+	entry->dtape_backing_dev_major = backing_maj;
+	entry->dtape_backing_dev_minor = backing_min;
+	entry->dtape_backing_inode = backing_ino;
+
+	ipc_port_t handle = ipc_kobject_alloc_port((ipc_kobject_t)entry, IKOT_NAMED_ENTRY,
+		IPC_KOBJECT_ALLOC_MAKE_SEND | IPC_KOBJECT_ALLOC_NSREQUEST);
+	if (!IP_VALID(handle)) {
+		named_entry_lock_destroy(entry);
+		kfree(entry, sizeof(*entry));
+		close(fd);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	*out_handle = handle;
+	return KERN_SUCCESS;
+}
+
 static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, memory_object_size_t* size, memory_object_offset_t offset, vm_prot_t permission, ipc_port_t* object_handle, ipc_port_t parent_entry) {
 	memory_object_size_t requested = *size;
 	vm_prot_t protections = permission & VM_PROT_ALL;
@@ -884,7 +1005,6 @@ static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, 
 	uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
 	uint64_t map_start, map_end, map_size, region_end;
 	dtape_memory_region_info_t region;
-	vm_named_entry_t entry;
 	ipc_port_t handle = IPC_PORT_NULL;
 	int fd;
 
@@ -920,65 +1040,63 @@ static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, 
 	map_end &= ~(page_size - 1);
 	map_size = map_end - map_start;
 
-	if (!dtape_hooks->task_get_memory_region_info(target_map->dtape_task->context, map_start, &region)) {
-		return KERN_INVALID_ADDRESS;
-	}
-	region_end = region.start_address + region.page_count * page_size;
-
-	/* XNU can extract several map entries; this backend shares one actual mapping. */
-	if (region.start_address > map_start || region_end < map_end) {
-		dtape_log_debug("make_memory_entry: range 0x%llx+0x%llx spans more than one actual mapping", (unsigned long long)map_start, (unsigned long long)map_size);
-		return KERN_NOT_SUPPORTED;
-	}
+	uint32_t backing_maj = 0, backing_min = 0;
+	uint64_t backing_ino = 0;
+	uint64_t entry_backing_offset = 0;
 
 	if (make_copy) {
-		/* XNU vm_memory_entry.c:534-556 snapshots with vm_map_copyin and
-		 * stores the requested entry protections, independently of the
-		 * source's WRITE permission. Reading still requires source READ. */
-		if (!(dtape_region_vm_protection(&region) & VM_PROT_READ)) return KERN_PROTECTION_FAILURE;
 		fd = dtape_named_copy_fd(target_map, map_start, map_size);
-		if (fd < 0) return KERN_RESOURCE_SHORTAGE;
+		if (fd < 0) {
+			if (!dtape_hooks->task_get_memory_region_info(target_map->dtape_task->context, map_start, &region)) {
+				return KERN_INVALID_ADDRESS;
+			}
+			region_end = region.start_address + region.page_count * page_size;
+			if (region.start_address > map_start || region_end < map_end) {
+				dtape_log_debug("make_memory_entry: range 0x%llx+0x%llx spans more than one actual mapping", (unsigned long long)map_start, (unsigned long long)map_size);
+				return KERN_NOT_SUPPORTED;
+			}
+			if (!(dtape_region_vm_protection(&region) & VM_PROT_READ)) return KERN_PROTECTION_FAILURE;
+			return KERN_RESOURCE_SHORTAGE;
+		}
 	} else {
+		if (!dtape_hooks->task_get_memory_region_info(target_map->dtape_task->context, map_start, &region)) {
+			return KERN_INVALID_ADDRESS;
+		}
+		region_end = region.start_address + region.page_count * page_size;
+
+		/* XNU can extract several map entries; this backend shares one actual mapping. */
+		if (region.start_address > map_start || region_end < map_end) {
+			dtape_log_debug("make_memory_entry: range 0x%llx+0x%llx spans more than one actual mapping", (unsigned long long)map_start, (unsigned long long)map_size);
+			return KERN_NOT_SUPPORTED;
+		}
+
 		unsigned int granted;
+		int backing_kind = 4;
 		/* VM_PROT_IS_MASK: libxpc's xpc_shmem_create_readonly asks READ|IS_MASK|VM_SHARE
 		 * (libxpc 0x18cc2); measured 2026-11-20 on the icon store mapping. */
 		if (!xsim_share_grant((unsigned int)permission, (unsigned int)dtape_region_vm_protection(&region), &granted)) return KERN_PROTECTION_FAILURE;
 		protections = (vm_prot_t)granted;
 		/* A COPY snapshot does not supply the missing private SHARE backend. */
 		if (!region.shared) return KERN_NOT_SUPPORTED;
-		fd = dtape_open_region_backing(target_map, &region, (protections & VM_PROT_WRITE) != 0);
-		if (fd < 0) return KERN_NOT_SUPPORTED;
+		fd = dtape_open_region_backing(target_map, &region, (protections & VM_PROT_WRITE) != 0, &backing_maj, &backing_min, &backing_ino, &backing_kind);
+		if (fd < 0) {
+			return KERN_NOT_SUPPORTED;
+		}
+		entry_backing_offset = region.map_offset + (map_start - region.start_address);
 	}
 
-	entry = kalloc(sizeof(*entry));
-	if (!entry) {
-		close(fd);
-		return KERN_RESOURCE_SHORTAGE;
+	uint64_t data_offset = (permission & MAP_MEM_USE_DATA_ADDR) ? offset - map_start : 0;
+	kern_return_t alloc_kr = dtape_alloc_named_entry_port(
+		make_copy, data_offset, protections, map_size, fd, entry_backing_offset,
+		backing_maj, backing_min, backing_ino, &handle);
+	if (alloc_kr != KERN_SUCCESS) {
+		return alloc_kr;
 	}
-	memset(entry, 0, sizeof(*entry));
-	named_entry_lock_init(entry);
-	entry->backing.copy = VM_MAP_COPY_NULL;
-	entry->is_object = FALSE;
-	entry->is_sub_map = FALSE;
-	entry->is_copy = make_copy;
-	entry->internal = FALSE;
-	entry->offset = 0;
-	entry->data_offset = (permission & MAP_MEM_USE_DATA_ADDR) ? offset - map_start : 0;
-	entry->protection = protections;
-	entry->size = map_size;
-	entry->ref_count = 1;
-	entry->dtape_purgable_state = VM_PURGABLE_DENY;
-	entry->dtape_backing_fd = fd;
-	entry->dtape_backing_offset = make_copy ? 0 : region.map_offset + (map_start - region.start_address);
-
-	/* A naked send right travels back to the caller as MOVE_SEND; the
-	 * no-senders notification destroys the entry (ipc_kobject.c IKOT_NAMED_ENTRY). */
-	handle = ipc_kobject_alloc_port((ipc_kobject_t)entry, IKOT_NAMED_ENTRY, IPC_KOBJECT_ALLOC_MAKE_SEND | IPC_KOBJECT_ALLOC_NSREQUEST);
 
 	/* vm_memory_entry.c:903-904: report the extent after the data offset.
 	 * Mapping without VM_FLAGS_RETURN_DATA_ADDR still starts at the page
 	 * base (vm_map.c:4165-4173). RETURN_DATA_ADDR maps the byte offset. */
-	*size = map_size - entry->data_offset;
+	*size = map_size - data_offset;
 	*object_handle = handle;
 	return KERN_SUCCESS;
 };
@@ -1128,13 +1246,13 @@ static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mac
 	fd = entry->dtape_backing_fd;
 	uint64_t file_offset = entry->dtape_backing_offset + page_offset;
 	int private_fd = -1;
-	if (entry->is_copy && copy) {
+	if (entry->is_copy && copy && (max_protection & VM_PROT_WRITE)) {
 		private_fd = dtape_named_copy_clone(fd, file_offset, map_size);
 		if (private_fd < 0) return KERN_RESOURCE_SHORTAGE;
 		fd = private_fd;
 		file_offset = 0;
 	}
-	if (!(max_protection & VM_PROT_WRITE) && (entry->protection & VM_PROT_WRITE)) {
+	if (!(max_protection & VM_PROT_WRITE) && ((entry->protection & VM_PROT_WRITE) || (entry->is_copy && copy))) {
 		temporary = dtape_reopen_descriptor_readonly(fd);
 		if (temporary < 0) { if (private_fd >= 0) close(private_fd); return KERN_RESOURCE_SHORTAGE; }
 		fd = temporary;
@@ -1158,40 +1276,421 @@ static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mac
 kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance) {
  if (target_map != current_map()) return KERN_NOT_SUPPORTED;
  dtape_named_vm_lock(target_map);
- if (!(flags & VM_FLAGS_ANYWHERE) && dtape_named_overlap(target_map, *address, initial_size)) {
+ bool has_named_overlap = (dtape_hooks->task_named_overlap && target_map->dtape_task)
+  ? dtape_hooks->task_named_overlap(target_map->dtape_task->context, *address, initial_size)
+  : dtape_named_overlap(target_map, *address, initial_size);
+ if (!(flags & VM_FLAGS_ANYWHERE) && has_named_overlap) {
   dtape_named_vm_unlock(target_map); return KERN_NOT_SUPPORTED;
  }
- dtape_named_mapping_t* tracking = calloc(1, sizeof(*tracking));
- if (!tracking) {dtape_named_vm_unlock(target_map); return KERN_RESOURCE_SHORTAGE;}
+ dtape_named_mapping_t* tracking = NULL;
+ if (!dtape_hooks->task_named_add || !target_map->dtape_task) {
+  tracking = calloc(1, sizeof(*tracking));
+  if (!tracking) {dtape_named_vm_unlock(target_map); return KERN_RESOURCE_SHORTAGE;}
+ }
  vm_prot_t effective_max = max_protection;
  kern_return_t result = mach_vm_map_external_xsim_unlocked(target_map, address, initial_size, mask, flags, port, offset, copy, cur_protection, max_protection, inheritance, &effective_max);
- if (result == KERN_SUCCESS) {
-  tracking->address = *address & ~4095ULL;
-  tracking->size = (initial_size + (*address & 4095ULL) + 4095) & ~4095ULL;
-  tracking->maximum = effective_max;
-  tracking->next = target_map->named_mappings;
-  target_map->named_mappings = tracking;
-  if (!dtape_map_files_blocked && dtape_hooks->task_map_files_blocked && dtape_hooks->task_map_files_blocked()) {
-   dtape_map_files_blocked = true;
-  }
-  if (dtape_map_files_blocked && dtape_hooks->task_vma_identity && IP_VALID(port) && ip_kotype(port) == IKOT_NAMED_ENTRY) {
-   vm_named_entry_t mapped_entry = (vm_named_entry_t)ip_get_kobject(port);
-   if (mapped_entry && mapped_entry->dtape_backing_fd >= 0 && !(mapped_entry->is_copy && copy)) {
-    uint32_t maj = 0, min = 0;
-    uint64_t ino = 0;
-    if (dtape_hooks->task_vma_identity(target_map->dtape_task->context, tracking->address, tracking->address + tracking->size, &maj, &min, &ino) && ino != 0) {
-     bool cache_w = ((effective_max & VM_PROT_WRITE) != 0) && ((mapped_entry->protection & VM_PROT_WRITE) != 0);
-     int cfd = cache_w ? fcntl(mapped_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0)
-                       : ((mapped_entry->protection & VM_PROT_WRITE) ? dtape_reopen_descriptor_readonly(mapped_entry->dtape_backing_fd)
-                                                                     : fcntl(mapped_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0));
-     if (cfd >= 0) {
-      dtape_backing_cache_put(target_map, maj, min, ino, cfd, cache_w);
-     }
-    }
-   }
-  }
- } else free(tracking);
- dtape_named_vm_unlock(target_map); return result;
+	if (result == KERN_SUCCESS) {
+		uint64_t map_base = *address & ~4095ULL;
+		uint64_t map_rounded = (initial_size + (*address & 4095ULL) + 4095ULL) & ~4095ULL;
+		if (dtape_hooks->task_named_add && target_map->dtape_task) {
+			dtape_hooks->task_named_add(target_map->dtape_task->context, map_base, map_rounded, effective_max);
+		} else {
+			tracking->address = map_base;
+			tracking->size = map_rounded;
+			tracking->maximum = effective_max;
+			tracking->next = target_map->named_mappings;
+			target_map->named_mappings = tracking;
+		}
+		if (!dtape_map_files_blocked && dtape_hooks->task_map_files_blocked && dtape_hooks->task_map_files_blocked()) {
+			dtape_map_files_blocked = true;
+		}
+		if ((dtape_hooks->task_cache_registered_backing || dtape_map_files_blocked) &&
+		    IP_VALID(port) && ip_kotype(port) == IKOT_NAMED_ENTRY) {
+			vm_named_entry_t mapped_entry = (vm_named_entry_t)ip_get_kobject(port);
+			if (mapped_entry && mapped_entry->dtape_backing_fd >= 0 && !(mapped_entry->is_copy && copy)) {
+				uint32_t maj = mapped_entry->dtape_backing_dev_major, min = mapped_entry->dtape_backing_dev_minor;
+				uint64_t ino = mapped_entry->dtape_backing_inode;
+				if (ino == 0 && dtape_hooks->task_vma_identity) {
+					dtape_hooks->task_vma_identity(target_map->dtape_task->context, map_base, map_base + map_rounded, &maj, &min, &ino);
+				}
+				if (ino != 0) {
+					bool cache_w = ((effective_max & VM_PROT_WRITE) != 0) && ((mapped_entry->protection & VM_PROT_WRITE) != 0);
+					bool already_cached = dtape_hooks->task_has_registered_backing &&
+						dtape_hooks->task_has_registered_backing(target_map->dtape_task->context, maj, min, ino, cache_w);
+					if (!already_cached) {
+						int cfd = cache_w ? fcntl(mapped_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0)
+						                  : ((mapped_entry->protection & VM_PROT_WRITE) ? dtape_reopen_descriptor_readonly(mapped_entry->dtape_backing_fd)
+						                                                                : fcntl(mapped_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0));
+						if (cfd >= 0) {
+							if (dtape_hooks->task_cache_registered_backing) {
+								dtape_hooks->task_cache_registered_backing(target_map->dtape_task->context, maj, min, ino, cfd, cache_w);
+							} else {
+								dtape_backing_cache_put(target_map, maj, min, ino, cfd, cache_w);
+							}
+						}
+					}
+				}
+			}
+		}
+	} else if (tracking) {
+		free(tracking);
+	}
+	dtape_named_vm_unlock(target_map);
+	return result;
+};
+
+#define XSIM_MAP_NAMED_FLAG_FD_ONLY 0x80000000U
+#define XSIM_MAP_NAMED_FLAG_FD_ONLY_RO 0x40000000U
+#define XSIM_MAP_NAMED_FLAG_DEALLOC_PORT 0x20000000U
+
+int dtape_task_make_named_copy_fast(
+	dtape_task_t* task,
+	int backing_fd,
+	uint64_t map_size,
+	uint64_t data_offset,
+	uint32_t protections,
+	uint32_t* out_port_name)
+{
+	if (!task || backing_fd < 0 || !out_port_name) {
+		if (backing_fd >= 0) close(backing_fd);
+		return KERN_INVALID_ARGUMENT;
+	}
+	*out_port_name = MACH_PORT_NULL;
+
+	vm_map_t target_map = task->xnu_task.map;
+	if (!task->xnu_task.active || target_map == VM_MAP_NULL || target_map == kernel_map) {
+		close(backing_fd);
+		return KERN_INVALID_TASK;
+	}
+
+	uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+	if (map_size == 0 || (map_size & (page_size - 1)) != 0 ||
+	    data_offset >= page_size || data_offset >= map_size ||
+	    (protections & ~VM_PROT_ALL) != 0 || protections == VM_PROT_NONE) {
+		close(backing_fd);
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	ipc_port_t handle = IPC_PORT_NULL;
+	kern_return_t alloc_kr = dtape_alloc_named_entry_port(
+		TRUE, data_offset, (vm_prot_t)protections, map_size, backing_fd, 0,
+		0, 0, 0, &handle);
+	if (alloc_kr != KERN_SUCCESS) {
+		return alloc_kr;
+	}
+
+	/* Consumes handle and destroys it on failure. */
+	mach_port_name_t port_name = ipc_port_copyout_send(handle, task->xnu_task.itk_space);
+	if (!MACH_PORT_VALID(port_name)) {
+		return KERN_RESOURCE_SHORTAGE;
+	}
+
+	*out_port_name = port_name;
+	return KERN_SUCCESS;
+}
+
+int dtape_task_map_named_fast(
+	dtape_task_t* task,
+	uint32_t port_name,
+	uint64_t reserved_addr,
+	uint64_t reserved_size,
+	uint64_t initial_size,
+	uint64_t mask,
+	int flags,
+	uint64_t offset,
+	int copy,
+	int cur_protection,
+	int max_protection,
+	int inheritance,
+	int* out_fd,
+	uint64_t* out_file_offset,
+	uint64_t* out_map_size,
+	uint64_t* out_within_page,
+	int* out_linux_prot,
+	int* out_effective_max)
+{
+	if (!task || !out_fd || !out_file_offset || !out_map_size || !out_within_page || !out_linux_prot || !out_effective_max) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	*out_fd = -1;
+	*out_file_offset = 0;
+	*out_map_size = 0;
+	*out_within_page = 0;
+	*out_linux_prot = 0;
+	*out_effective_max = 0;
+
+	vm_map_t target_map = task->xnu_task.map;
+	if (!task->xnu_task.active || target_map == VM_MAP_NULL || target_map == kernel_map) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (!MACH_PORT_VALID(port_name)) {
+		return KERN_NOT_SUPPORTED;
+	}
+
+	if (((uint32_t)flags & XSIM_MAP_NAMED_FLAG_FD_ONLY) != 0) {
+		ipc_object_t fd_object = IO_NULL;
+		if (ipc_object_copyin(task->xnu_task.itk_space, port_name, MACH_MSG_TYPE_COPY_SEND, &fd_object, 0, NULL, 0) != KERN_SUCCESS) {
+			return KERN_NOT_SUPPORTED;
+		}
+		ipc_port_t fd_port = (ipc_port_t)fd_object;
+		if (!IP_VALID(fd_port) || ip_kotype(fd_port) != IKOT_NAMED_ENTRY) {
+			if (IP_VALID(fd_port)) {
+				ipc_port_release_send(fd_port);
+			}
+			return KERN_NOT_SUPPORTED;
+		}
+		vm_named_entry_t fd_entry = (vm_named_entry_t)ip_get_kobject(fd_port);
+		if (!fd_entry || fd_entry->dtape_backing_fd < 0 || fd_entry->is_copy ||
+		    fd_entry->data_offset != 0 || fd_entry->dtape_backing_offset != 0 ||
+		    (fd_entry->protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE) ||
+		    fd_entry->size == 0 || fd_entry->size < initial_size) {
+			ipc_port_release_send(fd_port);
+			return KERN_NOT_SUPPORTED;
+		}
+		int dup_fd = fcntl(fd_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0);
+		if (dup_fd < 0) {
+			ipc_port_release_send(fd_port);
+			return KERN_RESOURCE_SHORTAGE;
+		}
+		*out_fd = dup_fd;
+		*out_file_offset = 0;
+		*out_map_size = fd_entry->size;
+		*out_within_page = 0;
+		*out_linux_prot = dtape_linux_protection(fd_entry->protection);
+		*out_effective_max = fd_entry->protection;
+		ipc_port_release_send(fd_port);
+		return KERN_SUCCESS;
+	}
+
+	if (((uint32_t)flags & XSIM_MAP_NAMED_FLAG_FD_ONLY_RO) != 0) {
+		ipc_object_t fd_object = IO_NULL;
+		if (ipc_object_copyin(task->xnu_task.itk_space, port_name, MACH_MSG_TYPE_COPY_SEND, &fd_object, 0, NULL, 0) != KERN_SUCCESS) {
+			return KERN_NOT_SUPPORTED;
+		}
+		ipc_port_t fd_port = (ipc_port_t)fd_object;
+		if (!IP_VALID(fd_port) || ip_kotype(fd_port) != IKOT_NAMED_ENTRY) {
+			if (IP_VALID(fd_port)) {
+				ipc_port_release_send(fd_port);
+			}
+			return KERN_NOT_SUPPORTED;
+		}
+		vm_named_entry_t fd_entry = (vm_named_entry_t)ip_get_kobject(fd_port);
+		if (!fd_entry || fd_entry->dtape_backing_fd < 0 ||
+		    (fd_entry->protection & VM_PROT_READ) == 0 ||
+		    (!fd_entry->is_copy && (fd_entry->protection & VM_PROT_WRITE) != 0)) {
+			ipc_port_release_send(fd_port);
+			return KERN_NOT_SUPPORTED;
+		}
+		uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+		uint64_t byte_offset = 0;
+		uint64_t map_end = 0;
+		if (initial_size == 0 ||
+		    __builtin_add_overflow(offset, fd_entry->data_offset, &byte_offset) ||
+		    __builtin_add_overflow(byte_offset, initial_size, &map_end) ||
+		    map_end > fd_entry->size ||
+		    __builtin_add_overflow(map_end, page_size - 1, &map_end)) {
+			ipc_port_release_send(fd_port);
+			return KERN_NOT_SUPPORTED;
+		}
+		uint64_t page_offset = byte_offset & ~(page_size - 1);
+		uint64_t within_page = byte_offset & (page_size - 1);
+		uint64_t map_size = (map_end & ~(page_size - 1)) - page_offset;
+		if (map_size == 0) {
+			ipc_port_release_send(fd_port);
+			return KERN_NOT_SUPPORTED;
+		}
+		int dup_fd = fcntl(fd_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0);
+		if (dup_fd < 0) {
+			ipc_port_release_send(fd_port);
+			return KERN_RESOURCE_SHORTAGE;
+		}
+		*out_fd = dup_fd;
+		*out_file_offset = fd_entry->dtape_backing_offset + page_offset;
+		*out_map_size = map_size;
+		*out_within_page = within_page;
+		*out_linux_prot = PROT_READ;
+		*out_effective_max = VM_PROT_READ;
+		ipc_port_release_send(fd_port);
+		if (((uint32_t)flags & XSIM_MAP_NAMED_FLAG_DEALLOC_PORT) != 0) {
+			(void)mach_port_deallocate(task->xnu_task.itk_space, port_name);
+		}
+		return KERN_SUCCESS;
+	}
+
+	uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+	if ((reserved_addr & (page_size - 1)) != 0 || reserved_size == 0 || (reserved_size & (page_size - 1)) != 0 ||
+	    mask > page_size - 1 || (mask & (mask + 1)) ||
+	    !(flags & VM_FLAGS_ANYWHERE) ||
+	    (flags & ~(VM_FLAGS_ANYWHERE | VM_FLAGS_ALIAS_MASK | VM_FLAGS_RETURN_DATA_ADDR)) ||
+	    inheritance != VM_INHERIT_SHARE) {
+		return KERN_NOT_SUPPORTED;
+	}
+
+	ipc_object_t object = IO_NULL;
+	if (ipc_object_copyin(task->xnu_task.itk_space, port_name, MACH_MSG_TYPE_COPY_SEND, &object, 0, NULL, 0) != KERN_SUCCESS) {
+		return KERN_NOT_SUPPORTED;
+	}
+	ipc_port_t port = (ipc_port_t)object;
+	if (!IP_VALID(port) || ip_kotype(port) != IKOT_NAMED_ENTRY) {
+		if (IP_VALID(port)) {
+			ipc_port_release_send(port);
+		}
+		return KERN_NOT_SUPPORTED;
+	}
+
+	vm_named_entry_t entry = (vm_named_entry_t)ip_get_kobject(port);
+	if (!entry || entry->dtape_backing_fd < 0 || (copy && !entry->is_copy)) {
+		ipc_port_release_send(port);
+		return KERN_NOT_SUPPORTED;
+	}
+
+	if ((cur_protection | max_protection) & VM_PROT_IS_MASK) {
+		if (!(cur_protection & VM_PROT_IS_MASK) || cur_protection != max_protection) {
+			ipc_port_release_send(port);
+			return KERN_NOT_SUPPORTED;
+		}
+		vm_prot_t requested = cur_protection & ~VM_PROT_IS_MASK;
+		if (requested & ~VM_PROT_ALL) {
+			ipc_port_release_send(port);
+			return KERN_INVALID_ARGUMENT;
+		}
+		cur_protection = max_protection = requested & entry->protection;
+	}
+	if (initial_size == 0 || (cur_protection & ~VM_PROT_ALL) || (max_protection & ~VM_PROT_ALL) || (cur_protection & ~max_protection)) {
+		ipc_port_release_send(port);
+		return KERN_INVALID_ARGUMENT;
+	}
+	if ((entry->protection & max_protection) != max_protection || (entry->protection & cur_protection) != cur_protection) {
+		ipc_port_release_send(port);
+		return KERN_INVALID_RIGHT;
+	}
+	if (!(flags & VM_FLAGS_RETURN_DATA_ADDR) && (offset & (page_size - 1))) {
+		ipc_port_release_send(port);
+		return KERN_NOT_SUPPORTED;
+	}
+
+	uint64_t byte_offset = 0, map_end = 0;
+	if (__builtin_add_overflow(offset, (flags & VM_FLAGS_RETURN_DATA_ADDR) ? entry->data_offset : 0, &byte_offset) ||
+	    __builtin_add_overflow(byte_offset, initial_size, &map_end) || map_end > entry->size ||
+	    __builtin_add_overflow(map_end, page_size - 1, &map_end)) {
+		ipc_port_release_send(port);
+		return KERN_INVALID_ARGUMENT;
+	}
+	uint64_t page_offset = byte_offset & ~(page_size - 1);
+	uint64_t within_page = byte_offset & (page_size - 1);
+	uint64_t map_size = (map_end & ~(page_size - 1)) - page_offset;
+	if (map_size == 0 || map_size > reserved_size || reserved_addr > UINT64_MAX - map_size) {
+		ipc_port_release_send(port);
+		return KERN_NOT_SUPPORTED;
+	}
+
+	dtape_named_vm_lock(target_map);
+	bool has_named_overlap = (dtape_hooks->task_named_overlap && target_map->dtape_task)
+		? dtape_hooks->task_named_overlap(target_map->dtape_task->context, reserved_addr, map_size)
+		: dtape_named_overlap(target_map, reserved_addr, map_size);
+	if (has_named_overlap) {
+		dtape_named_vm_unlock(target_map);
+		ipc_port_release_send(port);
+		return KERN_NOT_SUPPORTED;
+	}
+
+	dtape_named_mapping_t* tracking = NULL;
+	if (!dtape_hooks->task_named_add || !target_map->dtape_task) {
+		tracking = calloc(1, sizeof(*tracking));
+		if (!tracking) {
+			dtape_named_vm_unlock(target_map);
+			ipc_port_release_send(port);
+			return KERN_RESOURCE_SHORTAGE;
+		}
+	}
+
+	int fd = entry->dtape_backing_fd;
+	uint64_t file_offset = entry->dtape_backing_offset + page_offset;
+	int private_fd = -1;
+	int temporary = -1;
+	int send_fd = -1;
+	if (entry->is_copy && copy && (max_protection & VM_PROT_WRITE)) {
+		private_fd = dtape_named_copy_clone(fd, file_offset, map_size);
+		if (private_fd < 0) {
+			if (tracking) free(tracking);
+			dtape_named_vm_unlock(target_map);
+			ipc_port_release_send(port);
+			return KERN_RESOURCE_SHORTAGE;
+		}
+		fd = private_fd;
+		file_offset = 0;
+	}
+	if (!(max_protection & VM_PROT_WRITE) && ((entry->protection & VM_PROT_WRITE) || (entry->is_copy && copy))) {
+		temporary = dtape_reopen_descriptor_readonly(fd);
+		if (private_fd >= 0) {
+			close(private_fd);
+			private_fd = -1;
+		}
+		if (temporary < 0) {
+			if (tracking) free(tracking);
+			dtape_named_vm_unlock(target_map);
+			ipc_port_release_send(port);
+			return KERN_RESOURCE_SHORTAGE;
+		}
+		send_fd = temporary;
+	} else if (private_fd >= 0) {
+		send_fd = private_fd;
+	} else {
+		send_fd = fcntl(fd, DTAPE_F_DUPFD_CLOEXEC, 0);
+		if (send_fd < 0) {
+			if (tracking) free(tracking);
+			dtape_named_vm_unlock(target_map);
+			ipc_port_release_send(port);
+			return KERN_RESOURCE_SHORTAGE;
+		}
+	}
+
+	if (dtape_hooks->task_named_add && target_map->dtape_task) {
+		dtape_hooks->task_named_add(target_map->dtape_task->context, reserved_addr, map_size, max_protection);
+	} else {
+		tracking->address = reserved_addr;
+		tracking->size = map_size;
+		tracking->maximum = max_protection;
+		tracking->next = target_map->named_mappings;
+		target_map->named_mappings = tracking;
+	}
+	if (!dtape_map_files_blocked && dtape_hooks->task_map_files_blocked && dtape_hooks->task_map_files_blocked()) {
+		dtape_map_files_blocked = true;
+	}
+	if ((dtape_hooks->task_cache_registered_backing || dtape_map_files_blocked) &&
+	    target_map->dtape_task && entry->dtape_backing_fd >= 0 && !(entry->is_copy && copy)) {
+		uint32_t maj = entry->dtape_backing_dev_major;
+		uint32_t min = entry->dtape_backing_dev_minor;
+		uint64_t ino = entry->dtape_backing_inode;
+		if (ino != 0) {
+			bool cache_w = ((max_protection & VM_PROT_WRITE) != 0) && ((entry->protection & VM_PROT_WRITE) != 0);
+			bool already_cached = dtape_hooks->task_has_registered_backing &&
+				dtape_hooks->task_has_registered_backing(target_map->dtape_task->context, maj, min, ino, cache_w);
+			if (!already_cached) {
+				int cfd = cache_w ? fcntl(entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0)
+				                  : ((entry->protection & VM_PROT_WRITE) ? dtape_reopen_descriptor_readonly(entry->dtape_backing_fd)
+				                                                       : fcntl(entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0));
+				if (cfd >= 0) {
+					if (dtape_hooks->task_cache_registered_backing) {
+						dtape_hooks->task_cache_registered_backing(target_map->dtape_task->context, maj, min, ino, cfd, cache_w);
+					} else {
+						dtape_backing_cache_put(target_map, maj, min, ino, cfd, cache_w);
+					}
+				}
+			}
+		}
+	}
+
+	dtape_named_vm_unlock(target_map);
+	ipc_port_release_send(port);
+
+	*out_fd = send_fd;
+	*out_file_offset = file_offset;
+	*out_map_size = map_size;
+	*out_within_page = within_page;
+	*out_linux_prot = dtape_linux_protection(cur_protection);
+	*out_effective_max = max_protection;
+	return KERN_SUCCESS;
 };
 
 kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, vm_sync_t sync_flags) {
@@ -1257,7 +1756,10 @@ static kern_return_t mach_vm_protect_xsim_unlocked(vm_map_t map, mach_vm_offset_
 };
 kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
  dtape_named_vm_lock(map);
- if (dtape_named_overlap(map, start, size)) {
+ if (map && map != kernel_map && dtape_hooks->task_named_check_protect && map->dtape_task) {
+  int check_kr = dtape_hooks->task_named_check_protect(map->dtape_task->context, start, size, set_maximum != 0, (int)new_protection);
+  if (check_kr != 0) {dtape_named_vm_unlock(map); return check_kr;}
+ } else if (dtape_named_overlap(map, start, size)) {
   if (set_maximum) {dtape_named_vm_unlock(map); return KERN_NOT_SUPPORTED;}
   if (size > UINT64_MAX-start) {dtape_named_vm_unlock(map); return KERN_INVALID_ARGUMENT;}
   for (dtape_named_mapping_t* p = map->named_mappings; p; p = p->next)

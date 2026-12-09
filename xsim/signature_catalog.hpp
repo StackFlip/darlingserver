@@ -3,11 +3,14 @@
  */
 #pragma once
 #include "lsd_load_validity.hpp"
+#include "proc_platform.hpp"
 #include "startup_binding.hpp"
-#include <sstream>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
 
 #ifndef XSIM_CATALOG_PATH
 #define XSIM_CATALOG_PATH ""
@@ -179,6 +182,7 @@ class SignatureCatalog {
 public:
     std::string generation;
     std::vector<CatalogRecord> records;
+    std::unordered_map<uint64_t, std::vector<size_t>> recordsBySize;
     std::vector<uint8_t> entitlementPack;
     SignatureCatalog() {
         auto parseNumber = [](const std::string& s) -> uint64_t {
@@ -187,6 +191,31 @@ public:
             auto v = std::stoull(s, &n);
             if (n != s.size()) throw 1;
             return v;
+        };
+        auto splitTabs = [](std::string_view sv, std::vector<std::string>& out) {
+            out.clear();
+            size_t pos = 0;
+            while (pos < sv.size()) {
+                size_t tab = sv.find('\t', pos);
+                if (tab == std::string_view::npos) {
+                    out.emplace_back(sv.substr(pos));
+                    break;
+                }
+                out.emplace_back(sv.substr(pos, tab - pos));
+                pos = tab + 1;
+            }
+        };
+        auto nextLine = [](const std::string& buf, size_t& cursor, std::string& out) -> bool {
+            if (cursor >= buf.size()) return false;
+            size_t nl = buf.find('\n', cursor);
+            if (nl == std::string::npos) {
+                out.assign(buf, cursor, buf.size() - cursor);
+                cursor = buf.size();
+            } else {
+                out.assign(buf, cursor, nl - cursor);
+                cursor = nl + 1;
+            }
+            return true;
         };
         const char* envCatalogPath = std::getenv("XSIM_CATALOG_PATH");
         const char* envCatalogSha = std::getenv("XSIM_CATALOG_SHA");
@@ -206,10 +235,13 @@ public:
         if(good) good=!joinRead(fd,bytes.data(),bytes.size(),0);
         ::close(fd); if(!good) return;
         if(catalogSha256Hex(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size())!=resolvedCatalogSha) return;
-        std::istringstream stream(bytes); std::string line;
+        size_t cursor = 0;
+        std::string line;
+        std::vector<std::string> f;
+        f.reserve(24);
         if (std::strlen(resolvedEntPath) > 0) {
         if (!std::strlen(resolvedEntSha)) return;
-        if (!std::getline(stream, line) || line.size() > 8192 || line.rfind("XSIM_CATALOG_V2\t", 0) != 0) return;
+        if (!nextLine(bytes, cursor, line) || line.size() > 8192 || line.rfind("XSIM_CATALOG_V2\t", 0) != 0) return;
         std::string headerRest = line.substr(16);
         size_t sep = headerRest.find('\t');
         if (sep == std::string::npos || headerRest.find('\t', sep + 1) != std::string::npos) return;
@@ -253,12 +285,10 @@ public:
         };
 
         std::vector<CatalogRecord> parsed;
-        while (std::getline(stream, line)) {
+        std::unordered_map<std::string, size_t> seenByImage;
+        while (nextLine(bytes, cursor, line)) {
             if (line.empty() || line.size() > 8192 || line.back() == '\t') return;
-            std::vector<std::string> f;
-            std::istringstream fields(line);
-            std::string value;
-            while (std::getline(fields, value, '\t')) f.push_back(value);
+            splitTabs(line, f);
             if (f.size() != 24 || !catalogHex(f[0], 64) || !catalogHex(f[1], 64) || !catalogHex(f[6], 40) ||
                 !catalogHex(f[9], 64) || !catalogHex(f[10], 64) || !catalogHex(f[11], 64) || f[7].empty()) return;
             CatalogRecord r;
@@ -288,7 +318,9 @@ public:
             if (r.secDer.length > 0 && (static_cast<uint64_t>(8) + r.secDer.length > 1024u * 1024u ||
                 pack[r.secDer.offset] != 0x70)) return;
             bool duplicate = false;
-            for (const auto& prior : parsed) if (prior.image == r.image) {
+            auto seenIt = seenByImage.find(r.image);
+            if (seenIt != seenByImage.end()) {
+                const auto& prior = parsed[seenIt->second];
                 if (prior.slice != r.slice || prior.cdhash != r.cdhash || prior.identifier != r.identifier ||
                     prior.team != r.team || prior.fileSize != r.fileSize || prior.offset != r.offset ||
                     prior.size != r.size || prior.codeLimit != r.codeLimit || prior.policy != r.policy ||
@@ -297,19 +329,23 @@ public:
                 duplicate = true;
             }
             if (duplicate) continue;
+            seenByImage.emplace(r.image, parsed.size());
             parsed.push_back(std::move(r));
         }
         generation = std::move(gen);
         entitlementPack = std::move(pack);
         records = std::move(parsed);
+        for (size_t i = 0; i < records.size(); ++i) {
+            recordsBySize[records[i].fileSize].push_back(i);
+        }
         } else {
-        if(!std::getline(stream,line) || line.rfind("XSIM_CATALOG_V1\t",0)!=0) return;
+        if(!nextLine(bytes, cursor, line) || line.rfind("XSIM_CATALOG_V1\t",0)!=0) return;
         std::string gen=line.substr(16); if(!catalogHex(gen,64)) return;
         std::vector<CatalogRecord> parsed;
-        while(std::getline(stream,line)) {
+        std::unordered_map<std::string, size_t> seenByImage;
+        while(nextLine(bytes, cursor, line)) {
             if(line.size()>4096) return;
-            std::vector<std::string> f; std::istringstream fields(line); std::string value;
-            while(std::getline(fields,value,'\t')) f.push_back(value);
+            splitTabs(line, f);
             if(f.size()!=12 || !catalogHex(f[0],64)||!catalogHex(f[1],64)||!catalogHex(f[6],40)||
                 !catalogHex(f[9],64)||!catalogHex(f[10],64)||!catalogHex(f[11],64)||f[7].empty()) return;
             CatalogRecord r; r.image=f[0];r.slice=f[1];r.cdhash=f[6];r.identifier=f[7];r.team=f[8]=="-"?"":f[8];
@@ -319,21 +355,131 @@ public:
             } catch(...) {return;}
             if(r.offset>r.fileSize||r.size>r.fileSize-r.offset||!r.codeLimit||r.codeLimit>r.size) return;
             bool duplicate=false;
-            for(const auto& prior:parsed) if(prior.image==r.image) {
+            auto seenIt = seenByImage.find(r.image);
+            if (seenIt != seenByImage.end()) {
+                const auto& prior = parsed[seenIt->second];
                 if(prior.slice!=r.slice||prior.cdhash!=r.cdhash||prior.identifier!=r.identifier||prior.team!=r.team||
                     prior.fileSize!=r.fileSize||prior.offset!=r.offset||prior.size!=r.size||prior.codeLimit!=r.codeLimit||
                     prior.policy!=r.policy||prior.validator!=r.validator) return;
                 duplicate=true;
             }
             if(duplicate) continue;
+            seenByImage.emplace(r.image, parsed.size());
             parsed.push_back(std::move(r));
         }
         generation=std::move(gen);
         records=std::move(parsed);
+        for (size_t i = 0; i < records.size(); ++i) {
+            recordsBySize[records[i].fileSize].push_back(i);
+        }
         }
     }
     static const SignatureCatalog& get() {static SignatureCatalog c;return c;}
 };
+struct RoFileHashKey {
+    uint64_t dev, ino;
+    int64_t size, mtimSec, mtimNsec, ctimSec, ctimNsec;
+    bool operator==(const RoFileHashKey& o) const {
+        return dev == o.dev && ino == o.ino && size == o.size &&
+               mtimSec == o.mtimSec && mtimNsec == o.mtimNsec &&
+               ctimSec == o.ctimSec && ctimNsec == o.ctimNsec;
+    }
+};
+struct RoFileHashKeyHash {
+    size_t operator()(const RoFileHashKey& k) const noexcept {
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        mix(k.dev); mix(k.ino); mix(static_cast<uint64_t>(k.size));
+        mix(static_cast<uint64_t>(k.mtimSec)); mix(static_cast<uint64_t>(k.mtimNsec));
+        mix(static_cast<uint64_t>(k.ctimSec)); mix(static_cast<uint64_t>(k.ctimNsec));
+        return static_cast<size_t>(h);
+    }
+};
+struct RoSliceHashKey {
+    RoFileHashKey file;
+    uint64_t offset, size;
+    bool operator==(const RoSliceHashKey& o) const {
+        return file == o.file && offset == o.offset && size == o.size;
+    }
+};
+struct RoSliceHashKeyHash {
+    size_t operator()(const RoSliceHashKey& k) const noexcept {
+        uint64_t h = RoFileHashKeyHash{}(k.file);
+        auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        mix(k.offset); mix(k.size);
+        return static_cast<size_t>(h);
+    }
+};
+inline int cachedRoImageAndSliceHash(int fd, const struct stat& st, uint64_t offset, uint64_t size,
+        std::string& imageHashOut, std::string& sliceHashOut) {
+    struct statvfs vfs{};
+    const bool isReadonly = (::fstatvfs(fd, &vfs) == 0 && (vfs.f_flag & ST_RDONLY) != 0);
+    RoFileHashKey fileKey{
+        static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+        static_cast<int64_t>(st.st_size),
+        static_cast<int64_t>(st.st_mtim.tv_sec), static_cast<int64_t>(st.st_mtim.tv_nsec),
+        static_cast<int64_t>(st.st_ctim.tv_sec), static_cast<int64_t>(st.st_ctim.tv_nsec),
+    };
+    RoSliceHashKey sliceKey{fileKey, offset, size};
+    static std::mutex cacheMu;
+    static std::unordered_map<RoFileHashKey, std::string, RoFileHashKeyHash> roHashCache;
+    static std::unordered_map<RoSliceHashKey, std::string, RoSliceHashKeyHash> roSliceHashCache;
+    bool gotImage = false, gotSlice = false;
+    if (isReadonly) {
+        std::lock_guard<std::mutex> lock(cacheMu);
+        if (auto it = roHashCache.find(fileKey); it != roHashCache.end()) {
+            imageHashOut = it->second;
+            gotImage = true;
+        }
+        if (auto sit = roSliceHashCache.find(sliceKey); sit != roSliceHashCache.end()) {
+            sliceHashOut = sit->second;
+            gotSlice = true;
+        }
+        if (gotImage && gotSlice) {
+            return 0;
+        }
+    }
+    int err = 0;
+    if (gotImage && !gotSlice) {
+        if (offset == 0 && size == static_cast<uint64_t>(st.st_size)) {
+            sliceHashOut = imageHashOut;
+        } else {
+            err = joinHash(fd, offset, size, sliceHashOut);
+        }
+    } else {
+        err = joinHashImageAndSlice(fd, static_cast<uint64_t>(st.st_size), offset, size, imageHashOut, sliceHashOut);
+    }
+    if (err != 0) return err;
+    if (isReadonly) {
+        std::lock_guard<std::mutex> lock(cacheMu);
+        if (!gotImage && roHashCache.size() < 4096) {
+            roHashCache.emplace(fileKey, imageHashOut);
+        }
+        if (!gotSlice && roSliceHashCache.size() < 4096) {
+            roSliceHashCache.emplace(sliceKey, sliceHashOut);
+        }
+    }
+    return 0;
+}
+inline void prewarmCatalogHash(int fd, uint64_t offset, uint64_t size) {
+    if (fd < 0) return;
+    const auto& catalog = SignatureCatalog::get();
+    struct stat st{};
+    if (catalog.generation.empty() || ::fstat(fd, &st) != 0 || st.st_size <= 0 ||
+            offset > static_cast<uint64_t>(st.st_size) ||
+            size > static_cast<uint64_t>(st.st_size) - offset) {
+        return;
+    }
+    if (catalog.recordsBySize.find(static_cast<uint64_t>(st.st_size)) == catalog.recordsBySize.end()) {
+        return;
+    }
+    struct statvfs vfs{};
+    if (::fstatvfs(fd, &vfs) != 0 || (vfs.f_flag & ST_RDONLY) == 0) {
+        return;
+    }
+    std::string imageHash, sliceHash;
+    (void)cachedRoImageAndSliceHash(fd, st, offset, size, imageHash, sliceHash);
+}
 class CatalogBinding {
 public:
     enum class Guarantee { Unbound, Verifying, AtLoad, Invalid, Dead };
@@ -360,12 +506,22 @@ public:
     }
     void bind(int fd,pid_t pid,uint64_t offset,uint64_t size,uintptr_t header,const StartupIdentity& identity) {
         std::lock_guard lock(mutex_);reset();guarantee_=Guarantee::Verifying;
-        const auto& catalog=SignatureCatalog::get(); struct stat st{};std::string hash;
-        if(catalog.generation.empty()||fstat(fd,&st)||joinHash(fd,0,st.st_size,hash)) {guarantee_=Guarantee::Invalid;return;}
-        for(const auto& r:catalog.records) if(r.image==hash) {
-            auto joined=inspectMainImage(fd,pid,offset,size,header,r.approved());
-            if(joined.error||!joined.verdictMatched||!joined.mountReadonly||header>UINT64_MAX-r.codeLimit) break;
-            commitVerified(r,identity,catalog.generation,joined,header);return;
+        const auto& catalog=SignatureCatalog::get(); struct stat st{};
+        if(catalog.generation.empty()||fstat(fd,&st)||st.st_size<=0||
+                offset>static_cast<uint64_t>(st.st_size)||size>static_cast<uint64_t>(st.st_size)-offset) {
+            guarantee_=Guarantee::Invalid;return;
+        }
+        auto sizeIt = catalog.recordsBySize.find(static_cast<uint64_t>(st.st_size));
+        if(sizeIt == catalog.recordsBySize.end()) {guarantee_=Guarantee::Invalid;return;}
+        std::string hash, sliceHash;
+        if(cachedRoImageAndSliceHash(fd,st,offset,size,hash,sliceHash)) {guarantee_=Guarantee::Invalid;return;}
+        for(size_t idx : sizeIt->second) {
+            const auto& r = catalog.records[idx];
+            if(r.image==hash) {
+                auto joined=inspectMainImage(fd,pid,offset,size,header,r.approved(),&hash,&sliceHash);
+                if(joined.error||!joined.verdictMatched||!joined.mountReadonly||header>UINT64_MAX-r.codeLimit) break;
+                commitVerified(r,identity,catalog.generation,joined,header);return;
+            }
         }
         guarantee_=Guarantee::Invalid;
     }

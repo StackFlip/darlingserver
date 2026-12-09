@@ -322,8 +322,9 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 		Thread::currentThread()->impersonate(thread);
 		dtape_kqchan_mach_port_modify(self->_dtapeKqchan, receiveBuffer, receiveBufferSize, savedFilterFlags);
 		Thread::currentThread()->impersonate(nullptr);
+		const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(self->_dtapeKqchan);
 
-		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0, self->_checkForEventsAsyncFactory());
+		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0);
 
 		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_modify_t*>(msg.data().data());
 
@@ -333,6 +334,9 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 		kqchanMachPortLog.debug() << *self << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog;
 
 		self->_outbox.push(std::move(msg));
+		if (hasMoreEvents) {
+			self->_notify();
+		}
 	});
 };
 
@@ -374,7 +378,7 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 
 	auto self = shared_from_this();
 	Thread::kernelAsync([self, thread, defaultBuffer, defaultBufferSize]() {
-		Message msg(sizeof(dserver_kqchan_reply_mach_port_read_t), 0, self->_checkForEventsAsyncFactory());
+		Message msg(sizeof(dserver_kqchan_reply_mach_port_read_t), 0);
 
 		kqchanMachPortLog.debug() << *self << ": handling read request in microthread" << kqchanMachPortLog.endLog;
 
@@ -389,8 +393,12 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 			reply->header.code = 0xdead;
 		}
 		Thread::currentThread()->impersonate(nullptr);
+		const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(self->_dtapeKqchan);
 
 		self->_outbox.push(std::move(msg));
+		if (hasMoreEvents) {
+			self->_notify();
+		}
 
 		// now let's send any deferred notifications we might have
 		self->_sendDeferredNotification();

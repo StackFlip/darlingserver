@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include "procmap_query.hpp"
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -38,6 +39,22 @@ inline bool resolveMapIdentityForFd(int fd, const struct stat& st, MapFileIdenti
         return false;
     }
     uintptr_t target = reinterpret_cast<uintptr_t>(addr);
+    xsim_procmap_query q{};
+    const auto qres = procmapQueryPid(0, static_cast<uint64_t>(target), 0, q);
+    if (qres == ProcmapQueryResult::Found) {
+        if (!(q.vma_flags & kProcmapQueryVmaShared)) {
+            out.deviceMajor = q.dev_major;
+            out.deviceMinor = q.dev_minor;
+            out.inode = static_cast<unsigned long long>(q.inode);
+            out.resolved = true;
+        }
+        ::munmap(addr, mapLen);
+        return out.resolved;
+    }
+    if (qres == ProcmapQueryResult::NotFound) {
+        ::munmap(addr, mapLen);
+        return false;
+    }
     std::ifstream maps("/proc/self/maps");
     std::string line;
     while (std::getline(maps, line)) {

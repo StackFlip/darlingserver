@@ -66,6 +66,8 @@ namespace DarlingServer {
 		virtual ~Call();
 
 		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
+		static bool callStatsEnabled();
+		static void recordCallExecStats(uint32_t callnum, uint64_t execNs, bool isInline, bool isKernel, bool isResume, int32_t linuxPid, int32_t darwinPid);
 
 		virtual Number number() const = 0;
         // Diagnostic-only immutable metadata: never participates in call routing.

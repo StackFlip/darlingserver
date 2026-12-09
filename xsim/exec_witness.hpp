@@ -7,6 +7,7 @@
 #define XSIM_EXEC_WITNESS_HPP
 
 #include "map_identity.hpp"
+#include "procmap_query.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -91,9 +92,46 @@ public:
         } exeGuard{exeFd};
         struct stat executable{};
         if (::fstat(exeFd, &executable)) return errno;
+        MapFileIdentity mapId{};
+        int mapsFd = openProcMapsFd(pid_);
+        bool useIoctl = (mapsFd >= 0 && procmapQuerySupported().load(std::memory_order_relaxed));
+        if (useIoctl) {
+            uint64_t cursor = 0;
+            const uint64_t flags = kProcmapQueryCoveringOrNextVma |
+                kProcmapQueryVmaReadable |
+                kProcmapQueryVmaExecutable |
+                kProcmapQueryFileBackedVma;
+            for (;;) {
+                xsim_procmap_query q{};
+                const auto qres = procmapQueryFd(mapsFd, cursor, flags, q);
+                if (qres == ProcmapQueryResult::NotFound) {
+                    ::close(mapsFd);
+                    return ENOTSUP;
+                }
+                if (qres == ProcmapQueryResult::Unsupported) {
+                    useIoctl = false;
+                    break;
+                }
+                if (q.vma_start < q.vma_end &&
+                        (q.vma_flags & kProcmapQueryVmaReadable) &&
+                        (q.vma_flags & kProcmapQueryVmaExecutable) &&
+                        mapEntryMatchesFd(exeFd, executable, q.dev_major, q.dev_minor, q.inode, mapId)) {
+                    ::close(mapsFd);
+                    address = static_cast<uintptr_t>(q.vma_start);
+                    return checkLifetime();
+                }
+                if (q.vma_end <= cursor) {
+                    ::close(mapsFd);
+                    return ENOTSUP;
+                }
+                cursor = q.vma_end;
+            }
+        }
+        if (mapsFd >= 0) {
+            ::close(mapsFd);
+        }
         std::ifstream maps("/proc/" + std::to_string(pid_) + "/maps");
         std::string line;
-        MapFileIdentity mapId{};
         while (std::getline(maps, line)) {
             unsigned long begin, end, offset;
             unsigned deviceMajor, deviceMinor;

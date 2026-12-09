@@ -7,6 +7,7 @@
 #define XSIM_MAIN_IMAGE_JOIN_HPP
 #include "loader_sha256.hpp"
 #include "map_identity.hpp"
+#include "procmap_query.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -14,12 +15,14 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <openssl/evp.h>
 #include <string>
 #include <vector>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
+#include <sys/uio.h>
 #include <unistd.h>
 namespace Xsim {
 struct ApprovedMainVerdict {
@@ -43,21 +46,76 @@ inline int joinRead(int fd, void* data, size_t size, uint64_t offset) {
     }
     return 0;
 }
+struct EvpMdCtx {
+    EVP_MD_CTX* ptr = nullptr;
+    EvpMdCtx() : ptr(EVP_MD_CTX_new()) {}
+    ~EvpMdCtx() { if (ptr) EVP_MD_CTX_free(ptr); }
+    EvpMdCtx(const EvpMdCtx&) = delete;
+    EvpMdCtx& operator=(const EvpMdCtx&) = delete;
+};
+inline void formatSha256Hex(const unsigned char digest[32], std::string& result) {
+    static const char hex[] = "0123456789abcdef";
+    result.clear();
+    result.reserve(64);
+    for (size_t i = 0; i < 32; ++i) {
+        result += hex[digest[i] >> 4];
+        result += hex[digest[i] & 15];
+    }
+}
 inline int joinHash(int fd, uint64_t offset, uint64_t size, std::string& result) {
     if (offset > INT64_MAX || size > 512 * 1024 * 1024 || size > INT64_MAX - offset) return EINVAL;
-    LoaderHash::sha256 hash;
-    LoaderHash::sha256_init(&hash);
-    unsigned char bytes[8192], digest[32];
+    EvpMdCtx ctx;
+    if (!ctx.ptr || EVP_DigestInit_ex(ctx.ptr, EVP_sha256(), nullptr) != 1) return EIO;
+    std::vector<unsigned char> bytes(262144);
+    unsigned char digest[32];
+    unsigned int digestLen = 0;
     for (uint64_t at = 0; at < size; ) {
-        size_t amount = std::min<uint64_t>(sizeof(bytes), size - at);
-        int error = joinRead(fd, bytes, amount, offset + at);
+        size_t amount = std::min<uint64_t>(bytes.size(), size - at);
+        int error = joinRead(fd, bytes.data(), amount, offset + at);
         if (error) return error;
-        LoaderHash::sha256_update(&hash, bytes, amount); at += amount;
+        if (EVP_DigestUpdate(ctx.ptr, bytes.data(), amount) != 1) return EIO;
+        at += amount;
     }
-    LoaderHash::sha256_finish(&hash, digest);
-    static const char hex[] = "0123456789abcdef";
-    result.clear(); result.reserve(64);
-    for (auto byte : digest) { result += hex[byte >> 4]; result += hex[byte & 15]; }
+    if (EVP_DigestFinal_ex(ctx.ptr, digest, &digestLen) != 1 || digestLen != 32) return EIO;
+    formatSha256Hex(digest, result);
+    return 0;
+}
+inline int joinHashImageAndSlice(int fd, uint64_t fileSize, uint64_t sliceOffset, uint64_t sliceSize,
+        std::string& imageHashOut, std::string& sliceHashOut) {
+    if (fileSize > 512 * 1024 * 1024 || sliceOffset > fileSize || sliceSize > fileSize - sliceOffset) return EINVAL;
+    if (sliceOffset == 0 && sliceSize == fileSize) {
+        int error = joinHash(fd, 0, fileSize, imageHashOut);
+        if (error == 0) sliceHashOut = imageHashOut;
+        return error;
+    }
+    EvpMdCtx imgCtx, sliceCtx;
+    if (!imgCtx.ptr || !sliceCtx.ptr ||
+            EVP_DigestInit_ex(imgCtx.ptr, EVP_sha256(), nullptr) != 1 ||
+            EVP_DigestInit_ex(sliceCtx.ptr, EVP_sha256(), nullptr) != 1) {
+        return EIO;
+    }
+    std::vector<unsigned char> bytes(262144);
+    const uint64_t sliceEnd = sliceOffset + sliceSize;
+    for (uint64_t at = 0; at < fileSize; ) {
+        size_t amount = std::min<uint64_t>(bytes.size(), fileSize - at);
+        int error = joinRead(fd, bytes.data(), amount, at);
+        if (error) return error;
+        if (EVP_DigestUpdate(imgCtx.ptr, bytes.data(), amount) != 1) return EIO;
+        uint64_t ovBegin = std::max<uint64_t>(at, sliceOffset);
+        uint64_t ovEnd = std::min<uint64_t>(at + amount, sliceEnd);
+        if (ovEnd > ovBegin) {
+            if (EVP_DigestUpdate(sliceCtx.ptr, bytes.data() + (ovBegin - at), ovEnd - ovBegin) != 1) return EIO;
+        }
+        at += amount;
+    }
+    unsigned char imgDigest[32], sliceDigest[32];
+    unsigned int imgLen = 0, sliceLen = 0;
+    if (EVP_DigestFinal_ex(imgCtx.ptr, imgDigest, &imgLen) != 1 || imgLen != 32 ||
+            EVP_DigestFinal_ex(sliceCtx.ptr, sliceDigest, &sliceLen) != 1 || sliceLen != 32) {
+        return EIO;
+    }
+    formatSha256Hex(imgDigest, imageHashOut);
+    formatSha256Hex(sliceDigest, sliceHashOut);
     return 0;
 }
 struct JoinSegment {
@@ -72,8 +130,37 @@ struct JoinMap {
     unsigned deviceMajor, deviceMinor;
     char permissions[5];
 };
+inline int joinReadProcessMem(pid_t pid, int& memFd, void* data, size_t size, uint64_t address) {
+    auto cursor = static_cast<unsigned char*>(data);
+    uint64_t remoteAddr = address;
+    size_t remaining = size;
+    while (remaining > 0) {
+        struct iovec local{cursor, remaining};
+        struct iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(remoteAddr)), remaining};
+        ssize_t count = ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
+        if (count > 0) {
+            cursor += count;
+            remoteAddr += static_cast<uint64_t>(count);
+            remaining -= static_cast<size_t>(count);
+            continue;
+        }
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (memFd < 0) {
+            memFd = ::open(("/proc/" + std::to_string(pid) + "/mem").c_str(), O_RDONLY | O_CLOEXEC);
+            if (memFd < 0) {
+                return errno;
+            }
+        }
+        return joinRead(memFd, cursor, remaining, remoteAddr);
+    }
+    return 0;
+}
 inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64_t size,
-        uintptr_t address, const ApprovedMainVerdict& approved) {
+        uintptr_t address, const ApprovedMainVerdict& approved,
+        const std::string* precomputedImageHash = nullptr,
+        const std::string* precomputedSliceHash = nullptr) {
     MainImageJoin result;
     auto fail = [&](int error) { result.error = error; return result; };
     struct stat before{}, after{};
@@ -125,23 +212,35 @@ inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64
     }
     if (at != commands.size() || !foundHeader || segments.empty() || preferred > address) return fail(ENOEXEC);
     uint64_t slide = address - preferred;
+    int mapsFd = openProcMapsFd(pid);
+    if (mapsFd < 0) return fail(EIO);
+    struct Close { int fd; ~Close() { if (fd >= 0) ::close(fd); } };
+    Close closeMaps{mapsFd};
+    int memory = -1;
+    Close closeMem{-1};
     std::vector<JoinMap> maps;
-    std::ifstream stream("/proc/" + std::to_string(pid) + "/maps");
-    std::string line;
-    while (std::getline(stream, line)) {
-        JoinMap map{};
-        unsigned long begin, end, mapOffset;
-        unsigned long long inode;
-        if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu", &begin, &end,
-                map.permissions, &mapOffset, &map.deviceMajor, &map.deviceMinor, &inode) != 7) continue;
-        map.begin = begin; map.end = end; map.offset = mapOffset; map.inode = inode;
-        maps.push_back(map);
-    }
-    if (!stream.eof()) return fail(EIO);
-    int memory = ::open(("/proc/" + std::to_string(pid) + "/mem").c_str(), O_RDONLY | O_CLOEXEC);
-    if (memory < 0) return fail(errno);
-    struct Close { int fd; ~Close() { ::close(fd); } } close{memory};
-    unsigned char disk[4096], loaded[4096];
+    bool useIoctl = procmapQuerySupported().load(std::memory_order_relaxed);
+    bool loadedFallbackMaps = false;
+    auto loadFallbackMaps = [&]() -> int {
+        if (loadedFallbackMaps) return 0;
+        std::ifstream stream("/proc/" + std::to_string(pid) + "/maps");
+        std::string line;
+        while (std::getline(stream, line)) {
+            JoinMap map{};
+            unsigned long begin, end, mapOffset;
+            unsigned long long inode;
+            if (std::sscanf(line.c_str(), "%lx-%lx %4s %lx %x:%x %llu", &begin, &end,
+                    map.permissions, &mapOffset, &map.deviceMajor, &map.deviceMinor, &inode) != 7) continue;
+            map.begin = begin; map.end = end; map.offset = mapOffset; map.inode = inode;
+            maps.push_back(map);
+        }
+        if (!stream.eof()) return EIO;
+        loadedFallbackMaps = true;
+        return 0;
+    };
+    JoinMap cachedMap{};
+    bool hasCachedMap = false;
+    std::vector<unsigned char> disk(262144), loaded(262144);
     MapFileIdentity mapId{};
     for (const auto& segment : segments) {
         if (slide > INT64_MAX - segment.vmAddress || segment.fileSize > INT64_MAX - segment.vmAddress - slide)
@@ -153,28 +252,72 @@ inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64
             if (begin < other + previous.fileSize && other < end) return fail(ENOEXEC);
         }
         for (uint64_t cursor = begin; cursor < end; ) {
-            auto map = std::find_if(maps.begin(), maps.end(), [&](const JoinMap& item) {
-                return cursor >= item.begin && cursor < item.end;
-            });
+            if (!hasCachedMap || cursor < cachedMap.begin || cursor >= cachedMap.end) {
+                hasCachedMap = false;
+                if (useIoctl) {
+                    xsim_procmap_query q{};
+                    const auto qres = procmapQueryFd(mapsFd, cursor, 0, q);
+                    if (qres == ProcmapQueryResult::Found) {
+                        cachedMap.begin = q.vma_start;
+                        cachedMap.end = q.vma_end;
+                        cachedMap.offset = q.vma_offset;
+                        cachedMap.inode = q.inode;
+                        cachedMap.deviceMajor = q.dev_major;
+                        cachedMap.deviceMinor = q.dev_minor;
+                        cachedMap.permissions[0] = (q.vma_flags & kProcmapQueryVmaReadable) ? 'r' : '-';
+                        cachedMap.permissions[1] = (q.vma_flags & kProcmapQueryVmaWritable) ? 'w' : '-';
+                        cachedMap.permissions[2] = (q.vma_flags & kProcmapQueryVmaExecutable) ? 'x' : '-';
+                        cachedMap.permissions[3] = (q.vma_flags & kProcmapQueryVmaShared) ? 's' : 'p';
+                        cachedMap.permissions[4] = '\0';
+                        hasCachedMap = true;
+                    } else if (qres == ProcmapQueryResult::Unsupported) {
+                        useIoctl = false;
+                    }
+                }
+                if (!useIoctl) {
+                    if ((error = loadFallbackMaps())) return fail(error);
+                    auto map = std::find_if(maps.begin(), maps.end(), [&](const JoinMap& item) {
+                        return cursor >= item.begin && cursor < item.end;
+                    });
+                    if (map != maps.end()) {
+                        cachedMap = *map;
+                        hasCachedMap = true;
+                    }
+                }
+            }
             uint32_t protection = segment.initialProtection;
-            if (map == maps.end() || map->permissions[3] != 'p' ||
-                    !mapEntryMatchesFd(fd, before, map->deviceMajor, map->deviceMinor, map->inode, mapId) ||
-                    (protection & 1 && map->permissions[0] != 'r') ||
-                    (protection & 2 && map->permissions[1] != 'w') ||
-                    (protection & 4 && map->permissions[2] != 'x') ||
-                    offset + segment.fileOffset + cursor - begin != map->offset + cursor - map->begin)
+            if (!hasCachedMap || cachedMap.permissions[3] != 'p' ||
+                    !mapEntryMatchesFd(fd, before, cachedMap.deviceMajor, cachedMap.deviceMinor, cachedMap.inode, mapId) ||
+                    (protection & 1 && cachedMap.permissions[0] != 'r') ||
+                    (protection & 2 && cachedMap.permissions[1] != 'w') ||
+                    (protection & 4 && cachedMap.permissions[2] != 'x') ||
+                    offset + segment.fileOffset + cursor - begin != cachedMap.offset + cursor - cachedMap.begin)
                 return fail(ESTALE);
-            size_t amount = std::min<uint64_t>({sizeof(disk), end - cursor, map->end - cursor});
-            if ((error = joinRead(fd, disk, amount, offset + segment.fileOffset + cursor - begin)) ||
-                    (error = joinRead(memory, loaded, amount, cursor))) return fail(error);
-            if (std::memcmp(disk, loaded, amount)) return fail(ESTALE);
+            size_t amount = std::min<uint64_t>({disk.size(), end - cursor, cachedMap.end - cursor});
+            if ((error = joinRead(fd, disk.data(), amount, offset + segment.fileOffset + cursor - begin)) ||
+                    (error = joinReadProcessMem(pid, memory, loaded.data(), amount, cursor))) {
+                closeMem.fd = memory;
+                return fail(error);
+            }
+            closeMem.fd = memory;
+            if (std::memcmp(disk.data(), loaded.data(), amount)) return fail(ESTALE);
             cursor += amount;
         }
         ++result.segments; result.fileBytes += segment.fileSize;
     }
     std::string imageHash, sliceHash;
-    if ((error = joinHash(fd, 0, before.st_size, imageHash)) ||
-            (error = joinHash(fd, offset, size, sliceHash))) return fail(error);
+    if (precomputedImageHash && !precomputedImageHash->empty()) {
+        imageHash = *precomputedImageHash;
+    } else if ((error = joinHash(fd, 0, before.st_size, imageHash))) {
+        return fail(error);
+    }
+    if (precomputedSliceHash && !precomputedSliceHash->empty()) {
+        sliceHash = *precomputedSliceHash;
+    } else if (offset == 0 && size == static_cast<uint64_t>(before.st_size)) {
+        sliceHash = imageHash;
+    } else if ((error = joinHash(fd, offset, size, sliceHash))) {
+        return fail(error);
+    }
     if (::fstat(fd, &after)) return fail(errno);
     if (before.st_dev != after.st_dev || before.st_ino != after.st_ino || before.st_size != after.st_size ||
             before.st_mtim.tv_sec != after.st_mtim.tv_sec || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||

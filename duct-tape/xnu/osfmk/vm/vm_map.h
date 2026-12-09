@@ -204,6 +204,9 @@ struct vm_named_entry {
 	int                     dtape_purgable_state; /* initial state; controls unsupported */
 	int                     dtape_backing_fd;
 	uint64_t                dtape_backing_offset;   /* byte offset of this entry within that file */
+	uint32_t                dtape_backing_dev_major;
+	uint32_t                dtape_backing_dev_minor;
+	uint64_t                dtape_backing_inode;
 #endif /* __DARLING__ */
 #if VM_NAMED_ENTRY_LIST
 	queue_chain_t           named_entry_list;
