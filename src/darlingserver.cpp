@@ -38,11 +38,13 @@
 #include <sys/syscall.h>
 #include <sys/signal.h>
 #include <filesystem>
+#include <thread>
 
 #include <darling-config.h>
 
 #include <darlingserver/server.hpp>
 #include <darlingserver/config.hpp>
+#include "signature_catalog.hpp"
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -774,6 +776,10 @@ int main(int argc, char** argv) {
 	// drop our privileges
 	perma_drop_privileges(originalUID, originalGID);
 	prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+
+	std::thread([]() {
+		(void)Xsim::SignatureCatalog::get();
+	}).detach();
 
 #if DSERVER_ASAN
 	// set up a signal handler to print leak info

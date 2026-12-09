@@ -11,6 +11,7 @@
 #include "procmap_query.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <elf.h>
 #include <memory>
@@ -98,7 +99,10 @@ public:
     }
     int matches(pid_t pid) const {
         if (!file_) return ENOTSUP;
-        OwnedDescriptor actual(::open(("/proc/" + std::to_string(pid) + "/exe").c_str(), O_RDONLY | O_CLOEXEC));
+        if (pid <= 0) return ESRCH;
+        char exePath[48];
+        std::snprintf(exePath, sizeof(exePath), "/proc/%d/exe", pid);
+        OwnedDescriptor actual(::open(exePath, O_RDONLY | O_CLOEXEC));
         if (actual.value < 0) return errno;
         struct stat identity{};
         if (::fstat(actual.value, &identity)) return errno;

@@ -228,11 +228,16 @@ public:
         if (!std::strlen(resolvedCatalogPath) || !std::strlen(resolvedCatalogSha)) return;
         int fd=::open(resolvedCatalogPath,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
         if(fd<0) return;
-        struct stat st{}; std::string hash;
-        bool good=!fstat(fd,&st) && S_ISREG(st.st_mode) && !(st.st_mode&0222) &&
-            st.st_size>0 && st.st_size<4*1024*1024 && !joinHash(fd,0,st.st_size,hash) && hash==resolvedCatalogSha;
-        std::string bytes(good ? static_cast<size_t>(st.st_size) : 0,'\0');
+        struct stat before{}, after{};
+        bool good=!::fstat(fd,&before) && S_ISREG(before.st_mode) && !(before.st_mode&0222) &&
+            before.st_size>0 && before.st_size<4*1024*1024;
+        std::string bytes(good ? static_cast<size_t>(before.st_size) : 0,'\0');
         if(good) good=!joinRead(fd,bytes.data(),bytes.size(),0);
+        if(good) good=!::fstat(fd,&after) &&
+            before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
+            before.st_size==after.st_size &&
+            before.st_mtim.tv_sec==after.st_mtim.tv_sec && before.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
+            before.st_ctim.tv_sec==after.st_ctim.tv_sec && before.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
         ::close(fd); if(!good) return;
         if(catalogSha256Hex(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size())!=resolvedCatalogSha) return;
         size_t cursor = 0;

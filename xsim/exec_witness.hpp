@@ -12,6 +12,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -41,19 +43,51 @@ public:
     ~ExecWitness() { reset(); }
 
     static int starttime(pid_t pid, uint64_t& result) {
-        std::ifstream file("/proc/" + std::to_string(pid) + "/stat");
-        std::string line;
-        if (!std::getline(file, line)) return ESRCH;
-        auto end = line.rfind(')');
-        if (end == std::string::npos) return EIO;
-        std::istringstream fields(line.substr(end + 1));
-        std::string field;
-        for (unsigned i = 0; i <= 19; ++i) if (!(fields >> field)) return EIO;
-        try {
-            size_t used = 0;
-            result = std::stoull(field, &used);
-            if (used != field.size() || !result) return EIO;
-        } catch (...) { return EIO; }
+        if (pid <= 0) return ESRCH;
+        char path[48];
+        std::snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+        int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return ESRCH;
+        char buf[2048];
+        size_t total = 0;
+        while (total < sizeof(buf) - 1) {
+            ssize_t n = ::read(fd, buf + total, sizeof(buf) - 1 - total);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                ::close(fd);
+                return ESRCH;
+            }
+            if (n == 0) break;
+            total += static_cast<size_t>(n);
+        }
+        ::close(fd);
+        if (total == 0) return ESRCH;
+        buf[total] = '\0';
+        const char* rparen = nullptr;
+        for (size_t k = total; k > 0; --k) {
+            if (buf[k - 1] == ')') {
+                rparen = buf + k - 1;
+                break;
+            }
+        }
+        if (!rparen) return EIO;
+        const char* p = rparen + 1;
+        const char* const end = buf + total;
+        const char* tokStart = nullptr;
+        const char* tokEnd = nullptr;
+        for (unsigned i = 0; i <= 19; ++i) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+            if (p >= end) return EIO;
+            tokStart = p;
+            while (p < end && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
+            tokEnd = p;
+        }
+        if (!tokStart || tokStart == tokEnd || *tokStart < '0' || *tokStart > '9') return EIO;
+        errno = 0;
+        char* parsedEnd = nullptr;
+        unsigned long long val = std::strtoull(tokStart, &parsedEnd, 10);
+        if (errno != 0 || parsedEnd != tokEnd || val == 0) return EIO;
+        result = static_cast<uint64_t>(val);
         return 0;
     }
 

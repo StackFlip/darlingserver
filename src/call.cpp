@@ -1130,11 +1130,14 @@ void sendMainImageCommitReply(
 
 class MainImageCommitPool {
 public:
-	static constexpr size_t kWorkerCount = 4;
+	static constexpr size_t kMinWorkers = 4;
+	static constexpr size_t kMaxWorkers = 8;
 
 	MainImageCommitPool() {
-		_workers.reserve(kWorkerCount);
-		for (size_t i = 0; i < kWorkerCount; ++i) {
+		const size_t hw = static_cast<size_t>(std::thread::hardware_concurrency());
+		const size_t workers = std::min(std::max(kMinWorkers, hw), kMaxWorkers);
+		_workers.reserve(workers);
+		for (size_t i = 0; i < workers; ++i) {
 			_workers.emplace_back([this]() { workerLoop(); });
 		}
 	}
