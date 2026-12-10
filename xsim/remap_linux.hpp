@@ -6,6 +6,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -48,12 +50,17 @@ static bool xsim_remap_smaps_pid(pid_t pid, uintptr_t address, int& maximum, int
     int fd = ::open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
-    char buf[65536];
+    constexpr size_t kBufSize = 16384;
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[kBufSize]);
+    if (!buf) {
+        ::close(fd);
+        return false;
+    }
     size_t carry = 0;
     bool selected = false;
     bool found = false;
     for (;;) {
-        ssize_t n = ::read(fd, buf + carry, sizeof(buf) - 1 - carry);
+        ssize_t n = ::read(fd, buf.get() + carry, kBufSize - 1 - carry);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -62,10 +69,10 @@ static bool xsim_remap_smaps_pid(pid_t pid, uintptr_t address, int& maximum, int
         buf[total] = '\0';
         size_t lineStart = 0;
         while (lineStart < total) {
-            const char* nl = static_cast<const char*>(std::memchr(buf + lineStart, '\n', total - lineStart));
+            const char* nl = static_cast<const char*>(std::memchr(buf.get() + lineStart, '\n', total - lineStart));
             if (!nl && n > 0) break;
-            size_t lineLen = nl ? static_cast<size_t>(nl - (buf + lineStart)) : (total - lineStart);
-            const char* line = buf + lineStart;
+            size_t lineLen = nl ? static_cast<size_t>(nl - (buf.get() + lineStart)) : (total - lineStart);
+            const char* line = buf.get() + lineStart;
             lineStart += lineLen + (nl ? 1 : 0);
             if (lineLen == 0) continue;
 
@@ -93,12 +100,12 @@ static bool xsim_remap_smaps_pid(pid_t pid, uintptr_t address, int& maximum, int
         }
         if (n == 0) break;
         carry = total - lineStart;
-        if (carry >= sizeof(buf) - 1) {
-            // Line exceeds 64 KiB; bail out safely.
+        if (carry >= kBufSize - 1) {
+            // Line exceeds 16 KiB; bail out safely.
             break;
         }
         if (carry > 0) {
-            std::memmove(buf, buf + lineStart, carry);
+            std::memmove(buf.get(), buf.get() + lineStart, carry);
         }
     }
     ::close(fd);
