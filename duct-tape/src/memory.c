@@ -1407,6 +1407,16 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 #define XSIM_MAP_NAMED_FLAG_FD_ONLY_RO 0x40000000U
 #define XSIM_MAP_NAMED_FLAG_DEALLOC_PORT 0x20000000U
 
+static inline uint64_t dtape_cached_page_size(void) {
+	static uint64_t cached = 0;
+	uint64_t p = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+	if (__builtin_expect(p == 0, 0)) {
+		p = (uint64_t)sysconf(_SC_PAGESIZE);
+		__atomic_store_n(&cached, p, __ATOMIC_RELAXED);
+	}
+	return p;
+}
+
 int dtape_task_make_named_copy_fast(
 	dtape_task_t* task,
 	int backing_fd,
@@ -1427,7 +1437,7 @@ int dtape_task_make_named_copy_fast(
 		return KERN_INVALID_TASK;
 	}
 
-	uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+	uint64_t page_size = dtape_cached_page_size();
 	if (map_size == 0 || (map_size & (page_size - 1)) != 0 ||
 	    data_offset >= page_size || data_offset >= map_size ||
 	    (protections & ~VM_PROT_ALL) != 0 || protections == VM_PROT_NONE) {
@@ -1545,7 +1555,7 @@ int dtape_task_map_named_fast(
 			ipc_port_release_send(fd_port);
 			return KERN_NOT_SUPPORTED;
 		}
-		uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+		uint64_t page_size = dtape_cached_page_size();
 		uint64_t byte_offset = 0;
 		uint64_t map_end = 0;
 		if (initial_size == 0 ||
@@ -1581,7 +1591,7 @@ int dtape_task_map_named_fast(
 		return KERN_SUCCESS;
 	}
 
-	uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+	uint64_t page_size = dtape_cached_page_size();
 	if ((reserved_addr & (page_size - 1)) != 0 || reserved_size == 0 || (reserved_size & (page_size - 1)) != 0 ||
 	    mask > page_size - 1 || (mask & (mask + 1)) ||
 	    !(flags & VM_FLAGS_ANYWHERE) ||

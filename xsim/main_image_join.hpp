@@ -17,8 +17,10 @@
 #include <fstream>
 #include <openssl/evp.h>
 #include <string>
+#include <thread>
 #include <vector>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
@@ -117,6 +119,61 @@ inline int joinHashImageAndSlice(int fd, uint64_t fileSize, uint64_t sliceOffset
     formatSha256Hex(imgDigest, imageHashOut);
     formatSha256Hex(sliceDigest, sliceHashOut);
     return 0;
+}
+inline int hashMappedRange(const unsigned char* base, size_t len, std::string& result) {
+    EvpMdCtx ctx;
+    if (!ctx.ptr || EVP_DigestInit_ex(ctx.ptr, EVP_sha256(), nullptr) != 1) return EIO;
+    constexpr size_t kChunk = 16U * 1024U * 1024U;
+    size_t at = 0;
+    while (at < len) {
+        size_t amount = std::min(kChunk, len - at);
+        if (EVP_DigestUpdate(ctx.ptr, base + at, amount) != 1) return EIO;
+        at += amount;
+    }
+    unsigned char digest[32];
+    unsigned int digestLen = 0;
+    if (EVP_DigestFinal_ex(ctx.ptr, digest, &digestLen) != 1 || digestLen != 32) return EIO;
+    formatSha256Hex(digest, result);
+    return 0;
+}
+inline int joinHashImageAndSliceMmap(int fd, uint64_t fileSize, uint64_t sliceOffset, uint64_t sliceSize,
+        std::string& imageHashOut, std::string& sliceHashOut) {
+    if (fileSize == 0 || fileSize > 512 * 1024 * 1024 ||
+            sliceOffset > fileSize || sliceSize > fileSize - sliceOffset) {
+        return EINVAL;
+    }
+    void* map = ::mmap(nullptr, static_cast<size_t>(fileSize), PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        return joinHashImageAndSlice(fd, fileSize, sliceOffset, sliceSize, imageHashOut, sliceHashOut);
+    }
+    (void)::madvise(map, static_cast<size_t>(fileSize), MADV_SEQUENTIAL);
+    (void)::madvise(map, static_cast<size_t>(fileSize), MADV_WILLNEED);
+    const auto* bytes = static_cast<const unsigned char*>(map);
+    int imgErr = 0;
+    int sliceErr = 0;
+    if (sliceOffset == 0 && sliceSize == fileSize) {
+        imgErr = hashMappedRange(bytes, static_cast<size_t>(fileSize), imageHashOut);
+        if (imgErr == 0) {
+            sliceHashOut = imageHashOut;
+        }
+    } else if (sliceSize >= 1048576ULL) {
+        std::thread sliceWorker([&]() {
+            sliceErr = hashMappedRange(
+                bytes + static_cast<size_t>(sliceOffset),
+                static_cast<size_t>(sliceSize),
+                sliceHashOut);
+        });
+        imgErr = hashMappedRange(bytes, static_cast<size_t>(fileSize), imageHashOut);
+        sliceWorker.join();
+    } else {
+        imgErr = hashMappedRange(bytes, static_cast<size_t>(fileSize), imageHashOut);
+        sliceErr = hashMappedRange(
+            bytes + static_cast<size_t>(sliceOffset),
+            static_cast<size_t>(sliceSize),
+            sliceHashOut);
+    }
+    ::munmap(map, static_cast<size_t>(fileSize));
+    return imgErr ? imgErr : sliceErr;
 }
 struct JoinSegment {
     uint32_t command, commandSize;

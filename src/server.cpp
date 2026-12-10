@@ -724,12 +724,15 @@ void DarlingServer::Server::start() {
 	// force the kernel process to be created now
 	Process::kernelProcess();
 
-	(void)Xsim::SignatureCatalog::get();
+	std::thread catalogInitThread([]() {
+		(void)Xsim::SignatureCatalog::get();
+	});
 
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
 
 	xsimIOKitPowerStart();
+	catalogInitThread.join();
 
 	std::vector<Message> inboxBatch;
 	inboxBatch.reserve(64);

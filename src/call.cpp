@@ -1821,6 +1821,9 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
     if (isMainImageCommit) {
         result->_descriptorShapeValid = mainDescriptorShape;
     }
+    if (header->number == dserver_callnum_semaphore_wait) {
+        result->_semaphoreWaitName = reinterpret_cast<const dserver_rpc_call_semaphore_wait_t*>(header)->body.wait_name;
+    }
 	if (thread) {
 		thread->setPendingCall(result);
 		return result;

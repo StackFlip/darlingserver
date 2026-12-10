@@ -463,6 +463,8 @@ inline int cachedRoImageAndSliceHash(int fd, const struct stat& st, uint64_t off
         } else {
             err = joinHash(fd, offset, size, sliceHashOut);
         }
+    } else if (isReadonly) {
+        err = joinHashImageAndSliceMmap(fd, static_cast<uint64_t>(st.st_size), offset, size, imageHashOut, sliceHashOut);
     } else {
         err = joinHashImageAndSlice(fd, static_cast<uint64_t>(st.st_size), offset, size, imageHashOut, sliceHashOut);
     }

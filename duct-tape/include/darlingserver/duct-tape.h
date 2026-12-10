@@ -162,6 +162,7 @@ void dtape_semaphore_up(dtape_semaphore_t* semaphore);
 dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore);
 dtape_semaphore_wait_result_t dtape_semaphore_down_timeout_ms(dtape_semaphore_t* semaphore, uint32_t timeout_ms);
 bool dtape_semaphore_down_simple(dtape_semaphore_t* semaphore);
+int dtape_semaphore_trywait_inline(uint32_t name, int* out_kr);
 
 uint64_t dtape_debug_task_port_count(dtape_task_t* task);
 uint64_t dtape_debug_task_list_ports(dtape_task_t* task, dtape_debug_task_list_ports_iterator_f iterator, void* context);

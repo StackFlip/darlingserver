@@ -105,9 +105,16 @@ static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 		case Number::MachPortModRefs:
 		case Number::MachPortInsertMember:
 		case Number::MachPortExtractMember:
+		case Number::MachPortMoveMember:
+		case Number::MachPortGetAttributes:
+		case Number::MachPortUnguard:
+		case Number::TaskNameForPid:
+		case Number::PidForTask:
 		case Number::SemaphoreSignal:
+		case Number::SemaphoreSignalAll:
 		case Number::MkTimerArm:
 		case Number::MkTimerCancel:
+		case Number::MkTimerDestroy:
 		case Number::PsynchMutexdrop:
 		case Number::PsynchCvsignal:
 		case Number::PsynchCvbroad:
@@ -679,6 +686,7 @@ void DarlingServer::Thread::doWork() {
 
 	bool notifyRunning = false;
 	bool runInline = false;
+	uint32_t trySemaName = 0;
 	if (_terminating) {
 		goto doneWorking;
 	}
@@ -699,6 +707,11 @@ void DarlingServer::Thread::doWork() {
 	runInline = !_suspended && !_continuationCallback && !_stack.isValid() &&
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
 		isInlineSafeCall(_pendingCall->number());
+	if (!runInline && !_suspended && !_continuationCallback && !_stack.isValid() &&
+		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
+		_pendingCall->number() == Call::Number::SemaphoreWait) {
+		trySemaName = _pendingCall->semaphoreWaitName();
+	}
 	tlsWorkStatsActive = Call::callStatsEnabled();
 	if (tlsWorkStatsActive) {
 		tlsWorkStartNs = xsimMonoNs();
@@ -713,7 +726,7 @@ void DarlingServer::Thread::doWork() {
 			tlsWorkCallNum = _activeCall ? static_cast<uint32_t>(_activeCall->number()) : 0U;
 		}
 	}
-	if (runInline) {
+	if (runInline || trySemaName != 0) {
 		_activeCall = std::move(_pendingCall);
 		_pendingCall = nullptr;
 	}
@@ -721,6 +734,33 @@ void DarlingServer::Thread::doWork() {
 
 	if (notifyRunning) {
 		_runningCondvar.notify_all();
+	}
+
+	if (trySemaName != 0) {
+		currentContinuation = nullptr;
+		inlineCallActive = true;
+		int tryKr = 0;
+		bool handled = dtape_semaphore_trywait_inline(trySemaName, &tryKr) != 0;
+		if (handled) {
+			try {
+				Thread::syscallReturn(tryKr);
+			} catch (...) {
+				inlineCallActive = false;
+				throw;
+			}
+			inlineCallActive = false;
+			tlsWorkIsInline = true;
+			_rwlock.lock();
+			goto doneWorking;
+		}
+		inlineCallActive = false;
+		_rwlock.lock();
+		if (_pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
+			_pendingInterrupts.push(std::move(_pendingCall));
+		}
+		_pendingCall = std::move(_activeCall);
+		_activeCall = nullptr;
+		_rwlock.unlock();
 	}
 
 	if (runInline) {
