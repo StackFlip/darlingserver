@@ -20,6 +20,7 @@
  */
 
 #include <darlingserver/process.hpp>
+#include <darlingserver/thread.hpp>
 #include <darlingserver/call.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>
@@ -142,6 +143,7 @@ DarlingServer::Process::~Process() {
 		_mapsFd.reset();
 		_linuxPidFd.reset();
 	}
+	invalidateCachedExecUuid();
 	processLog.info() << *this << ": process being destroyed" << processLog.endLog;
 };
 
@@ -651,7 +653,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             if(caller->_dead||target->_dead) return -3;
             if(caller->_replacementInProgress||caller->_execTransaction||caller->_pendingReplacement||
                 target->_replacementInProgress||target->_execTransaction||target->_pendingReplacement||
-                caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader)||
+                (caller!=target && caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader))||
                 target->_startupBinding.validateCurrent(current,startupLoader)) return -45;
             uint32_t token[8]{};
             if(withAudit) {
@@ -709,7 +711,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             if(caller->_dead||target->_dead) return -3;
             if(caller->_replacementInProgress||caller->_execTransaction||caller->_pendingReplacement||
                 target->_replacementInProgress||target->_execTransaction||target->_pendingReplacement||
-                caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader)||
+                (caller!=target && caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader))||
                 target->_startupBinding.validateCurrent(current,startupLoader)) return -45;
             uint32_t token[8]{};
             if(withAudit) {
@@ -1074,6 +1076,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
         _execCheckinBlocked = false;
         std::lock_guard<std::mutex> fdLock(_procFdLock);
         _mapsFd.reset();
+        invalidateCachedExecUuid();
     }
 	if (mainThread) {
 		_mainCheckinSeen = true;
@@ -1116,6 +1119,7 @@ void DarlingServer::Process::_markExecReplacement() {
         std::lock_guard<std::mutex> fdLock(_procFdLock);
         _mapsFd.reset();
     }
+    invalidateCachedExecUuid();
     processLog.debug() << *this << ": accepted witnessed exec transaction " << _execTransaction << processLog.endLog;
     _sandboxForks.clear();
     XsimTokens::Service::get().retire(_watchBirthSequence);
@@ -1592,6 +1596,26 @@ void DarlingServer::Process::invalidateProcMapsFd(const std::shared_ptr<FD>& sta
 	}
 };
 
+bool DarlingServer::Process::getCachedExecUuid(CachedExecUuid& out) const {
+	std::lock_guard<std::mutex> lock(_execUuidLock);
+	if (!_cachedExecUuid.valid) {
+		return false;
+	}
+	out = _cachedExecUuid;
+	return true;
+};
+
+void DarlingServer::Process::setCachedExecUuid(const CachedExecUuid& in) const {
+	std::lock_guard<std::mutex> lock(_execUuidLock);
+	_cachedExecUuid = in;
+	_cachedExecUuid.valid = true;
+};
+
+void DarlingServer::Process::invalidateCachedExecUuid() const {
+	std::lock_guard<std::mutex> lock(_execUuidLock);
+	_cachedExecUuid = CachedExecUuid{};
+};
+
 std::shared_ptr<DarlingServer::FD> DarlingServer::Process::cachedLinuxPidFd() const {
 	if (_pid <= 0 || isDead()) {
 		return nullptr;
@@ -1717,8 +1741,10 @@ int DarlingServer::Process::registerBackingFd(uintptr_t address, uint64_t size, 
 		return -ESRCH;
 	}
 	if (needPrune && !_backingPruneInFlight.exchange(true, std::memory_order_acq_rel)) {
-		pruneRegisteredBackings();
-		_backingPruneInFlight.store(false, std::memory_order_release);
+		Thread::kernelAsync([self = shared_from_this()]() {
+			self->pruneRegisteredBackings();
+			self->_backingPruneInFlight.store(false, std::memory_order_release);
+		});
 	}
 	return 0;
 }
@@ -2304,6 +2330,7 @@ void DarlingServer::Process::notifyDead() {
 		_mapsFd.reset();
 		_linuxPidFd.reset();
 	}
+	invalidateCachedExecUuid();
 
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();
@@ -2507,13 +2534,21 @@ int DarlingServer::Process::lifecycleRegistered(void* context, int32_t pid,
     }
     // Signal zero still probes the Linux permission/lifetime backend.
     if (signal || operation == 0x100) {
-        int fd = syscall(SYS_pidfd_open, target->_pid, 0);
-        if (fd < 0) return Xsim::signalErrno(errno);
+        std::shared_ptr<FD> pidfd = target->cachedLinuxPidFd();
+        int rawFd = -1;
+        if (!pidfd) {
+            rawFd = static_cast<int>(::syscall(SYS_pidfd_open, target->_pid, 0));
+            if (rawFd < 0) return Xsim::signalErrno(errno);
+        }
+        int fd = pidfd ? pidfd->fd() : rawFd;
         lifetime = target->_execWitness.checkLifetime();
-        if (lifetime) { close(fd); return lifetime == ESRCH ? -3 : -45; }
+        if (lifetime) {
+            if (rawFd >= 0) ::close(rawFd);
+            return lifetime == ESRCH ? -3 : -45;
+        }
         const int sent = Xsim::sendProcessSignal(fd, signal,
             xsim_linux_signal(signal), [](int) {});
-        close(fd);
+        if (rawFd >= 0) ::close(rawFd);
         if (sent) return sent;
     }
     if (operation != 0x100) target->_dirtyState = candidate;
@@ -2524,10 +2559,13 @@ int DarlingServer::Process::lifecycleRegistered(void* context, int32_t pid,
     // lock order forbids notification while holding _rwlock).
     if (signal) target->_notifyListeningKqchannels(NOTE_SIGNAL, signal);
     static Log log("proc-lifecycle");
-    log.info() << "caller " << actualPid << " target " << pid << " operation " << operation
-        << " argument " << argument << " flags " << candidate.flags
-        << " self_dirty " << candidate.self_dirty << " shutdown_dirty " << candidate.shutdown_dirty
-        << " terminating " << candidate.terminated << " signal " << signal << " result " << result;
+    if (log.isEnabled(Log::Type::Debug)) {
+        log.debug() << "caller " << actualPid << " target " << pid << " operation " << operation
+            << " argument " << argument << " flags " << candidate.flags
+            << " self_dirty " << candidate.self_dirty << " shutdown_dirty " << candidate.shutdown_dirty
+            << " terminating " << candidate.terminated << " signal " << signal << " result " << result
+            << log.endLog;
+    }
     return result;
 }
 extern "C" int xsim_registered_proc_lifecycle(void* context, int32_t pid,

@@ -24,6 +24,7 @@
 #include <sys/un.h>
 #include <vector>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -45,6 +46,14 @@ namespace DarlingServer {
 
 		size_t rawSize() const;
 		void setRawSize(size_t newRawSize);
+
+		bool operator==(const Address& other) const noexcept {
+			return _size == other._size &&
+			       (_size == 0 || std::memcmp(&_address, &other._address, _size) == 0);
+		}
+		bool operator!=(const Address& other) const noexcept {
+			return !(*this == other);
+		}
 	};
 
 	/**

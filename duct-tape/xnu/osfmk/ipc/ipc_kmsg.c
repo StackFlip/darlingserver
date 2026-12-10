@@ -1971,8 +1971,18 @@ ipc_kmsg_get(
 		len_copied = sizeof(mach_msg_legacy_base_t);
 	}
 
-	if (copyinmsg(msg_addr, (char *)&legacy_base, len_copied)) {
-		return MACH_SEND_INVALID_DATA;
+	mach_msg_size_t orig_size = size;
+	uint8_t inline_msg[512];
+	const int copied_inline = (orig_size <= (mach_msg_size_t)sizeof(inline_msg));
+	if (copied_inline) {
+		if (copyinmsg(msg_addr, (char *)inline_msg, orig_size)) {
+			return MACH_SEND_INVALID_DATA;
+		}
+		memcpy(&legacy_base, inline_msg, len_copied);
+	} else {
+		if (copyinmsg(msg_addr, (char *)&legacy_base, len_copied)) {
+			return MACH_SEND_INVALID_DATA;
+		}
 	}
 
 	/*
@@ -2025,7 +2035,12 @@ ipc_kmsg_get(
 	    kmsg->ikm_header->msgh_voucher_port,
 	    kmsg->ikm_header->msgh_id);
 
-	if (copyinmsg(msg_addr, (char *)(kmsg->ikm_header + 1), size - (mach_msg_size_t)sizeof(mach_msg_header_t))) {
+	mach_msg_size_t body_len = size - (mach_msg_size_t)sizeof(mach_msg_header_t);
+	if (copied_inline) {
+		if (body_len > 0) {
+			memcpy((char *)(kmsg->ikm_header + 1), inline_msg + sizeof(legacy_base.header), body_len);
+		}
+	} else if (body_len > 0 && copyinmsg(msg_addr, (char *)(kmsg->ikm_header + 1), body_len)) {
 		ipc_kmsg_free(kmsg);
 		return MACH_SEND_INVALID_DATA;
 	}

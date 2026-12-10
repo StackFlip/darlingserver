@@ -770,7 +770,7 @@ void handleAddFileSigsCall(DarlingServer::Message&& requestMessage) {
 	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
 	if (req.fd_index != 0 ||
 	    (req.cmd != XSIM_F_ADDFILESIGS_RETURN && req.cmd != XSIM_F_ADDFILESIGS) ||
-	    requestMessage.descriptors().size() != 1) {
+	    requestMessage.descriptorCount() != 1) {
 		sendAddFileSigsReply(replyAddr, -22, 0);
 		return;
 	}
@@ -840,7 +840,7 @@ void sendProcVerifyIdReply(const DarlingServer::Address& replyAddr, int32_t code
 void handleProcVerifyIdCall(DarlingServer::Message&& requestMessage) {
 	DarlingServer::Address replyAddr = requestMessage.address();
 	if (requestMessage.data().size() != sizeof(xsim_proc_verify_id_req_t) ||
-	    !requestMessage.descriptors().empty()) {
+	    requestMessage.descriptorCount() != 0) {
 		sendProcVerifyIdReply(replyAddr, -22);
 		return;
 	}
@@ -918,7 +918,7 @@ void sendVmFastReply(const DarlingServer::Address& replyAddr, uint32_t number, i
 void handleRegisterBackingFdCall(DarlingServer::Message&& requestMessage) {
 	DarlingServer::Address replyAddr = requestMessage.address();
 	if (requestMessage.data().size() != sizeof(xsim_register_backing_fd_req_t) ||
-	    requestMessage.descriptors().size() != 1) {
+	    requestMessage.descriptorCount() != 1) {
 		sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD, -EINVAL);
 		return;
 	}
@@ -946,7 +946,7 @@ void handleRegisterBackingFdCall(DarlingServer::Message&& requestMessage) {
 void handleUntrackNamedCall(DarlingServer::Message&& requestMessage) {
 	DarlingServer::Address replyAddr = requestMessage.address();
 	if (requestMessage.data().size() != sizeof(xsim_untrack_named_req_t) ||
-	    !requestMessage.descriptors().empty()) {
+	    requestMessage.descriptorCount() != 0) {
 		sendVmFastReply(replyAddr, XSIM_DSERVER_CALLNUM_UNTRACK_NAMED, -EINVAL);
 		return;
 	}
@@ -1030,7 +1030,7 @@ void sendMapNamedReply(
 void handleMapNamedCall(DarlingServer::Message&& requestMessage) {
 	DarlingServer::Address replyAddr = requestMessage.address();
 	if (requestMessage.data().size() != sizeof(xsim_map_named_req_t) ||
-	    !requestMessage.descriptors().empty()) {
+	    requestMessage.descriptorCount() != 0) {
 		sendMapNamedReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0, 0, 0, 0, 0, -1);
 		return;
 	}
@@ -1134,7 +1134,7 @@ void sendMakeNamedCopyReply(
 void handleMakeNamedCopyCall(DarlingServer::Message&& requestMessage) {
 	DarlingServer::Address replyAddr = requestMessage.address();
 	if (requestMessage.data().size() != sizeof(xsim_make_named_copy_req_t) ||
-	    requestMessage.descriptors().size() != 1) {
+	    requestMessage.descriptorCount() != 1) {
 		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
 		return;
 	}
@@ -1721,7 +1721,11 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		Message replyToSave(pushReplyCall->reply_size, 0);
 
 		// extract the reply-push synchronization pipe
-		auto pipeDesc = requestMessage.extractDescriptorAtIndex(requestMessage.descriptors().size() - 1);
+		const size_t pushDescCount = requestMessage.descriptorCount();
+		if (pushDescCount == 0) {
+			throw std::runtime_error("Failed to extract reply-push synchronization pipe");
+		}
+		auto pipeDesc = requestMessage.extractDescriptorAtIndex(pushDescCount - 1);
 		char tmp = 1;
 
 		if (pipeDesc < 0) {

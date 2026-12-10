@@ -32,6 +32,7 @@ struct BlobSpan {
     uint32_t offset = 0;
     uint32_t length = 0;
     std::string sha256;
+    mutable uint8_t verified = 0;
     bool operator==(const BlobSpan& other) const {
         return offset == other.offset && length == other.length && sha256 == other.sha256;
     }
@@ -156,6 +157,18 @@ inline int entitlementBlobBytes(
     }
     if (span->offset > pack.size() || span->length > pack.size() - span->offset) {
         return 22;
+    }
+    if (__atomic_load_n(&span->verified, __ATOMIC_ACQUIRE) != 1) {
+        static std::mutex s_verifyMu;
+        std::lock_guard<std::mutex> lock(s_verifyMu);
+        uint8_t state = span->verified;
+        if (state == 0) {
+            state = (catalogSha256Hex(pack.data() + span->offset, span->length) == span->sha256) ? 1 : 2;
+            __atomic_store_n(&span->verified, state, __ATOMIC_RELEASE);
+        }
+        if (state != 1) {
+            return 22;
+        }
     }
     if (wrapHeader && span->length > UINT32_MAX - 8u) {
         return 22;
@@ -284,7 +297,6 @@ public:
             }
             if (!catalogHex(shaStr, 64)) return false;
             if (off > pack.size() || len > pack.size() - off) return false;
-            if (catalogSha256HexWithCtx(spanCtx.ptr, pack.data() + off, len) != shaStr) return false;
             out = BlobSpan{off, len, shaStr};
             return true;
         };
@@ -498,8 +510,8 @@ private:
 public:
     std::recursive_mutex& mutex() const {return mutex_;}
     void reset() {std::lock_guard lock(mutex_);guarantee_=Guarantee::Unbound;record_=nullptr;generation_.clear();ranges_.reset();}
-    void invalidate(uint64_t at=0,uint64_t size=UINT64_MAX) {std::lock_guard lock(mutex_);if(ranges_.invalidate(at,size)) guarantee_=Guarantee::Invalid;}
-    void prepareWritable(pid_t pid,uint64_t at,uint64_t size) {std::lock_guard lock(mutex_);if(ranges_.prepareWritable(pid,at,size)) guarantee_=Guarantee::Invalid;}
+    void invalidate(uint64_t at=0,uint64_t size=UINT64_MAX) {if(!ranges_.mayOverlap(at,size)) return; std::lock_guard lock(mutex_);if(ranges_.invalidate(at,size)) guarantee_=Guarantee::Invalid;}
+    void prepareWritable(pid_t pid,uint64_t at,uint64_t size) {if(!ranges_.mayOverlap(at,size)) return; std::lock_guard lock(mutex_);if(ranges_.prepareWritable(pid,at,size)) guarantee_=Guarantee::Invalid;}
     void commitVerified(const CatalogRecord& r,const StartupIdentity& identity,const std::string& generation,
             const MainImageJoin& joined,uintptr_t header) {
         std::lock_guard lock(mutex_);reset();

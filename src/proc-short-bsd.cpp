@@ -14,6 +14,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <mutex>
 #include <string>
 #include <unistd.h>
@@ -464,7 +465,21 @@ static int short_bsd_info(void* context,int32_t pid,uint64_t address,int32_t siz
     if(!(first.flags&0x40))info.flags|=0x4000;
     if(credentials.changed)info.flags|=0x100;
     if(first.command_len)std::memcpy(info.command,first.command,first.command_len);
-    if(!read_stat_once_fd(stat_guard.fd,last)||first.start!=last.start||first.parent!=last.parent||first.pid!=last.pid||process->isDead())return -3;
+    bool verifiedAlive = false;
+    if (auto pidfd = process->cachedLinuxPidFd()) {
+        struct pollfd pfd{pidfd->fd(), POLLIN, 0};
+        int prc;
+        do { prc = ::poll(&pfd, 1, 0); } while (prc < 0 && errno == EINTR);
+        if (prc == 0 && !pfd.revents) {
+            verifiedAlive = true;
+        } else {
+            return -3;
+        }
+    }
+    if (!verifiedAlive) {
+        if(!read_stat_once_fd(stat_guard.fd,last)||first.start!=last.start||first.parent!=last.parent||first.pid!=last.pid)return -3;
+    }
+    if(process->isDead())return -3;
     if(!caller->writeMemory(address,&info,sizeof(info)))return -14;
     return sizeof(info);
 }

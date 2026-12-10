@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <iomanip>
@@ -42,10 +43,19 @@ public:
  }
 };
 
+inline bool enabled() {
+ static const bool on = []() {
+  const char* v = std::getenv("XSIM_SAVED_REPLY_CAPTURE");
+  return v && v[0] == '1' && v[1] == '\0';
+ }();
+ return on;
+}
+
 // Replies sent after their Thread disappears still need a producer record.
 inline Ring unowned;
 inline std::mutex unownedLock;
 template<class Message> void recordUnowned(const Message& message) {
+ if (!enabled()) return;
  Event e;e.kind="send-unowned";e.pid=e.darwinPid=e.tid=e.darwinTid=-1;
  e.length=message.data().size();e.descriptors=message.descriptorCount();
  if(e.length>=8){e.header=true;memcpy(&e.number,message.data().data(),4);memcpy(&e.code,message.data().data()+4,4);}

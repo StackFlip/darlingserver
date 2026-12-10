@@ -331,8 +331,7 @@ struct DTapeHooks {
             dtape_memory_region_info_t* region, int* maximum, int* inheritance) {
         if (!dtape_hook_task_get_memory_region_info(context, address, region)) return 1;
         auto process = static_cast<DarlingServer::Process*>(context);
-        std::ifstream stream("/proc/" + std::to_string(process->id()) + "/smaps");
-        return xsim_remap_smaps(stream, address, *maximum, *inheritance) ? 0 : 46;
+        return xsim_remap_smaps_pid(process->id(), address, *maximum, *inheritance) ? 0 : 46;
     }
     static int dtape_hook_task_remap_file(void* context, int fd, size_t pages,
             int protection, uintptr_t address, size_t offset, int flags,

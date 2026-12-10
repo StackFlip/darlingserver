@@ -18,9 +18,16 @@
 #include <mach/mach_port.h>
 #include <mach/memory_object_types.h>
 
+struct zone_free_node {
+	struct zone_free_node* next;
+};
+
 struct zone {
 	const char* name;
 	vm_size_t size;
+	volatile int lock;
+	struct zone_free_node* free_head;
+	size_t free_count;
 };
 
 // stub
@@ -245,22 +252,61 @@ void vm_map_deallocate(vm_map_t map) {
 
 // TODO: zone-based allocations could be optimized to not just use malloc
 
+static inline void dtape_zone_lock(zone_t zone) {
+	while (__atomic_test_and_set(&zone->lock, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+		__builtin_ia32_pause();
+#endif
+	}
+}
+
+static inline void dtape_zone_unlock(zone_t zone) {
+	__atomic_clear(&zone->lock, __ATOMIC_RELEASE);
+}
+
 zone_t zone_create(const char* name, vm_size_t size, zone_create_flags_t flags) {
+	(void)flags;
 	zone_t zone = malloc(sizeof(struct zone));
 	if (!zone) {
 		return ZONE_NULL;
 	}
 	zone->name = name;
 	zone->size = size;
+	zone->lock = 0;
+	zone->free_head = NULL;
+	zone->free_count = 0;
 	return zone;
 };
 
 void zdestroy(zone_t zone) {
+	if (!zone) {
+		return;
+	}
+	struct zone_free_node* node = zone->free_head;
+	while (node) {
+		struct zone_free_node* next = node->next;
+		free(node);
+		node = next;
+	}
 	free(zone);
 };
 
 void* zalloc(zone_or_view_t zone_or_view) {
-	return malloc(zone_or_view.zov_zone->size);
+	zone_t zone = zone_or_view.zov_zone;
+#if !defined(DSERVER_ASAN) || !DSERVER_ASAN
+	if (zone->size >= sizeof(struct zone_free_node) && zone->size <= 4096) {
+		dtape_zone_lock(zone);
+		struct zone_free_node* node = zone->free_head;
+		if (node) {
+			zone->free_head = node->next;
+			zone->free_count--;
+			dtape_zone_unlock(zone);
+			return node;
+		}
+		dtape_zone_unlock(zone);
+	}
+#endif
+	return malloc(zone->size);
 };
 
 void* zalloc_flags(zone_or_view_t zone_or_view, zalloc_flags_t flags) {
@@ -277,6 +323,24 @@ void* zalloc_flags(zone_or_view_t zone_or_view, zalloc_flags_t flags) {
 };
 
 void (zfree)(zone_or_view_t zone_or_view, void* elem) {
+	if (!elem) {
+		return;
+	}
+	zone_t zone = zone_or_view.zov_zone;
+#if !defined(DSERVER_ASAN) || !DSERVER_ASAN
+	if (zone->size >= sizeof(struct zone_free_node) && zone->size <= 4096) {
+		dtape_zone_lock(zone);
+		if (zone->free_count < 128) {
+			struct zone_free_node* node = (struct zone_free_node*)elem;
+			node->next = zone->free_head;
+			zone->free_head = node;
+			zone->free_count++;
+			dtape_zone_unlock(zone);
+			return;
+		}
+		dtape_zone_unlock(zone);
+	}
+#endif
 	free(elem);
 };
 

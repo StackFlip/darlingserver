@@ -93,31 +93,69 @@ void fixPermissionsRecursive(const char* path, uid_t originalUID, gid_t original
 	closedir(dir);
 }
 
-const char* xdgDirectory(const char* name)
+static void loadXdgUserDirs(const char* home, const char* keys[][2], size_t count, char outDirs[][4096], bool hasDir[])
 {
-	static char dir[4096];
-	char* cmd = (char*) malloc(sizeof(DARLINGSERVER_XDG_USER_DIR_CMD) + 1 + strlen(name));
+	for (size_t i = 0; i < count; ++i) {
+		if (strcmp(keys[i][0], "DESKTOP") == 0) {
+			snprintf(outDirs[i], 4096, "%s/Desktop", home);
+		} else {
+			snprintf(outDirs[i], 4096, "%s", home);
+		}
+		hasDir[i] = true;
+	}
 
-	sprintf(cmd, DARLINGSERVER_XDG_USER_DIR_CMD " %s", name);
+	char cfgPath[4096];
+	const char* cfgHome = getenv("XDG_CONFIG_HOME");
+	if (cfgHome && cfgHome[0]) {
+		snprintf(cfgPath, sizeof(cfgPath), "%s/user-dirs.dirs", cfgHome);
+	} else {
+		snprintf(cfgPath, sizeof(cfgPath), "%s/.config/user-dirs.dirs", home);
+	}
 
-	FILE* proc = popen(cmd, "r");
+	FILE* f = fopen(cfgPath, "r");
+	if (!f) {
+		return;
+	}
 
-	free(cmd);
-
-	if (!proc)
-		return NULL;
-
-	fgets(dir, sizeof(dir)-1, proc);
-
-	pclose(proc);
-
-	size_t len = strlen(dir);
-	if (len <= 1)
-		return NULL;
-
-	if (dir[len-1] == '\n')
-		dir[len-1] = '\0';
-	return dir;
+	char line[4096];
+	while (fgets(line, sizeof(line), f)) {
+		char* p = line;
+		while (*p == ' ' || *p == '\t') ++p;
+		if (*p == '#' || *p == '\0' || *p == '\n') continue;
+		if (strncmp(p, "XDG_", 4) != 0) continue;
+		p += 4;
+		for (size_t i = 0; i < count; ++i) {
+			size_t klen = strlen(keys[i][0]);
+			if (strncmp(p, keys[i][0], klen) != 0 || strncmp(p + klen, "_DIR=", 5) != 0) {
+				continue;
+			}
+			char* val = p + klen + 5;
+			size_t vlen = strlen(val);
+			while (vlen > 0 && (val[vlen - 1] == '\n' || val[vlen - 1] == '\r' || val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) {
+				val[--vlen] = '\0';
+			}
+			if (vlen >= 2 && ((val[0] == '"' && val[vlen - 1] == '"') || (val[0] == '\'' && val[vlen - 1] == '\''))) {
+				val[vlen - 1] = '\0';
+				val++;
+				vlen -= 2;
+			}
+			if (strncmp(val, "$HOME/", 6) == 0) {
+				snprintf(outDirs[i], 4096, "%s/%s", home, val + 6);
+			} else if (strcmp(val, "$HOME") == 0) {
+				snprintf(outDirs[i], 4096, "%s", home);
+			} else if (strncmp(val, "${HOME}/", 8) == 0) {
+				snprintf(outDirs[i], 4096, "%s/%s", home, val + 8);
+			} else if (strcmp(val, "${HOME}") == 0) {
+				snprintf(outDirs[i], 4096, "%s", home);
+			} else if (vlen > 0) {
+				snprintf(outDirs[i], 4096, "%s", val);
+			} else {
+				hasDir[i] = false;
+			}
+			break;
+		}
+	}
+	fclose(f);
 }
 
 void setupUserHome(const char* prefix, uid_t originalUID)
@@ -180,14 +218,17 @@ void setupUserHome(const char* prefix, uid_t originalUID)
 		{ "PICTURES", "Pictures" },
 		{ "VIDEOS", "Movies" },
 	};
+	static constexpr size_t kXdgCount = sizeof(xdgmap) / sizeof(xdgmap[0]);
+	char resolvedDirs[kXdgCount][4096];
+	bool hasDirs[kXdgCount]{};
+	loadXdgUserDirs(home, xdgmap, kXdgCount, resolvedDirs, hasDirs);
 
-	for (int i = 0; i < sizeof(xdgmap) / sizeof(xdgmap[0]); i++)
+	for (size_t i = 0; i < kXdgCount; i++)
 	{
-		const char* dir = xdgDirectory(xdgmap[i][0]);
-		if (!dir)
+		if (!hasDirs[i])
 			continue;
 
-		snprintf(buf2, sizeof(buf2), "/Volumes/SystemRoot%s", dir);
+		snprintf(buf2, sizeof(buf2), "/Volumes/SystemRoot%s", resolvedDirs[i]);
 		snprintf(buf, sizeof(buf), "%s/Users/%s/%s", prefix, login, xdgmap[i][1]);
 
 		unlink(buf);

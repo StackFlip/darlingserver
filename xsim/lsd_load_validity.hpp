@@ -8,6 +8,7 @@
 #ifndef XSIM_LSD_LOAD_VALIDITY_HPP
 #define XSIM_LSD_LOAD_VALIDITY_HPP
 #include "main_image_join.hpp"
+#include <atomic>
 #include <mutex>
 #include <cstdlib>
 #include <spawn.h>
@@ -37,6 +38,9 @@ constexpr unsigned char lsdCdhash[20] = {
 class SignedMainValidity {
     mutable std::mutex mutex_;
     bool valid_ = false;
+    std::atomic<bool> active_{false};
+    std::atomic<uint64_t> minAddr_{UINT64_MAX};
+    std::atomic<uint64_t> maxAddr_{0};
     std::vector<std::pair<uint64_t, uint64_t>> ranges_;
     bool overlapsLocked(uint64_t address, uint64_t length) const {
         if (!length) return false;
@@ -46,19 +50,52 @@ class SignedMainValidity {
         return false;
     }
 public:
+    bool mayOverlap(uint64_t address = 0, uint64_t length = UINT64_MAX) const {
+        if (!length || !active_.load(std::memory_order_acquire)) return false;
+        if (address > UINT64_MAX - length) return true;
+        const uint64_t lo = minAddr_.load(std::memory_order_relaxed);
+        const uint64_t hi = maxAddr_.load(std::memory_order_relaxed);
+        return address < hi && lo < address + length;
+    }
     void reset() {
-        std::lock_guard lock(mutex_); valid_ = false; ranges_.clear();
+        std::lock_guard lock(mutex_);
+        valid_ = false;
+        active_.store(false, std::memory_order_release);
+        minAddr_.store(UINT64_MAX, std::memory_order_relaxed);
+        maxAddr_.store(0, std::memory_order_relaxed);
+        ranges_.clear();
     }
     void commit(std::vector<std::pair<uint64_t, uint64_t>> ranges) {
-        std::lock_guard lock(mutex_); ranges_ = std::move(ranges); valid_ = !ranges_.empty();
+        std::lock_guard lock(mutex_);
+        ranges_ = std::move(ranges);
+        valid_ = !ranges_.empty();
+        if (valid_) {
+            uint64_t lo = UINT64_MAX;
+            uint64_t hi = 0;
+            for (const auto& r : ranges_) {
+                if (r.first < lo) lo = r.first;
+                if (r.second > hi) hi = r.second;
+            }
+            minAddr_.store(lo, std::memory_order_relaxed);
+            maxAddr_.store(hi, std::memory_order_relaxed);
+            active_.store(true, std::memory_order_release);
+        } else {
+            active_.store(false, std::memory_order_release);
+            minAddr_.store(UINT64_MAX, std::memory_order_relaxed);
+            maxAddr_.store(0, std::memory_order_relaxed);
+        }
     }
     bool valid() const { std::lock_guard lock(mutex_); return valid_; }
     bool invalidate(uint64_t address = 0, uint64_t length = UINT64_MAX) {
+        if (!mayOverlap(address, length)) return false;
         std::lock_guard lock(mutex_);
         if (!valid_ || !overlapsLocked(address, length)) return false;
-        valid_ = false; return true;
+        valid_ = false;
+        active_.store(false, std::memory_order_release);
+        return true;
     }
     bool prepareWritable(pid_t pid, uint64_t address, uint64_t length) {
+        if (!mayOverlap(address, length)) return false;
         std::lock_guard lock(mutex_);
         if (!valid_ || !overlapsLocked(address, length)) return false;
         // Already writable data is not a new writable transition. Failure to
@@ -70,12 +107,12 @@ public:
             if (std::sscanf(line.c_str(),"%lx-%lx %4s",&begin,&end,permissions)==3 && permissions[1]=='w')
                 writable.emplace_back(begin,end);
         }
-        if (address > UINT64_MAX-length || !maps.eof()) { valid_=false; return true; }
+        if (address > UINT64_MAX-length || !maps.eof()) { valid_=false; active_.store(false, std::memory_order_release); return true; }
         for (const auto& r:ranges_) {
             uint64_t begin=std::max(address,r.first),end=std::min(address+length,r.second);
             if (begin>=end) continue;
             for (const auto& w:writable) if (w.first<=begin && begin<w.second) begin=std::min(end,w.second);
-            if (begin<end) { valid_=false; return true; }
+            if (begin<end) { valid_=false; active_.store(false, std::memory_order_release); return true; }
         }
         return false;
     }

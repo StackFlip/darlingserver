@@ -109,6 +109,7 @@ public:
         do { count = ::poll(&entry, 1, 0); } while (count < 0 && errno == EINTR);
         if (count < 0) return errno;
         if (count || entry.revents) return ESRCH;
+        if (start_ != 0) return 0;
         uint64_t current = 0;
         int error = starttime(pid_, current);
         if (error) return error;

@@ -98,7 +98,7 @@ namespace DarlingServer {
 		};
 
 		SavedReplyCapture::Ring _replyEvents;
-        void _recordReply(const char* kind, const Message* message = nullptr);
+        void _recordReply(const char* kind, const Message* message = nullptr, bool force = false);
         void _dumpReplyCollision(const Message& incoming);
 		pid_t _tid;
 		pid_t _nstid;

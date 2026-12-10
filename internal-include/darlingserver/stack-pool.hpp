@@ -22,6 +22,8 @@
 
 #include <stddef.h>
 
+#include <atomic>
+#include <memory>
 #include <vector>
 #include <mutex>
 
@@ -54,12 +56,15 @@ namespace DarlingServer {
 		bool _useGuardPages;
 		std::vector<void*> _stacks;
 		std::mutex _mutex;
+		std::shared_ptr<std::atomic<bool>> _alive;
 
 		static void* _allocate(size_t stackSize, bool useGuardPages);
 		static void _free(void* stack, size_t stackSize, bool useGuardPages);
 
 	public:
 		StackPool(size_t idleStackCount, size_t stackSize, bool useGuardPages);
+		~StackPool();
+		void _pushLocked(void* base);
 
 		void allocate(Stack& stack);
 		void free(Stack& stack);

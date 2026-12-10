@@ -28,6 +28,43 @@
 	#include <sanitizer/asan_interface.h>
 #endif
 
+namespace {
+	struct TlsStackSlot {
+		DarlingServer::StackPool* owner = nullptr;
+		void* base = nullptr;
+		size_t size = 0;
+		bool useGuardPages = false;
+		std::shared_ptr<std::atomic<bool>> alive;
+
+		~TlsStackSlot();
+	};
+
+	thread_local TlsStackSlot g_tlsStackSlot;
+
+	TlsStackSlot::~TlsStackSlot() {
+		if (!base) {
+			return;
+		}
+		if (owner && alive && alive->load(std::memory_order_acquire)) {
+			DarlingServer::StackPool::Stack tmp;
+			tmp.base = base;
+			tmp.size = size;
+			tmp.usesGuardPages = useGuardPages;
+			base = nullptr;
+			// Bypass TLS slot while tearing down thread
+			owner->_pushLocked(tmp.base);
+			return;
+		}
+		if (useGuardPages) {
+			const size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+			(void)munmap(static_cast<char*>(base) - pageSize, size + pageSize * 2);
+		} else {
+			(void)munmap(base, size);
+		}
+		base = nullptr;
+	}
+} // namespace
+
 bool DarlingServer::StackPool::Stack::isValid() const {
 	return base != nullptr && size != 0;
 };
@@ -39,12 +76,33 @@ DarlingServer::StackPool::Stack::operator bool() const {
 DarlingServer::StackPool::StackPool(size_t idleStackCount, size_t stackSize, bool useGuardPages):
 	_idleStackCount(idleStackCount),
 	_stackSize(stackSize),
-	_useGuardPages(useGuardPages)
+	_useGuardPages(useGuardPages),
+	_alive(std::make_shared<std::atomic<bool>>(true))
 {
 	_stacks.reserve(_idleStackCount);
 	const size_t initialCount = _idleStackCount < 16 ? _idleStackCount : 16;
 	for (size_t i = 0; i < initialCount; ++i) {
 		_stacks.push_back(_allocate(_stackSize, _useGuardPages));
+	}
+};
+
+DarlingServer::StackPool::~StackPool() {
+	if (_alive) {
+		_alive->store(false, std::memory_order_release);
+	}
+	std::scoped_lock lock(_mutex);
+	for (void* base : _stacks) {
+		_free(base, _stackSize, _useGuardPages);
+	}
+	_stacks.clear();
+};
+
+void DarlingServer::StackPool::_pushLocked(void* base) {
+	std::scoped_lock lock(_mutex);
+	if (_stacks.size() >= _idleStackCount) {
+		_free(base, _stackSize, _useGuardPages);
+	} else {
+		_stacks.push_back(base);
 	}
 };
 
@@ -86,6 +144,15 @@ void DarlingServer::StackPool::_free(void* stack, size_t stackSize, bool useGuar
 };
 
 void DarlingServer::StackPool::allocate(Stack& stack) {
+	if (g_tlsStackSlot.base && g_tlsStackSlot.owner == this &&
+	    g_tlsStackSlot.size == _stackSize && g_tlsStackSlot.useGuardPages == _useGuardPages) {
+		stack.base = g_tlsStackSlot.base;
+		stack.size = g_tlsStackSlot.size;
+		stack.usesGuardPages = g_tlsStackSlot.useGuardPages;
+		g_tlsStackSlot.base = nullptr;
+		return;
+	}
+
 	std::scoped_lock lock(_mutex);
 
 	if (_stacks.size() > 0) {
@@ -105,11 +172,23 @@ void DarlingServer::StackPool::allocate(Stack& stack) {
 };
 
 void DarlingServer::StackPool::free(Stack& stack) {
-	std::scoped_lock lock(_mutex);
-
 	// for now, we only support a single standard stack size and guard page usage
 	assert(stack.size == _stackSize);
 	assert(stack.usesGuardPages == _useGuardPages);
+
+#if !DSERVER_ASAN
+	if (!g_tlsStackSlot.base) {
+		g_tlsStackSlot.owner = this;
+		g_tlsStackSlot.base = stack.base;
+		g_tlsStackSlot.size = stack.size;
+		g_tlsStackSlot.useGuardPages = stack.usesGuardPages;
+		g_tlsStackSlot.alive = _alive;
+		stack = Stack();
+		return;
+	}
+#endif
+
+	std::scoped_lock lock(_mutex);
 
 	if (_stacks.size() >= _idleStackCount) {
 		// we have more stacks than we want;

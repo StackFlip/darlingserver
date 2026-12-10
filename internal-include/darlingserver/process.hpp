@@ -125,6 +125,15 @@ namespace DarlingServer {
 			int maximum = 0;
 		};
 
+		struct CachedExecUuid {
+			bool valid = false;
+			uint64_t header = 0;
+			uint32_t devMajor = 0;
+			uint32_t devMinor = 0;
+			uint64_t inode = 0;
+			uint8_t uuid[16]{};
+		};
+
 	private:
 		pid_t _pid;
 		pid_t _nspid;
@@ -133,6 +142,8 @@ namespace DarlingServer {
 		mutable std::mutex _procFdLock;
 		mutable std::shared_ptr<FD> _mapsFd;
 		mutable std::shared_ptr<FD> _linuxPidFd;
+		mutable std::mutex _execUuidLock;
+		mutable CachedExecUuid _cachedExecUuid;
 		mutable std::mutex _backingCacheLock;
 		std::unordered_map<RegisteredBackingKey, RegisteredBackingEntry, RegisteredBackingKeyHash> _registeredBackings;
 		size_t _registeredBackingsPruneWatermark = 256;
@@ -288,6 +299,9 @@ namespace DarlingServer {
 		std::shared_ptr<FD> cachedProcMapsFd() const;
 		void invalidateProcMapsFd(const std::shared_ptr<FD>& stale) const;
 		std::shared_ptr<FD> cachedLinuxPidFd() const;
+		bool getCachedExecUuid(CachedExecUuid& out) const;
+		void setCachedExecUuid(const CachedExecUuid& in) const;
+		void invalidateCachedExecUuid() const;
 
 		int registerBackingFd(uintptr_t address, uint64_t size, int fd);
 		void cacheRegisteredBackingFd(uint32_t devMajor, uint32_t devMinor, uint64_t inode, int fd, bool writable);

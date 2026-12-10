@@ -28,6 +28,9 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -524,6 +527,12 @@ DarlingServer::Address DarlingServer::Thread::address() const {
 };
 
 void DarlingServer::Thread::setAddress(Address address) {
+	{
+		std::shared_lock shared(_rwlock);
+		if (_address == address) {
+			return;
+		}
+	}
 	std::unique_lock lock(_rwlock);
 	_address = address;
 };
@@ -1879,7 +1888,9 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 		_deferredReply = std::move(reply);
 	} else if (!_dead) {
 		_recordReply("send", &reply);
-		Server::sharedInstance().sendMessage(std::move(reply));
+		Message toSend = std::move(reply);
+		lock.unlock();
+		Server::sharedInstance().sendMessage(std::move(toSend));
 	}
 };
 
@@ -1889,22 +1900,37 @@ DarlingServer::Thread::RunState DarlingServer::Thread::getRunState() const {
 		return RunState::Dead;
 	}
 
-	std::ifstream file("/proc/" + std::to_string(process->id()) + "/task/" + std::to_string(id()) + "/stat");
-	std::string line;
-	if (!std::getline(file, line)) {
+	char path[64];
+	std::snprintf(path, sizeof(path), "/proc/%ld/task/%ld/stat",
+		static_cast<long>(process->id()), static_cast<long>(id()));
+	int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return RunState::Dead;
+	}
+	char buf[1024];
+	size_t total = 0;
+	while (total < sizeof(buf) - 1) {
+		ssize_t n = ::read(fd, buf + total, sizeof(buf) - 1 - total);
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			::close(fd);
+			return RunState::Dead;
+		}
+		if (n == 0) break;
+		total += static_cast<size_t>(n);
+	}
+	::close(fd);
+	if (total == 0) {
+		return RunState::Dead;
+	}
+	buf[total] = '\0';
+
+	const char* rparen = std::strrchr(buf, ')');
+	if (!rparen || static_cast<size_t>(rparen - buf) + 2 >= total) {
 		return RunState::Dead;
 	}
 
-	auto endOfComm = line.find(')');
-	if (endOfComm == std::string::npos) {
-		return RunState::Dead;
-	}
-
-	if (line.size() <= endOfComm + 2) {
-		return RunState::Dead;
-	}
-
-	switch (line[endOfComm + 2]) {
+	switch (rparen[2]) {
 		case 'R':
 			return RunState::Running;
 		case 'S':
@@ -2118,7 +2144,8 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
 };
 
 // Called only while this thread's _rwlock is held.
-void DarlingServer::Thread::_recordReply(const char* kind, const Message* message) {
+void DarlingServer::Thread::_recordReply(const char* kind, const Message* message, bool force) {
+ if (!force && !SavedReplyCapture::enabled()) return;
  SavedReplyCapture::Event e;
  e.kind=kind; e.lifetime=_eid; e.pid=_process->id(); e.darwinPid=_process->nsid();
  e.tid=_tid; e.darwinTid=_nstid; e.depth=_interrupts.size(); e.pending=_pendingInterrupts.size();
@@ -2135,9 +2162,9 @@ void DarlingServer::Thread::_recordReply(const char* kind, const Message* messag
 }
 void DarlingServer::Thread::_dumpReplyCollision(const Message& incoming) {
  static Log captureLog("saved-reply-capture");
- _recordReply("collision-existing", &*_interrupts.top().savedReply);
- _recordReply("collision-incoming", &incoming);
- if(_pendingSavedReply) _recordReply("collision-pending", &*_pendingSavedReply);
+ _recordReply("collision-existing", &*_interrupts.top().savedReply, true);
+ _recordReply("collision-incoming", &incoming, true);
+ if(_pendingSavedReply) _recordReply("collision-pending", &*_pendingSavedReply, true);
  _replyEvents.dump([&](const std::string& line){captureLog.warning()<<line<<captureLog.endLog;});
  SavedReplyCapture::dumpUnowned([&](const std::string& line){captureLog.warning()<<line<<captureLog.endLog;});
  // Resolve address to inode and sender FD only on collision, never on the hot path.
