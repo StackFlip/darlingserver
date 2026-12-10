@@ -861,9 +861,12 @@ void DarlingServer::Server::start() {
 		// since we keep a reference to the shared_ptrs until the end of this event loop iteration,
 		// there's no chance that a new monitor will be created with the same address as a monitor
 		// for which an event was returned in this event loop iteration.
-		_monitorsLock.lock();
-		_monitorsWaitingToDie.clear();
-		_monitorsLock.unlock();
+		if (_hasMonitorsWaitingToDie.load(std::memory_order_acquire)) {
+			_monitorsLock.lock();
+			_hasMonitorsWaitingToDie.store(false, std::memory_order_relaxed);
+			_monitorsWaitingToDie.clear();
+			_monitorsLock.unlock();
+		}
 	}
 
 	// shouldn't ever be reached (exiting the main loop would be an error), but just in case
@@ -940,6 +943,7 @@ void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
 		return;
 	}
 	_monitorsWaitingToDie.push_back(it->second);
+	_hasMonitorsWaitingToDie.store(true, std::memory_order_release);
 	_monitors.erase(it);
 
 	if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {

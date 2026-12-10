@@ -711,35 +711,48 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 	static constexpr size_t kBatchSize = 64;
 	if (_recvScratch.size() != kBatchSize) {
 		_recvScratch.resize(kBatchSize);
+		_recvMmsgs.resize(kBatchSize);
+		for (size_t i = 0; i < kBatchSize; ++i) {
+			_recvMmsgs[i].msg_hdr = _recvScratch[i].rawHeader();
+			_recvMmsgs[i].msg_len = 0;
+		}
+		_recvDirty = 0;
 	}
-	struct mmsghdr mmsgs[kBatchSize];
 	int ret = 0;
 
-	while (ret >= 0) {
-		for (size_t i = 0; i < kBatchSize; ++i) {
-			mmsgs[i].msg_hdr = _recvScratch[i].rawHeader();
-			mmsgs[i].msg_len = 0;
+	while (true) {
+		for (size_t i = 0; i < _recvDirty; ++i) {
+			_recvMmsgs[i].msg_hdr = _recvScratch[i].rawHeader();
+			_recvMmsgs[i].msg_len = 0;
 		}
+		_recvDirty = 0;
 
-		ret = recvmmsg(socket, mmsgs, kBatchSize, MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
+		ret = recvmmsg(socket, _recvMmsgs.data(), kBatchSize, MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
 
 		if (ret < 0) {
 			if (errno == EAGAIN) {
 				canReadMore = false;
 				break;
 			} else if (errno == EINTR) {
-				ret = 0;
+				_recvDirty = 1;
+				continue;
 			} else {
 				throw std::system_error(errno, std::generic_category(), "Failed to receive messages through socket");
 			}
 		}
 
 		for (size_t i = 0; i < static_cast<size_t>(ret); ++i) {
-			_recvScratch[i].rawHeader() = mmsgs[i].msg_hdr;
-			_recvScratch[i].data().resize(mmsgs[i].msg_len);
-			_recvScratch[i].setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
+			_recvScratch[i].rawHeader() = _recvMmsgs[i].msg_hdr;
+			_recvScratch[i].data().resize(_recvMmsgs[i].msg_len);
+			_recvScratch[i].setAddress(Address(*(const struct sockaddr_un*)_recvMmsgs[i].msg_hdr.msg_name, _recvMmsgs[i].msg_hdr.msg_namelen));
 			_messages.push_back(std::move(_recvScratch[i]));
 			_recvScratch[i] = Message();
+		}
+
+		_recvDirty = static_cast<size_t>(ret) < kBatchSize ? static_cast<size_t>(ret) + 1 : kBatchSize;
+		if (static_cast<size_t>(ret) < kBatchSize) {
+			canReadMore = false;
+			break;
 		}
 	}
 

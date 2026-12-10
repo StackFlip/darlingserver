@@ -58,6 +58,7 @@ namespace DarlingServer {
 		std::mutex _timerLock;
 		std::unordered_map<Monitor*, std::shared_ptr<Monitor>> _monitors;
 		std::vector<std::shared_ptr<Monitor>> _monitorsWaitingToDie;
+		std::atomic<bool> _hasMonitorsWaitingToDie{false};
 		std::mutex _monitorsLock;
 
 		void _worker(std::shared_ptr<Thread> thread);

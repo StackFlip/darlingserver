@@ -177,6 +177,8 @@ namespace DarlingServer {
 		mutable std::mutex _lock;
 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
 		std::vector<Message> _recvScratch;
+		std::vector<struct mmsghdr> _recvMmsgs;
+		size_t _recvDirty = 0;
 		std::atomic<bool> _hasQueued{false};
 
 	public:

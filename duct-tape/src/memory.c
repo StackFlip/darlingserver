@@ -39,6 +39,7 @@ struct kalloc_heap KHEAP_DATA_BUFFERS[1];
 vm_size_t kalloc_max_prerounded = 0;
 
 void* calloc(size_t count, size_t size);
+void* realloc(void* ptr, size_t size);
 void* aligned_alloc(size_t alignment, size_t size);
 
 void* mmap(void* addr, size_t length, int prot, int flags, int fd, long int offset);
@@ -2221,6 +2222,37 @@ mach_vm_deallocate(
  * another range within that same map (i.e. both address ranges
  * are "over there").
  */
+#define DTAPE_VM_COPY_BOUNCE_MAX (4u * 1024u * 1024u)
+static void* dtape_vm_copy_buf = NULL;
+static size_t dtape_vm_copy_cap = 0;
+static volatile int dtape_vm_copy_lock = 0;
+
+static void* dtape_vm_copy_acquire(size_t need) {
+	while (__atomic_test_and_set(&dtape_vm_copy_lock, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+		__builtin_ia32_pause();
+#endif
+	}
+	if (need > dtape_vm_copy_cap) {
+		size_t rounded = (need + 65535u) & ~(size_t)65535u;
+		if (rounded > DTAPE_VM_COPY_BOUNCE_MAX) {
+			rounded = DTAPE_VM_COPY_BOUNCE_MAX;
+		}
+		void* grown = realloc(dtape_vm_copy_buf, rounded);
+		if (!grown) {
+			__atomic_clear(&dtape_vm_copy_lock, __ATOMIC_RELEASE);
+			return NULL;
+		}
+		dtape_vm_copy_buf = grown;
+		dtape_vm_copy_cap = rounded;
+	}
+	return dtape_vm_copy_buf;
+}
+
+static void dtape_vm_copy_release(void) {
+	__atomic_clear(&dtape_vm_copy_lock, __ATOMIC_RELEASE);
+}
+
 kern_return_t
 mach_vm_copy(
 	vm_map_t                map,
@@ -2233,6 +2265,23 @@ mach_vm_copy(
 
 	if (map == VM_MAP_NULL) {
 		return KERN_INVALID_ARGUMENT;
+	}
+
+	if (size == 0) {
+		return KERN_SUCCESS;
+	}
+
+	if (size <= DTAPE_VM_COPY_BOUNCE_MAX) {
+		void* bounce = dtape_vm_copy_acquire((size_t)size);
+		if (bounce != NULL) {
+			kr = copyinmap(map, (vm_map_offset_t)source_address, bounce, (vm_size_t)size);
+			if (KERN_SUCCESS == kr &&
+			    copyoutmap(map, bounce, (vm_map_address_t)dest_address, (vm_size_t)size) != KERN_SUCCESS) {
+				kr = KERN_INVALID_ADDRESS;
+			}
+			dtape_vm_copy_release();
+			return kr;
+		}
 	}
 
 	kr = vm_map_copyin(map, (vm_map_address_t)source_address,
