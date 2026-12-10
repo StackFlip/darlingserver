@@ -731,6 +731,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 
 		if (ret < 0) {
 			if (errno == EAGAIN) {
+				_recvDirty = 1;
 				canReadMore = false;
 				break;
 			} else if (errno == EINTR) {
@@ -739,6 +740,12 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 			} else {
 				throw std::system_error(errno, std::generic_category(), "Failed to receive messages through socket");
 			}
+		}
+
+		if (ret == 0) {
+			_recvDirty = 1;
+			canReadMore = false;
+			break;
 		}
 
 		for (size_t i = 0; i < static_cast<size_t>(ret); ++i) {
@@ -750,10 +757,6 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 		}
 
 		_recvDirty = static_cast<size_t>(ret) < kBatchSize ? static_cast<size_t>(ret) + 1 : kBatchSize;
-		if (static_cast<size_t>(ret) < kBatchSize) {
-			canReadMore = false;
-			break;
-		}
 	}
 
 	if (_messages.size() > 0) {
