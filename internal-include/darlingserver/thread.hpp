@@ -155,7 +155,6 @@ namespace DarlingServer {
 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
 		std::optional<Message> _pendingSavedReply = std::nullopt;
 		bool _dead = false;
-		bool _isInlineKernelRunner = false;
 		std::shared_ptr<Thread> _selfReference = nullptr;
 
 		static void microthreadWorker();
@@ -215,7 +214,6 @@ namespace DarlingServer {
 		void deactivateCall(std::shared_ptr<Call> expectedCall);
 		std::shared_ptr<Call> deactivateCallRaw(const Call* expectedCall);
 
-		bool isRunning() const;
 		bool waitingForReply() const;
 
 		/**
@@ -332,11 +330,6 @@ namespace DarlingServer {
 		 * Schedules the given function to be called within a duct-taped kernel microthread.
 		 */
 		static void kernelAsync(std::function<void()> fn);
-
-		/**
-		 * Schedules the given non-blocking function to run inline without allocating a fiber stack.
-		 */
-		static void kernelInlineAsync(std::function<void()> fn);
 
 		/**
 		 * Runs the given function on a duct-taped kernel microthread and waits for it to return.

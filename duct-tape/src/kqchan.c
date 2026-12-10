@@ -18,10 +18,7 @@ extern int filt_machportpeek(struct knote *kn);
 
 extern int dtape_min_log_level;
 
-dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context, bool* out_has_events) {
-	if (out_has_events) {
-		*out_has_events = false;
-	}
+dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context) {
 	dtape_kqchan_mach_port_t* kqchan = malloc(sizeof(dtape_kqchan_mach_port_t));
 	if (!kqchan) {
 		return NULL;
@@ -45,16 +42,12 @@ dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_tas
 	kqchan->knote.kn_filter = EVFILT_MACHPORT;
 
 	// try to attach to the Mach port
-	int attach_res = filt_machportattach(&kqchan->knote, NULL);
+	filt_machportattach(&kqchan->knote, NULL);
 
 	if (kqchan->knote.kn_flags & EV_ERROR) {
 		task_deallocate(&kqchan->task->xnu_task);
 		free(kqchan);
 		return NULL;
-	}
-
-	if (out_has_events) {
-		*out_has_events = (attach_res & FILTER_ACTIVE) != 0;
 	}
 
 	return kqchan;
@@ -181,21 +174,6 @@ bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan) {
 	} else {
 		return ipc_mqueue_peek(kqchan->knote.kn_mqueue, NULL, NULL, NULL, NULL, NULL);
 	}
-};
-
-bool dtape_kqchan_mach_port_next_can_fill_inline(dtape_kqchan_mach_port_t* kqchan) {
-	if (!kqchan || !kqchan->knote.kn_mqueue || imq_is_set(kqchan->knote.kn_mqueue)) {
-		return false;
-	}
-	if (kqchan->knote.kn_status & KN_VANISHED) {
-		return true;
-	}
-	ipc_mqueue_t mqueue = kqchan->knote.kn_mqueue;
-	imq_lock(mqueue);
-	ipc_kmsg_t first = ipc_kmsg_queue_first(&mqueue->imq_messages);
-	bool ok = (!first) || !(first->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX);
-	imq_unlock(mqueue);
-	return ok;
 };
 
 kevent_ctx_t kevent_get_context(thread_t xthread) {

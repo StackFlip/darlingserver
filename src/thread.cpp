@@ -51,7 +51,6 @@
 #include <assert.h>
 
 #include <limits>
-#include <deque>
 #include <mutex>
 #include <sys/ptrace.h>
 #include <sys/user.h>
@@ -138,7 +137,6 @@ static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 		case Number::Fileport:
 		case Number::WorkloopSyncIpc:
 		case Number::FilesystemIdentity:
-		case Number::KqchanMachPortOpen:
 			return true;
 		default:
 			return false;
@@ -580,11 +578,6 @@ void DarlingServer::Thread::setThreadHandles(uintptr_t pthreadHandle, uintptr_t 
 	dtape_thread_set_handles(_dtapeThread, pthreadHandle, dispatchQueueAddress);
 };
 
-bool DarlingServer::Thread::isRunning() const {
-	std::shared_lock lock(_rwlock);
-	return _running;
-};
-
 bool DarlingServer::Thread::waitingForReply() const {
 	std::shared_lock lock(_rwlock);
 	return !!_activeCall;
@@ -700,50 +693,6 @@ void DarlingServer::Thread::microthreadContinuation() {
 	__builtin_unreachable();
 };
 
-static std::mutex kernelInlineAsyncMutex;
-static std::deque<std::function<void()>> kernelInlineAsyncQueue;
-static std::shared_ptr<DarlingServer::Thread> kernelInlineAsyncRunnerThread = nullptr;
-static bool kernelInlineAsyncScheduled = false;
-
-__attribute__((noinline))
-static void runKernelInlineAsyncBatch() {
-	for (;;) {
-		std::deque<std::function<void()>> batch;
-		{
-			std::lock_guard<std::mutex> lock(kernelInlineAsyncMutex);
-			if (kernelInlineAsyncQueue.empty()) {
-				kernelInlineAsyncScheduled = false;
-				return;
-			}
-			batch.swap(kernelInlineAsyncQueue);
-		}
-		for (auto& fn : batch) {
-			fn();
-		}
-	}
-}
-
-void DarlingServer::Thread::kernelInlineAsync(std::function<void()> fn) {
-	bool needSchedule = false;
-	std::shared_ptr<Thread> runner;
-	{
-		std::lock_guard<std::mutex> lock(kernelInlineAsyncMutex);
-		if (!kernelInlineAsyncRunnerThread) {
-			kernelInlineAsyncRunnerThread = std::make_shared<Thread>(KernelThreadConstructorTag());
-			kernelInlineAsyncRunnerThread->_isInlineKernelRunner = true;
-		}
-		kernelInlineAsyncQueue.push_back(std::move(fn));
-		if (!kernelInlineAsyncScheduled) {
-			kernelInlineAsyncScheduled = true;
-			needSchedule = true;
-			runner = kernelInlineAsyncRunnerThread;
-		}
-	}
-	if (needSchedule && runner) {
-		Server::sharedInstance().scheduleThread(std::move(runner));
-	}
-};
-
 void DarlingServer::Thread::doWork() {
 	// NOTE: this method MUST NOT use any local variables that require destructors.
 	//       this method is actually major UB because the compiler is free to do whatever it likes with the stack,
@@ -784,27 +733,6 @@ void DarlingServer::Thread::doWork() {
 	currentThreadVar = shared_from_this();
 	_syncDtapeCurrentCache(this);
 	dtape_thread_entering(_dtapeThread);
-
-	if (_isInlineKernelRunner) {
-		tlsWorkStatsActive = Call::callStatsEnabled();
-		if (tlsWorkStatsActive) {
-			tlsWorkStartNs = xsimMonoNs();
-			tlsWorkIsInline = true;
-			tlsWorkIsKernel = true;
-			tlsWorkLinuxPid = _process ? _process->id() : -1;
-			tlsWorkDarwinPid = _process ? _process->nsid() : -1;
-			tlsWorkIsResume = false;
-			tlsWorkCallNum = 0U;
-		}
-		_rwlock.unlock();
-		currentContinuation = nullptr;
-		inlineCallActive = true;
-		inlineUseFiberReturn = false;
-		runKernelInlineAsyncBatch();
-		inlineCallActive = false;
-		_rwlock.lock();
-		goto doneWorking;
-	}
 
 	returningToThreadTop = false;
 	notifyRunning = _runningWaiters.load(std::memory_order_seq_cst) > 0;
