@@ -2285,6 +2285,9 @@ bool dtape_thread_mach_msg_cont_can_run_inline(dtape_thread_t* thread) {
 	if ((__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) != 0) {
 		return false;
 	}
+	if (thread->xnu_thread.wait_result == THREAD_RESTART) {
+		return false;
+	}
 	if (thread->xnu_thread.wait_result == THREAD_AWAKENED) {
 		if (thread->xnu_thread.ith_state == MACH_PEEK_READY) {
 			return true;

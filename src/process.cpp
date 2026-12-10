@@ -2440,7 +2440,43 @@ void DarlingServer::Process::notifyDead() {
 
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		if (_signedSpringBoardMain.valid() || _executablePath.find("SpringBoard") != std::string::npos) {
-			processLog.warning() << *this << ": XSIM_SB_DYING path=" << _executablePath << processLog.endLog;
+			char sbState = '?';
+			long sbExitCode = -1;
+			std::string statPath = "/proc/" + std::to_string(_pid) + "/stat";
+			int statFd = ::open(statPath.c_str(), O_RDONLY | O_CLOEXEC);
+			if (statFd >= 0) {
+				char statBuf[1024];
+				ssize_t n = ::read(statFd, statBuf, sizeof(statBuf) - 1);
+				::close(statFd);
+				if (n > 0) {
+					statBuf[n] = '\0';
+					std::string_view sv(statBuf, static_cast<size_t>(n));
+					while (!sv.empty() && (sv.back() == '\n' || sv.back() == '\r' || sv.back() == ' ')) {
+						sv.remove_suffix(1);
+					}
+					size_t rparen = sv.rfind(')');
+					if (rparen != std::string_view::npos) {
+						size_t stPos = rparen + 1;
+						while (stPos < sv.size() && sv[stPos] == ' ') {
+							++stPos;
+						}
+						if (stPos < sv.size()) {
+							sbState = sv[stPos];
+						}
+						size_t lastSpace = sv.rfind(' ');
+						if (lastSpace != std::string_view::npos && lastSpace > rparen && lastSpace + 1 < sv.size()) {
+							char* endPtr = nullptr;
+							std::string tail(sv.substr(lastSpace + 1));
+							long parsed = std::strtol(tail.c_str(), &endPtr, 10);
+							if (endPtr != tail.c_str() && *endPtr == '\0') {
+								sbExitCode = parsed;
+							}
+						}
+					}
+				}
+			}
+			processLog.warning() << *this << ": XSIM_SB_DYING path=" << _executablePath
+				<< " state=" << sbState << " exit_code=" << sbExitCode << processLog.endLog;
 		}
 		_dead = true;
         _productionAppleMain = false;
