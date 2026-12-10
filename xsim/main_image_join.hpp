@@ -275,6 +275,11 @@ inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64
     Close closeMaps{mapsFd};
     int memory = -1;
     Close closeMem{-1};
+    Close closePagemap{
+        result.mountReadonly
+            ? ::open(("/proc/" + std::to_string(pid) + "/pagemap").c_str(), O_RDONLY | O_CLOEXEC)
+            : -1
+    };
     std::vector<JoinMap> maps;
     bool useIoctl = procmapQuerySupported().load(std::memory_order_relaxed);
     bool loadedFallbackMaps = false;
@@ -350,7 +355,38 @@ inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64
                     (protection & 4 && cachedMap.permissions[2] != 'x') ||
                     offset + segment.fileOffset + cursor - begin != cachedMap.offset + cursor - cachedMap.begin)
                 return fail(ESTALE);
-            size_t amount = std::min<uint64_t>({disk.size(), end - cursor, cachedMap.end - cursor});
+            const uint64_t vmaLimit = std::min<uint64_t>(end, cachedMap.end);
+            bool singleDirtyPage = false;
+            if (closePagemap.fd >= 0 && (cursor & 4095ULL) == 0 && vmaLimit - cursor >= 4096ULL) {
+                const size_t maxPages = static_cast<size_t>(std::min<uint64_t>((vmaLimit - cursor) / 4096ULL, 64ULL));
+                uint64_t pmEntries[64];
+                const uint64_t pmOff = (cursor / 4096ULL) * sizeof(uint64_t);
+                if (joinRead(closePagemap.fd, pmEntries, maxPages * sizeof(uint64_t), pmOff) == 0) {
+                    auto isCleanFilePage = [](uint64_t pm) -> bool {
+                        constexpr uint64_t kPresent = 1ULL << 63;
+                        constexpr uint64_t kSwapped = 1ULL << 62;
+                        constexpr uint64_t kFileOrShared = 1ULL << 61;
+                        if (pm & kSwapped) return false;
+                        if (!(pm & kPresent)) return true;
+                        return (pm & kFileOrShared) != 0;
+                    };
+                    size_t cleanPages = 0;
+                    while (cleanPages < maxPages && isCleanFilePage(pmEntries[cleanPages])) {
+                        ++cleanPages;
+                    }
+                    if (cleanPages > 0) {
+                        cursor += static_cast<uint64_t>(cleanPages) * 4096ULL;
+                        continue;
+                    }
+                    singleDirtyPage = true;
+                } else {
+                    ::close(closePagemap.fd);
+                    closePagemap.fd = -1;
+                }
+            }
+            size_t amount = singleDirtyPage
+                ? static_cast<size_t>(std::min<uint64_t>(4096ULL, vmaLimit - cursor))
+                : static_cast<size_t>(std::min<uint64_t>(disk.size(), vmaLimit - cursor));
             if ((error = joinRead(fd, disk.data(), amount, offset + segment.fileOffset + cursor - begin)) ||
                     (error = joinReadProcessMem(pid, memory, loaded.data(), amount, cursor))) {
                 closeMem.fd = memory;

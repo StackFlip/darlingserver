@@ -278,7 +278,6 @@ namespace DarlingServer {
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 
 		int notifyCheckin(Architecture architecture, bool mainThread);
-		bool canRunCheckinInline(int32_t headerTid, int32_t headerPid, pid_t threadId) const;
         int prepareExec(bool darling, uint64_t& transaction, std::shared_ptr<FD> listener,
                         const struct xsim_credentials* execCredential);
         void execListenerResult(uint64_t transaction);
@@ -298,6 +297,7 @@ namespace DarlingServer {
 		MemoryInfo memoryInfo() const;
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 		std::shared_ptr<FD> cachedProcMapsFd() const;
+		std::shared_ptr<FD> cachedProcMapsFdLocked() const;
 		void invalidateProcMapsFd(const std::shared_ptr<FD>& stale) const;
 		std::shared_ptr<FD> cachedLinuxPidFd() const;
 		bool getCachedExecUuid(CachedExecUuid& out) const;

@@ -547,7 +547,9 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
                         actualSize == Xsim::approvedStartupMain.size) {
                     const uint64_t tSt0 = profilePhases ? xsim_dserver_mono_ns() : 0;
                     joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
-                        Xsim::approvedStartupMain);
+                        Xsim::approvedStartupMain,
+                        catalogRec ? &catalogRec->image : nullptr,
+                        catalogRec ? &catalogRec->slice : nullptr);
                     if (profilePhases) {
                         xsim_dserver_record_phase_stat(3, xsim_dserver_mono_ns() - tSt0);
                     }
@@ -731,8 +733,8 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         if(target->_catalogMain.publish(current) && !target->_signedLsdMain.valid() &&
             !target->_signedInstalldMain.valid() && !target->_signedSpringBoardMain.valid()) {
             if(caller->_dead||target->_dead) return -3;
-            auto callerMapsFd = (caller != target) ? caller->cachedProcMapsFd() : nullptr;
-            auto targetMapsFd = target->cachedProcMapsFd();
+            auto callerMapsFd = (caller != target) ? caller->cachedProcMapsFdLocked() : nullptr;
+            auto targetMapsFd = target->cachedProcMapsFdLocked();
             if(caller->_replacementInProgress||caller->_execTransaction||caller->_pendingReplacement||
                 target->_replacementInProgress||target->_execTransaction||target->_pendingReplacement||
                 (caller!=target && caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader,callerMapsFd ? callerMapsFd->fd() : -1))||
@@ -791,8 +793,8 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             !target->_signedLsdMain.valid() && !target->_signedInstalldMain.valid() &&
             !target->_signedSpringBoardMain.valid()) {
             if(caller->_dead||target->_dead) return -3;
-            auto callerMapsFd = (caller != target) ? caller->cachedProcMapsFd() : nullptr;
-            auto targetMapsFd = target->cachedProcMapsFd();
+            auto callerMapsFd = (caller != target) ? caller->cachedProcMapsFdLocked() : nullptr;
+            auto targetMapsFd = target->cachedProcMapsFdLocked();
             if(caller->_replacementInProgress||caller->_execTransaction||caller->_pendingReplacement||
                 target->_replacementInProgress||target->_execTransaction||target->_pendingReplacement||
                 (caller!=target && caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader,callerMapsFd ? callerMapsFd->fd() : -1))||
@@ -1014,14 +1016,6 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             << " target_nspid=" << pid << " op=" << operation << " usersize=" << usersize
             << " with_audit=" << withAudit << " result=" << rawResult << processLog.endLog;
     return rawResult;
-}
-
-bool DarlingServer::Process::canRunCheckinInline(int32_t headerTid, int32_t headerPid, pid_t threadId) const {
-	std::shared_lock lock(_rwlock);
-	if (headerTid == headerPid && threadId == _pid) {
-		return false;
-	}
-	return !_dead && !_pendingReplacement && !_execTransaction && !_replacementInProgress && !_execCheckinBlocked;
 }
 
 int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainThread) {
@@ -1646,6 +1640,40 @@ static void scanProcessMaps(pid_t pid, Callback&& callback) {
 	}
 	::close(fd);
 }
+
+std::shared_ptr<DarlingServer::FD> DarlingServer::Process::cachedProcMapsFdLocked() const {
+	if (_pid <= 0 || _dead) {
+		return nullptr;
+	}
+	{
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		if (_mapsFd) {
+			return _mapsFd;
+		}
+	}
+	int fd = Xsim::openProcMapsFd(_pid);
+	if (fd < 0) {
+		return nullptr;
+	}
+	auto holder = std::make_shared<FD>(fd);
+	if (_dead) {
+		return nullptr;
+	}
+	std::shared_ptr<FD> result;
+	{
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		if (!_mapsFd) {
+			_mapsFd = holder;
+		}
+		result = _mapsFd;
+	}
+	if (_dead) {
+		std::lock_guard<std::mutex> fdLock(_procFdLock);
+		_mapsFd.reset();
+		return nullptr;
+	}
+	return result;
+};
 
 std::shared_ptr<DarlingServer::FD> DarlingServer::Process::cachedProcMapsFd() const {
 	if (_pid <= 0 || isDead()) {
