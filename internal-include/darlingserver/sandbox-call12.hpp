@@ -68,20 +68,47 @@ inline int handle(int fd, bool connectable, Handle& out, int& mount) {
 inline uint64_t u64(const unsigned char* p) { uint64_t v; memcpy(&v,p,8); return v; }
 inline uint32_t u32(const unsigned char* p) { uint32_t v; memcpy(&v,p,4); return v; }
 
-// Linux btrfs exportfs encodes the dentry's parent under its dentry lock.
-// Only the ordinary filesystem tree, root object ID 5, is qualified here.
+constexpr long BTRFS_MAGIC = 0x9123683e;
+constexpr long EXT4_MAGIC = 0xef53;
+
+inline bool isSupportedFilesystem(long f_type) {
+    return f_type == BTRFS_MAGIC || f_type == EXT4_MAGIC;
+}
+
+// Linux btrfs and ext4 exportfs encode the dentry's parent under their dentry
+// lock. On btrfs only the ordinary filesystem tree (root object ID 5) is
+// qualified; on ext4 FILEID_INO32_GEN_PARENT encodes entry + parent ino/gen.
 // A candidate pathname is just a hint. This full parent identity is required.
-inline bool matchesParent(const Handle& file, int fm, const Handle& parent, int pm) {
-    return fm==pm && file.type==0x1004e && file.bytes==32 &&
-        parent.type==0x4d && parent.bytes==20 && u64(file.data+8)==5 &&
-        u64(parent.data+8)==5 && u64(file.data+20)==u64(parent.data) &&
-        u32(file.data+28)==u32(parent.data+16);
+inline bool matchesParent(
+    long f_type,
+    const Handle& file, int fm,
+    const Handle& parent, int pm,
+    const Handle& entry, int em
+) {
+    if (fm != pm || fm != em) return false;
+    if (f_type == BTRFS_MAGIC) {
+        return file.type==0x1004e && file.bytes==32 &&
+            parent.type==0x4d && parent.bytes==20 &&
+            entry.type==0x4d && entry.bytes==20 &&
+            u64(file.data+8)==5 && u64(parent.data+8)==5 &&
+            u64(file.data+20)==u64(parent.data) &&
+            u32(file.data+28)==u32(parent.data+16) &&
+            memcmp(file.data,entry.data,20)==0;
+    }
+    if (f_type == EXT4_MAGIC) {
+        return (file.type==0x10002 || file.type==0x2) && file.bytes==16 &&
+            parent.type==1 && parent.bytes==8 &&
+            entry.type==1 && entry.bytes==8 &&
+            memcmp(file.data,entry.data,8)==0 &&
+            memcmp(file.data+8,parent.data,8)==0;
+    }
+    return false;
 }
 inline int retainParent(int file, int& result) {
     result=-1;
     struct stat st{}; struct statfs fs{};
     if (fstat(file,&st) || fstatfs(file,&fs)) return error(errno);
-    if (!S_ISREG(st.st_mode) || st.st_nlink!=1 || fs.f_type!=0x9123683e) return -45;
+    if (!S_ISREG(st.st_mode) || st.st_nlink!=1 || !isSupportedFilesystem(fs.f_type)) return -45;
     char proc[64], path[4096];
     snprintf(proc,sizeof(proc),"/proc/self/fd/%d",file);
     ssize_t size=readlink(proc,path,sizeof(path)-1);
@@ -103,8 +130,7 @@ inline int retainParent(int file, int& result) {
     if (!code) code=handle(entry.get(),false,ef,em);
     if (!code) code=handle(file,true,ff,fm);
     if (code) return code;
-    if (!matchesParent(ff,fm,pf,pm) || fm!=em || ef.type!=0x4d || ef.bytes!=20 ||
-        memcmp(ff.data,ef.data,20)!=0) return -45;
+    if (!matchesParent(fs.f_type, ff, fm, pf, pm, ef, em)) return -45;
     struct stat after{};
     if (fstat(file,&after)) return error(errno);
     if (after.st_nlink!=1) return -45;
@@ -226,13 +252,17 @@ inline int authorizeParent(int parent, long pid, long tid) {
     OperatingCredential operating{};
     if (captureOperating(pid,tid,operating)) return -45;
     if (fstat(parent,&before) || fstatfs(parent,&fs) || fstatvfs(parent,&mount)) return error(errno);
-    if (!S_ISDIR(before.st_mode) || fs.f_type!=0x9123683e) return -45;
+    if (!S_ISDIR(before.st_mode) || !isSupportedFilesystem(fs.f_type)) return -45;
     if (mount.f_flag&ST_RDONLY) return -30;
     long flags=0;
     if (ioctl(parent,FS_IOC_GETFLAGS,&flags)) return -45;
     // Do not translate Linux flags into invented Darwin immutability answers.
-    // The normal btrfs directory has zero flags; EXTENTS is non-policy metadata.
-    if (flags & ~long(FS_EXTENT_FL)) return -45;
+    // The normal btrfs/ext4 directory has EXTENTS (plus optional ext4 htree
+    // FS_INDEX_FL) as non-policy filesystem metadata.
+    const long allowedFlags = (fs.f_type == EXT4_MAGIC)
+        ? long(FS_EXTENT_FL | FS_INDEX_FL)
+        : long(FS_EXTENT_FL);
+    if (flags & ~allowedFlags) return -45;
     // ACLs, Apple security metadata and other non-user extensions are unmodeled.
     // Refuse even when ordinary mode bits would grant the operation.
     if (visibleNonUserXattrs(parent)!=0) return -45;
