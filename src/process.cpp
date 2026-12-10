@@ -416,11 +416,20 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         uintptr_t header, uint64_t& epoch, uint32_t& auditPid, uint32_t& auditVersion) {
     Xsim::OwnedDescriptor owned(fd);
     epoch = 0; auditPid = 0; auditVersion = 0;
+    const bool profilePhases = xsim_dserver_mig_stats_enabled() != 0;
+    const uint64_t tPrewarm0 = profilePhases ? xsim_dserver_mono_ns() : 0;
     // Warm SHA-256 and page cache before taking any Process lock so concurrent
     // lookupTask()/readMemory()/verifyExtendedId() calls on tid 19 never stall.
     Xsim::prewarmCatalogHash(fd, offset, size);
+    if (profilePhases) {
+        xsim_dserver_record_phase_stat(4, xsim_dserver_mono_ns() - tPrewarm0);
+    }
+    const uint64_t tCommitLock0 = profilePhases ? xsim_dserver_mono_ns() : 0;
     std::unique_lock<std::mutex> commitGuard(_startupCommitLock);
     std::shared_lock lock(_rwlock);
+    if (profilePhases) {
+        xsim_dserver_record_phase_stat(5, xsim_dserver_mono_ns() - tCommitLock0);
+    }
     // A late mandatory commit after untracked same-loader exec cannot retain
     // historical classification. Dropping one's own policy is always safe.
     if (!_startupBinding.pending()) { _productionAppleMain = false; _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset(); }

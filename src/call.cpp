@@ -465,7 +465,7 @@ void dumpCallStats() {
 		out << "\n";
 	}
 	static constexpr const char* kPhaseNames[6] = {
-		"consume", "catalog_bind", "adhoc_bind", "startup_inspect", "catalog_init", "exec_open"
+		"consume", "catalog_bind", "adhoc_bind", "startup_inspect", "prewarm_hash", "commit_lock_wait"
 	};
 	out << "  ],\n  \"phase_stats\": {\n";
 	for (size_t i = 0; i < 6; ++i) {
@@ -1027,24 +1027,24 @@ void sendMapNamedReply(
 	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
 }
 
-void handleMapNamedCall(DarlingServer::Message&& requestMessage) {
-	DarlingServer::Address replyAddr = requestMessage.address();
-	if (requestMessage.data().size() != sizeof(xsim_map_named_req_t) ||
-	    requestMessage.descriptorCount() != 0) {
-		sendMapNamedReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0, 0, 0, 0, 0, -1);
-		return;
+class XsimMapNamedCall final : public DarlingServer::Call {
+public:
+	XsimMapNamedCall(
+		std::shared_ptr<DarlingServer::Thread> thread,
+		DarlingServer::Address replyAddr,
+		dserver_rpc_callhdr_t* callHeader,
+		std::shared_ptr<DarlingServer::Process> process,
+		xsim_map_named_req_t req
+	)
+		: Call(std::move(thread), replyAddr, callHeader)
+		, _process(std::move(process))
+		, _req(req) {}
+
+	Number number() const override {
+		return static_cast<Number>(XSIM_DSERVER_CALLNUM_MAP_NAMED);
 	}
-	xsim_map_named_req_t req{};
-	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
-	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
-	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
-		sendMapNamedReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0, 0, 0, 0, 0, -1);
-		return;
-	}
-	std::shared_ptr<DarlingServer::Process> process = *found;
-	DarlingServer::Thread::kernelAsync([process, req, replyAddr]() {
-		const bool statsOn = DarlingServer::Call::callStatsEnabled();
-		const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+
+	void processCall() override {
 		int32_t code = 46; /* KERN_NOT_SUPPORTED */
 		int sendFd = -1;
 		uint64_t fileOffset = 0;
@@ -1052,21 +1052,21 @@ void handleMapNamedCall(DarlingServer::Message&& requestMessage) {
 		uint64_t withinPage = 0;
 		int linuxProt = 0;
 		int effectiveMax = 0;
-		dtape_task_t* task = process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
+		dtape_task_t* task = _process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
 		if (task) {
 			code = dtape_task_map_named_fast(
 				task,
-				req.port_name,
-				req.reserved_addr,
-				req.reserved_size,
-				req.initial_size,
-				static_cast<uint64_t>(req.mask),
-				static_cast<int>(req.flags),
-				req.offset,
-				static_cast<int>(req.copy),
-				req.cur_protection,
-				req.max_protection,
-				req.inheritance,
+				_req.port_name,
+				_req.reserved_addr,
+				_req.reserved_size,
+				_req.initial_size,
+				static_cast<uint64_t>(_req.mask),
+				static_cast<int>(_req.flags),
+				_req.offset,
+				static_cast<int>(_req.copy),
+				_req.cur_protection,
+				_req.max_protection,
+				_req.inheritance,
 				&sendFd,
 				&fileOffset,
 				&mapSize,
@@ -1079,18 +1079,59 @@ void handleMapNamedCall(DarlingServer::Message&& requestMessage) {
 			::close(sendFd);
 			sendFd = -1;
 		}
-		sendMapNamedReply(replyAddr, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax, sendFd);
+		sendMapNamedReply(_replyAddress, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax, sendFd);
+	}
+
+private:
+	std::shared_ptr<DarlingServer::Process> _process;
+	xsim_map_named_req_t _req;
+};
+
+std::shared_ptr<DarlingServer::Call> handleMapNamedCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_map_named_req_t) ||
+	    requestMessage.descriptorCount() != 0) {
+		sendMapNamedReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0, 0, 0, 0, 0, -1);
+		return nullptr;
+	}
+	xsim_map_named_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
+		sendMapNamedReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0, 0, 0, 0, 0, -1);
+		return nullptr;
+	}
+	std::shared_ptr<DarlingServer::Process> process = *found;
+	dserver_rpc_callhdr_t hdr{
+		static_cast<dserver_callnum_t>(req.number),
+		req.pid,
+		req.tid,
+		static_cast<dserver_rpc_architecture_t>(req.architecture),
+	};
+	auto tFound = DarlingServer::threadRegistry().lookupEntryByNSID(req.tid);
+	if (tFound && *tFound && (*tFound)->process() == process) {
+		auto call = std::make_shared<XsimMapNamedCall>(*tFound, replyAddr, &hdr, process, req);
+		if ((*tFound)->trySetInlineCall(call)) {
+			return call;
+		}
+	}
+	auto fallback = std::make_shared<XsimMapNamedCall>(std::shared_ptr<DarlingServer::Thread>(), replyAddr, &hdr, process, req);
+	DarlingServer::Thread::kernelAsync([process, fallback]() {
+		const bool statsOn = DarlingServer::Call::callStatsEnabled();
+		const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+		fallback->processCall();
 		if (statsOn) {
 			DarlingServer::Call::recordCallExecStats(
 				XSIM_DSERVER_CALLNUM_MAP_NAMED,
 				xsimCallStatNowNs() - t0,
-				/*isInline=*/true,
+				/*isInline=*/false,
 				/*isKernel=*/false,
 				/*isResume=*/false,
 				process->id(),
 				process->nsid());
 		}
 	});
+	return nullptr;
 }
 
 struct xsim_make_named_copy_req_t {
@@ -1131,64 +1172,120 @@ void sendMakeNamedCopyReply(
 	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
 }
 
-void handleMakeNamedCopyCall(DarlingServer::Message&& requestMessage) {
-	DarlingServer::Address replyAddr = requestMessage.address();
-	if (requestMessage.data().size() != sizeof(xsim_make_named_copy_req_t) ||
-	    requestMessage.descriptorCount() != 1) {
-		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
-		return;
+class XsimMakeNamedCopyCall final : public DarlingServer::Call {
+public:
+	XsimMakeNamedCopyCall(
+		std::shared_ptr<DarlingServer::Thread> thread,
+		DarlingServer::Address replyAddr,
+		dserver_rpc_callhdr_t* callHeader,
+		std::shared_ptr<DarlingServer::Process> process,
+		xsim_make_named_copy_req_t req,
+		int fd
+	)
+		: Call(std::move(thread), replyAddr, callHeader)
+		, _process(std::move(process))
+		, _req(req)
+		, _fd(fd) {}
+
+	~XsimMakeNamedCopyCall() override {
+		if (_fd >= 0) {
+			::close(_fd);
+			_fd = -1;
+		}
 	}
-	xsim_make_named_copy_req_t req{};
-	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
-	if (req.fd_index != 0) {
-		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
-		return;
+
+	Number number() const override {
+		return static_cast<Number>(XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY);
 	}
-	int fd = requestMessage.extractDescriptorAtIndex(0);
-	if (fd < 0) {
-		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
-		return;
-	}
-	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
-	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
-		::close(fd);
-		sendMakeNamedCopyReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0);
-		return;
-	}
-	std::shared_ptr<DarlingServer::Process> process = *found;
-	DarlingServer::Thread::kernelAsync([process, req, fd, replyAddr]() {
-		const bool statsOn = DarlingServer::Call::callStatsEnabled();
-		const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+
+	void processCall() override {
+		int fd = _fd;
+		_fd = -1;
 		int32_t code = 46; /* KERN_NOT_SUPPORTED */
 		uint32_t portName = 0;
-		dtape_task_t* task = process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
+		dtape_task_t* task = _process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
 		if (task) {
 			code = dtape_task_make_named_copy_fast(
 				task,
 				fd,
-				req.map_size,
-				req.data_offset,
-				req.protections,
+				_req.map_size,
+				_req.data_offset,
+				_req.protections,
 				&portName);
 			dtape_task_release(task);
-		} else {
+		} else if (fd >= 0) {
 			::close(fd);
 		}
 		if (code != 0) {
 			portName = 0;
 		}
-		sendMakeNamedCopyReply(replyAddr, code, portName);
+		sendMakeNamedCopyReply(_replyAddress, code, portName);
+	}
+
+private:
+	std::shared_ptr<DarlingServer::Process> _process;
+	xsim_make_named_copy_req_t _req;
+	int _fd = -1;
+};
+
+std::shared_ptr<DarlingServer::Call> handleMakeNamedCopyCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_make_named_copy_req_t) ||
+	    requestMessage.descriptorCount() != 1) {
+		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+		return nullptr;
+	}
+	xsim_make_named_copy_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	if (req.fd_index != 0) {
+		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+		return nullptr;
+	}
+	int fd = requestMessage.extractDescriptorAtIndex(0);
+	if (fd < 0) {
+		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+		return nullptr;
+	}
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
+		::close(fd);
+		sendMakeNamedCopyReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0);
+		return nullptr;
+	}
+	std::shared_ptr<DarlingServer::Process> process = *found;
+	dserver_rpc_callhdr_t hdr{
+		static_cast<dserver_callnum_t>(req.number),
+		req.pid,
+		req.tid,
+		static_cast<dserver_rpc_architecture_t>(req.architecture),
+	};
+	auto tFound = DarlingServer::threadRegistry().lookupEntryByNSID(req.tid);
+	auto call = std::make_shared<XsimMakeNamedCopyCall>(
+		(tFound && *tFound && (*tFound)->process() == process) ? *tFound : nullptr,
+		replyAddr,
+		&hdr,
+		process,
+		req,
+		fd);
+	if (tFound && *tFound && (*tFound)->process() == process && (*tFound)->trySetInlineCall(call)) {
+		return call;
+	}
+	DarlingServer::Thread::kernelAsync([process, call]() {
+		const bool statsOn = DarlingServer::Call::callStatsEnabled();
+		const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+		call->processCall();
 		if (statsOn) {
 			DarlingServer::Call::recordCallExecStats(
 				XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY,
 				xsimCallStatNowNs() - t0,
-				/*isInline=*/true,
+				/*isInline=*/false,
 				/*isKernel=*/false,
 				/*isResume=*/false,
 				process->id(),
 				process->nsid());
 		}
 	});
+	return nullptr;
 }
 
 struct MainImageCommitJob {
@@ -1270,7 +1367,7 @@ auto& getCsopsStatusPool() {
 				DarlingServer::Call::recordCallExecStats(
 					dserver_callnum_csops_status,
 					xsimCallStatNowNs() - t0,
-					/*isInline=*/true,
+					/*isInline=*/false,
 					/*isKernel=*/false,
 					/*isResume=*/false,
 					job.linuxPid,
@@ -1314,7 +1411,7 @@ auto& getMainImageCommitPool() {
 				DarlingServer::Call::recordCallExecStats(
 					dserver_callnum_main_image_commit,
 					xsimCallStatNowNs() - t0,
-					/*isInline=*/true,
+					/*isInline=*/false,
 					/*isKernel=*/false,
 					/*isResume=*/false,
 					job.linuxPid,
@@ -1477,12 +1574,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		return nullptr;
 	}
 	if (header->number == XSIM_DSERVER_CALLNUM_MAP_NAMED) {
-		handleMapNamedCall(std::move(requestMessage));
-		return nullptr;
+		return handleMapNamedCall(std::move(requestMessage));
 	}
 	if (header->number == XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY) {
-		handleMakeNamedCopyCall(std::move(requestMessage));
-		return nullptr;
+		return handleMakeNamedCopyCall(std::move(requestMessage));
 	}
 	std::shared_ptr<Call> result = nullptr;
 	std::shared_ptr<Process> process = nullptr;

@@ -84,6 +84,10 @@ static inline uint64_t xsimMonoNs() {
 
 static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 	using Number = DarlingServer::Call::Number;
+	const uint32_t raw = static_cast<uint32_t>(n);
+	if (raw == 0x5853000EU || raw == 0x5853000FU) {
+		return true;
+	}
 	switch (n) {
 		case Number::Sandbox:
 		case Number::GetExecutablePath:
@@ -532,6 +536,16 @@ void DarlingServer::Thread::deactivateCall(std::shared_ptr<Call> expectedCall) {
 	_deactivateCallLocked(expectedCall);
 };
 
+bool DarlingServer::Thread::trySetInlineCall(std::shared_ptr<Call> newPendingCall) {
+	std::unique_lock lock(_rwlock);
+	if (!newPendingCall || _pendingCall || _activeCall || _suspended ||
+		!_interrupts.empty() || _pendingCallOverride || _dead || _terminating) {
+		return false;
+	}
+	_pendingCall = std::move(newPendingCall);
+	return true;
+};
+
 DarlingServer::Address DarlingServer::Thread::address() const {
 	std::shared_lock lock(_rwlock);
 	return _address;
@@ -710,7 +724,9 @@ void DarlingServer::Thread::doWork() {
 	notifyRunning = _runningWaiters.load(std::memory_order_seq_cst) > 0;
 	runInline = !_suspended && !_continuationCallback && !_stack.isValid() &&
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
-		isInlineSafeCall(_pendingCall->number());
+		isInlineSafeCall(_pendingCall->number()) &&
+		(static_cast<uint32_t>(_pendingCall->number()) != 0x5853000EU ||
+		 dtape_task_named_vm_unlocked(xsimCachedDtapeTask));
 	if (!runInline && !_suspended && !_continuationCallback && !_stack.isValid() &&
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
 		_pendingCall->number() == Call::Number::SemaphoreWait) {

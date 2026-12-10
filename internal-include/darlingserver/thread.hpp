@@ -206,6 +206,7 @@ namespace DarlingServer {
 
 		std::shared_ptr<Call> pendingCall() const;
 		void setPendingCall(std::shared_ptr<Call> newPendingCall);
+		bool trySetInlineCall(std::shared_ptr<Call> newPendingCall);
 
 		std::shared_ptr<Call> activeCall() const;
 		void makePendingCallActive();

@@ -89,6 +89,7 @@ int dtape_task_make_named_copy_fast(
 	uint64_t data_offset,
 	uint32_t protections,
 	uint32_t* out_port_name);
+bool dtape_task_named_vm_unlocked(dtape_task_t* task);
 int dtape_workloop_sync_ipc_validate(dtape_task_t*, uint32_t, uint64_t*);
 void dtape_sync_ipc_init(void);
 void dtape_sync_ipc_task_dying(dtape_task_t*);

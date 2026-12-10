@@ -1418,6 +1418,13 @@ static inline uint64_t dtape_cached_page_size(void) {
 	return p;
 }
 
+bool dtape_task_named_vm_unlocked(dtape_task_t* task) {
+	if (!task || !task->xnu_task.map || task->xnu_task.map == kernel_map) {
+		return true;
+	}
+	return task->xnu_task.map->named_vm_lock.dtape_owner == 0;
+}
+
 int dtape_task_make_named_copy_fast(
 	dtape_task_t* task,
 	int backing_fd,
