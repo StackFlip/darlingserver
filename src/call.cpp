@@ -1079,8 +1079,9 @@ public:
 			::close(sendFd);
 			sendFd = -1;
 		}
+		std::shared_ptr<DarlingServer::Call> selfKeepAlive;
 		if (auto th = _thread.lock()) {
-			th->deactivateCallRaw(this);
+			selfKeepAlive = th->deactivateCallRaw(this);
 		}
 		sendMapNamedReply(_replyAddress, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax, sendFd);
 	}
@@ -1226,8 +1227,9 @@ public:
 		if (code != 0) {
 			portName = 0;
 		}
+		std::shared_ptr<DarlingServer::Call> selfKeepAlive;
 		if (auto th = _thread.lock()) {
-			th->deactivateCallRaw(this);
+			selfKeepAlive = th->deactivateCallRaw(this);
 		}
 		sendMakeNamedCopyReply(_replyAddress, code, portName);
 	}
