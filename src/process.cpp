@@ -1936,23 +1936,36 @@ int DarlingServer::Process::untrackNamedMappingVerified(uint64_t address, uint64
 	if (!Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
 		return -ENOSYS;
 	}
-	Xsim::xsim_procmap_query q{};
-	auto qres = Xsim::ProcmapQueryResult::Unsupported;
-	if (auto mapsFd = cachedProcMapsFd()) {
-		qres = Xsim::procmapQueryFd(mapsFd->fd(), address, Xsim::kProcmapQueryCoveringOrNextVma, q);
-		if (qres == Xsim::ProcmapQueryResult::Unsupported &&
-				Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
-			invalidateProcMapsFd(mapsFd);
-			qres = Xsim::procmapQueryPid(_pid, address, Xsim::kProcmapQueryCoveringOrNextVma, q);
+	uint64_t cursor = address;
+	while (cursor < end) {
+		Xsim::xsim_procmap_query q{};
+		auto qres = Xsim::ProcmapQueryResult::Unsupported;
+		if (auto mapsFd = cachedProcMapsFd()) {
+			qres = Xsim::procmapQueryFd(mapsFd->fd(), cursor, Xsim::kProcmapQueryCoveringOrNextVma, q);
+			if (qres == Xsim::ProcmapQueryResult::Unsupported &&
+					Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+				invalidateProcMapsFd(mapsFd);
+				qres = Xsim::procmapQueryPid(_pid, cursor, Xsim::kProcmapQueryCoveringOrNextVma, q);
+			}
+		} else {
+			qres = Xsim::ProcmapQueryResult::NotFound;
 		}
-	} else {
-		qres = Xsim::ProcmapQueryResult::NotFound;
-	}
-	if (qres == Xsim::ProcmapQueryResult::Unsupported) {
-		return -ENOSYS;
-	}
-	if (qres == Xsim::ProcmapQueryResult::Found && q.vma_start < end) {
-		return -EBUSY;
+		if (qres == Xsim::ProcmapQueryResult::Unsupported) {
+			return -ENOSYS;
+		}
+		if (qres == Xsim::ProcmapQueryResult::NotFound || q.vma_start >= end) {
+			break;
+		}
+		const uint64_t permMask = Xsim::kProcmapQueryVmaReadable |
+			Xsim::kProcmapQueryVmaWritable |
+			Xsim::kProcmapQueryVmaExecutable |
+			Xsim::kProcmapQueryVmaShared;
+		const bool isAnonGuard = (q.vma_flags & permMask) == 0 &&
+			q.inode == 0 && q.dev_major == 0 && q.dev_minor == 0;
+		if (!isAnonGuard || q.vma_end <= cursor) {
+			return -EBUSY;
+		}
+		cursor = q.vma_end;
 	}
 	namedMappingRemoveCovered(address, end);
 	return 0;
