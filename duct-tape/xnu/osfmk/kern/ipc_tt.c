@@ -92,6 +92,7 @@
 #include <kern/thread.h>
 #include <kern/misc_protos.h>
 #include <kdp/kdp_dyld.h>
+#include <darlingserver/duct-tape/task.h>
 
 #include <vm/vm_map.h>
 #include <vm/vm_pageout.h>
@@ -1221,6 +1222,13 @@ task_self_trap(
 
 	sright = retrieve_task_self_fast(task);
 	name = ipc_port_copyout_send(sright, task->itk_space);
+	if (MACH_PORT_VALID(name) &&
+	    task->itk_settable_self == task->itk_task_ports[TASK_FLAVOR_CONTROL]) {
+		dtape_task_t* dtask = dtape_task_for_xnu_task(task);
+		if (dtask) {
+			__atomic_store_n(&dtask->cached_self_port_name, name, __ATOMIC_RELEASE);
+		}
+	}
 	return name;
 }
 
@@ -1951,6 +1959,12 @@ task_set_special_port_internal(
 	case TASK_KERNEL_PORT:
 		old = task->itk_settable_self;
 		task->itk_settable_self = port;
+		{
+			dtape_task_t* dtask = dtape_task_for_xnu_task(task);
+			if (dtask) {
+				__atomic_store_n(&dtask->cached_self_port_name, 0, __ATOMIC_RELEASE);
+			}
+		}
 		break;
 
 	case TASK_HOST_PORT:
@@ -3370,6 +3384,16 @@ port_name_to_task(
 	task_t task = TASK_NULL;
 
 	if (MACH_PORT_VALID(name)) {
+		task_t cur = current_task();
+		if (cur != TASK_NULL && cur->active && cur->ipc_active) {
+			dtape_task_t* dtask = dtape_task_for_xnu_task(cur);
+			if (dtask &&
+			    __atomic_load_n(&dtask->cached_self_port_name, __ATOMIC_ACQUIRE) == name &&
+			    cur->itk_settable_self == cur->itk_task_ports[TASK_FLAVOR_CONTROL]) {
+				task_reference_internal(cur);
+				return cur;
+			}
+		}
 		kr = ipc_port_translate_send(current_space(), name, &kport);
 		if (kr == KERN_SUCCESS) {
 			task = convert_port_to_task_locked(kport, NULL, TRUE);

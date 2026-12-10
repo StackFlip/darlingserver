@@ -51,6 +51,8 @@
 #include <assert.h>
 
 #include <limits>
+#include <deque>
+#include <mutex>
 #include <sys/ptrace.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -66,6 +68,7 @@ static thread_local dtape_thread_t* xsimCachedDtapeThread = nullptr;
 static thread_local dtape_task_t* xsimCachedDtapeTask = nullptr;
 static thread_local bool returningToThreadTop = false;
 static thread_local bool inlineCallActive = false;
+static thread_local bool inlineUseFiberReturn = false;
 
 static thread_local bool tlsWorkStatsActive = false;
 static thread_local uint64_t tlsWorkStartNs = 0;
@@ -135,6 +138,7 @@ static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 		case Number::Fileport:
 		case Number::WorkloopSyncIpc:
 		case Number::FilesystemIdentity:
+		case Number::KqchanMachPortOpen:
 			return true;
 		default:
 			return false;
@@ -576,6 +580,11 @@ void DarlingServer::Thread::setThreadHandles(uintptr_t pthreadHandle, uintptr_t 
 	dtape_thread_set_handles(_dtapeThread, pthreadHandle, dispatchQueueAddress);
 };
 
+bool DarlingServer::Thread::isRunning() const {
+	std::shared_lock lock(_rwlock);
+	return _running;
+};
+
 bool DarlingServer::Thread::waitingForReply() const {
 	std::shared_lock lock(_rwlock);
 	return !!_activeCall;
@@ -691,6 +700,50 @@ void DarlingServer::Thread::microthreadContinuation() {
 	__builtin_unreachable();
 };
 
+static std::mutex kernelInlineAsyncMutex;
+static std::deque<std::function<void()>> kernelInlineAsyncQueue;
+static std::shared_ptr<DarlingServer::Thread> kernelInlineAsyncRunnerThread = nullptr;
+static bool kernelInlineAsyncScheduled = false;
+
+__attribute__((noinline))
+static void runKernelInlineAsyncBatch() {
+	for (;;) {
+		std::deque<std::function<void()>> batch;
+		{
+			std::lock_guard<std::mutex> lock(kernelInlineAsyncMutex);
+			if (kernelInlineAsyncQueue.empty()) {
+				kernelInlineAsyncScheduled = false;
+				return;
+			}
+			batch.swap(kernelInlineAsyncQueue);
+		}
+		for (auto& fn : batch) {
+			fn();
+		}
+	}
+}
+
+void DarlingServer::Thread::kernelInlineAsync(std::function<void()> fn) {
+	bool needSchedule = false;
+	std::shared_ptr<Thread> runner;
+	{
+		std::lock_guard<std::mutex> lock(kernelInlineAsyncMutex);
+		if (!kernelInlineAsyncRunnerThread) {
+			kernelInlineAsyncRunnerThread = std::make_shared<Thread>(KernelThreadConstructorTag());
+			kernelInlineAsyncRunnerThread->_isInlineKernelRunner = true;
+		}
+		kernelInlineAsyncQueue.push_back(std::move(fn));
+		if (!kernelInlineAsyncScheduled) {
+			kernelInlineAsyncScheduled = true;
+			needSchedule = true;
+			runner = kernelInlineAsyncRunnerThread;
+		}
+	}
+	if (needSchedule && runner) {
+		Server::sharedInstance().scheduleThread(std::move(runner));
+	}
+};
+
 void DarlingServer::Thread::doWork() {
 	// NOTE: this method MUST NOT use any local variables that require destructors.
 	//       this method is actually major UB because the compiler is free to do whatever it likes with the stack,
@@ -714,6 +767,8 @@ void DarlingServer::Thread::doWork() {
 
 	bool notifyRunning = false;
 	bool runInline = false;
+	bool runInlineMach = false;
+	bool runInlineCont = false;
 	uint32_t trySemaName = 0;
 	if (_terminating) {
 		goto doneWorking;
@@ -730,6 +785,27 @@ void DarlingServer::Thread::doWork() {
 	_syncDtapeCurrentCache(this);
 	dtape_thread_entering(_dtapeThread);
 
+	if (_isInlineKernelRunner) {
+		tlsWorkStatsActive = Call::callStatsEnabled();
+		if (tlsWorkStatsActive) {
+			tlsWorkStartNs = xsimMonoNs();
+			tlsWorkIsInline = true;
+			tlsWorkIsKernel = true;
+			tlsWorkLinuxPid = _process ? _process->id() : -1;
+			tlsWorkDarwinPid = _process ? _process->nsid() : -1;
+			tlsWorkIsResume = false;
+			tlsWorkCallNum = 0U;
+		}
+		_rwlock.unlock();
+		currentContinuation = nullptr;
+		inlineCallActive = true;
+		inlineUseFiberReturn = false;
+		runKernelInlineAsyncBatch();
+		inlineCallActive = false;
+		_rwlock.lock();
+		goto doneWorking;
+	}
+
 	returningToThreadTop = false;
 	notifyRunning = _runningWaiters.load(std::memory_order_seq_cst) > 0;
 	runInline = !_suspended && !_continuationCallback && !_stack.isValid() &&
@@ -742,23 +818,43 @@ void DarlingServer::Thread::doWork() {
 		_pendingCall->number() == Call::Number::SemaphoreWait) {
 		trySemaName = _pendingCall->semaphoreWaitName();
 	}
+#ifdef __x86_64__
+	if (!runInline && trySemaName == 0) {
+		if (!_suspended && !_continuationCallback && !_stack.isValid() &&
+			_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
+			_pendingCall->number() == Call::Number::MachMsgOverwrite &&
+			Call::canRunMachMsgInline(_pendingCall.get(), xsimCachedDtapeTask)) {
+			runInlineMach = true;
+		} else if (_suspended && _continuationCallback && !_stack.isValid() &&
+			!_dead && _interrupts.empty() && !_pendingCallOverride &&
+			(!_pendingCall || (_activeCall && _pendingCall->number() != Call::Number::InterruptEnter)) &&
+			_activeCall && _activeCall->number() == Call::Number::MachMsgOverwrite &&
+			dtape_thread_mach_msg_cont_can_run_inline(_dtapeThread)) {
+			runInlineCont = true;
+		}
+	}
+#endif
 	tlsWorkStatsActive = Call::callStatsEnabled();
 	if (tlsWorkStatsActive) {
 		tlsWorkStartNs = xsimMonoNs();
-		tlsWorkIsInline = runInline;
+		tlsWorkIsInline = runInline || runInlineMach || runInlineCont;
 		tlsWorkIsKernel = (_process && _process->id() < 0);
 		tlsWorkLinuxPid = _process ? _process->id() : -1;
 		tlsWorkDarwinPid = _process ? _process->nsid() : -1;
-		tlsWorkIsResume = (!runInline && _suspended && (_pendingCallOverride || !_pendingCall || _activeCall));
-		if (runInline || !tlsWorkIsResume) {
+		tlsWorkIsResume = runInlineCont || (!runInline && !runInlineMach && _suspended && (_pendingCallOverride || !_pendingCall || _activeCall));
+		if (runInline || runInlineMach || !tlsWorkIsResume) {
 			tlsWorkCallNum = _pendingCall ? static_cast<uint32_t>(_pendingCall->number()) : 0U;
 		} else {
 			tlsWorkCallNum = _activeCall ? static_cast<uint32_t>(_activeCall->number()) : 0U;
 		}
 	}
-	if (runInline || trySemaName != 0) {
+	if (runInline || trySemaName != 0 || runInlineMach) {
 		_activeCall = std::move(_pendingCall);
 		_pendingCall = nullptr;
+	} else if (runInlineCont) {
+		_suspended = false;
+		currentContinuation = std::move(_continuationCallback);
+		_continuationCallback = nullptr;
 	}
 	_rwlock.unlock();
 
@@ -806,6 +902,33 @@ void DarlingServer::Thread::doWork() {
 		_rwlock.lock();
 		goto doneWorking;
 	}
+
+#ifdef __x86_64__
+	if (runInlineMach || runInlineCont) {
+		returningToThreadTop = false;
+		xsim_fiber_save(&backToThreadTopContext);
+		if (returningToThreadTop) {
+			inlineCallActive = false;
+			inlineUseFiberReturn = false;
+			currentContinuation = nullptr;
+			_rwlock.lock();
+			goto doneWorking;
+		}
+		returningToThreadTop = true;
+		inlineCallActive = true;
+		inlineUseFiberReturn = true;
+		if (runInlineMach) {
+			_activeCall->processCall();
+		} else {
+			currentContinuation();
+		}
+		inlineCallActive = false;
+		inlineUseFiberReturn = false;
+		currentContinuation = nullptr;
+		_rwlock.lock();
+		goto doneWorking;
+	}
+#endif
 
 #ifdef __x86_64__
 	xsim_fiber_save(&backToThreadTopContext);
@@ -1022,6 +1145,25 @@ doneWorking:
 
 void DarlingServer::Thread::suspend(std::function<void()> continuationCallback, libsimple_lock_t* unlockMe) {
 	if (inlineCallActive) {
+#ifdef __x86_64__
+		if (inlineUseFiberReturn && continuationCallback) {
+			if (this != currentThreadVar.get()) {
+				throw std::runtime_error("Attempt to suspend thread other than current thread");
+			}
+			if (interruptDisableCount > 0) {
+				throw std::runtime_error("Attempt to suspend thread while interrupts disabled");
+			}
+			_rwlock.lock();
+			_suspended = true;
+			currentContinuation = nullptr;
+			_continuationCallback = std::move(continuationCallback);
+			continuationCallback = nullptr;
+			_rwlock.unlock();
+			unlockMeWhenSuspending = unlockMe;
+			xsim_fiber_jump(xsimBackToThreadTopContext());
+			__builtin_unreachable();
+		}
+#endif
 		throw std::runtime_error("Attempt to suspend during inline call");
 	}
 	if (this != currentThreadVar.get()) {
@@ -1261,6 +1403,12 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
 	}
 
 	if (inlineCallActive) {
+#ifdef __x86_64__
+		if (inlineUseFiberReturn) {
+			xsim_fiber_jump(xsimBackToThreadTopContext());
+			__builtin_unreachable();
+		}
+#endif
 		return;
 	}
 

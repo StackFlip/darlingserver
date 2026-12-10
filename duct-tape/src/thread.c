@@ -10,6 +10,7 @@
 #include <kern/locks.h>
 #include <kern/ipc_tt.h>
 #include <kern/policy_internal.h>
+#include <ipc/ipc_kmsg.h>
 #include <mach/thread_act.h>
 #include <sys/systm.h>
 #include <sys/ux_exception.h>
@@ -1393,7 +1394,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
         case THREAD_EXTENDED_INFO:
             if (*thread_info_count < THREAD_EXTENDED_INFO_COUNT) return KERN_INVALID_ARGUMENT;
             /* Do not expand BASIC_INFO's legacy zero accounting into more invented fields. */
-            dtape_log_warning("thread_info flavor=%d has no extended accounting backend", flavor);
+            dtape_log_debug("thread_info flavor=%d has no extended accounting backend", flavor);
             return KERN_NOT_SUPPORTED;
         case 6: /* THREAD_DEBUG_INFO_INTERNAL, unsupported by release XNU. */
             return KERN_NOT_SUPPORTED;
@@ -2268,6 +2269,35 @@ ux_exception(int                        exception,
 	}
 
 	return 0;
+}
+
+bool dtape_thread_is_waiting(dtape_thread_t* thread) {
+	if (!thread) {
+		return false;
+	}
+	return (__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) != 0;
+}
+
+bool dtape_thread_mach_msg_cont_can_run_inline(dtape_thread_t* thread) {
+	if (!thread) {
+		return false;
+	}
+	if ((__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) != 0) {
+		return false;
+	}
+	if (thread->xnu_thread.wait_result == THREAD_AWAKENED) {
+		if (thread->xnu_thread.ith_state == MACH_PEEK_READY) {
+			return true;
+		}
+		if (thread->xnu_thread.ith_state != MACH_MSG_SUCCESS) {
+			return false;
+		}
+		ipc_kmsg_t kmsg = thread->xnu_thread.ith_kmsg;
+		if (kmsg == IKM_NULL || (kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
+			return false;
+		}
+	}
+	return true;
 }
 
 // </copied>

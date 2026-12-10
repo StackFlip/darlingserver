@@ -338,6 +338,8 @@ namespace DarlingServer {
 		 */
 		void notifyDead();
 		bool isDead() const;
+		uintptr_t knownMainHeader() const;
+		bool isSpringBoardProcess() const;
 		int credentialSnapshot(struct xsim_credentials* out) const;
         int bindForkCredential(dtape_thread_t* creator,uint32_t child,uint64_t token);
         uint64_t credentialForkBirth() const {return _watchBirthCounter.load();}

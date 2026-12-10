@@ -178,7 +178,35 @@ extern "C" int xsim_registered_executable_uuid(void *context, int32_t pid,
     uint32_t devMajor = 0, devMinor = 0;
     uint64_t inode = 0;
     ExecMachHeader header{};
-    int rc = scanExecutableHeader(process, &selected, &devMajor, &devMinor, &inode, &header);
+    int rc = -1;
+    const uint64_t known = static_cast<uint64_t>(process->knownMainHeader());
+    if (known != 0 && Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
+        if (auto mapsFd = process->cachedProcMapsFd()) {
+            Xsim::xsim_procmap_query q{};
+            auto qres = Xsim::procmapQueryFd(
+                mapsFd->fd(),
+                known,
+                Xsim::kProcmapQueryVmaReadable | Xsim::kProcmapQueryFileBackedVma,
+                q);
+            if (qres == Xsim::ProcmapQueryResult::Found &&
+                q.vma_start == known &&
+                q.vma_end > q.vma_start &&
+                q.vma_end - q.vma_start >= sizeof(ExecMachHeader) &&
+                process->readMemory(known, &header, sizeof(header)) &&
+                header.magic == 0xfeedfacf &&
+                header.cpu == 0x1000007 &&
+                header.type == 2) {
+                selected = known;
+                devMajor = q.dev_major;
+                devMinor = q.dev_minor;
+                inode = q.inode;
+                rc = 0;
+            }
+        }
+    }
+    if (rc != 0) {
+        rc = scanExecutableHeader(process, &selected, &devMajor, &devMinor, &inode, &header);
+    }
     if (rc != 0) return rc;
     if (header.count > 4096 || header.bytes > 1048576 || header.bytes < 24) return -45;
 

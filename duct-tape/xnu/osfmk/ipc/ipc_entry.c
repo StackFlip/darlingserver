@@ -84,6 +84,8 @@
 #if DSERVER_EXTENDED_DEBUG
 	#include <darlingserver/duct-tape/task.h>
 	#include <darlingserver/duct-tape/hooks.internal.h>
+#else
+	#include <darlingserver/duct-tape/task.h>
 #endif
 
 /*
@@ -445,6 +447,12 @@ ipc_entry_dealloc(
 		assert(index < size);
 		assert(entry == &table[index]);
 		assert(IE_BITS_GEN(entry->ie_bits) == MACH_PORT_GEN(name));
+	}
+	if (space && space->is_task) {
+		dtape_task_t* dtask = dtape_task_for_xnu_task(space->is_task);
+		if (dtask && __atomic_load_n(&dtask->cached_self_port_name, __ATOMIC_RELAXED) == name) {
+			__atomic_store_n(&dtask->cached_self_port_name, 0, __ATOMIC_RELEASE);
+		}
 	}
 	ipc_entry_modified(space, name, entry);
 }

@@ -104,7 +104,7 @@ void dtape_iokit_power_publish(uint64_t inhibit_delay_max_usec, uint32_t flags);
 void dtape_iokit_power_event(uint16_t type, uint32_t flags, int32_t status, uint64_t sequence, uint64_t value);
 
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
-dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
+dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context, bool* out_has_events);
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);
 
 void dtape_kqchan_mach_port_destroy(dtape_kqchan_mach_port_t* kqchan);
@@ -162,6 +162,10 @@ void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t re
 void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan);
 bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size);
 bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
+bool dtape_kqchan_mach_port_next_can_fill_inline(dtape_kqchan_mach_port_t* kqchan);
+bool dtape_mach_msg_can_run_inline(dtape_task_t* task, uint32_t option, uint32_t send_size, uint32_t timeout, uint32_t rcv_name, const void* send_inline_buf, uint16_t send_inline_len);
+bool dtape_thread_is_waiting(dtape_thread_t* thread);
+bool dtape_thread_mach_msg_cont_can_run_inline(dtape_thread_t* thread);
 
 void dtape_semaphore_up(dtape_semaphore_t* semaphore);
 dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore);

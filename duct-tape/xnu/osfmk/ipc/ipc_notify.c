@@ -69,6 +69,7 @@
 #include <kern/misc_protos.h>
 #include <ipc/ipc_notify.h>
 #include <ipc/ipc_port.h>
+#include <kern/ipc_kobject.h>
 
 /*
  *	Routine:	ipc_notify_port_deleted
@@ -141,6 +142,19 @@ ipc_notify_no_senders(
 	ipc_port_t              port,
 	mach_port_mscount_t     mscount)
 {
+	if (IP_VALID(port) && ip_kotype(port) == IKOT_NAMED_ENTRY) {
+		ip_lock(port);
+		if (ip_active(port) && ip_kotype(port) == IKOT_NAMED_ENTRY &&
+		    port->ip_srights == 0 && port->ip_nsrequest == IP_NULL &&
+		    port->ip_pdrequest == IP_NULL) {
+			port->ip_mscount = 0;
+			port->ip_messages.imq_seqno = 0;
+			ipc_port_destroy(port);
+			ipc_port_release_sonce(port);
+			return;
+		}
+		ip_unlock(port);
+	}
 	(void)mach_notify_no_senders(port, mscount);
 	/* send-once right consumed */
 }

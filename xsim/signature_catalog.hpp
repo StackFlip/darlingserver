@@ -575,24 +575,32 @@ inline int cachedRoImageAndSliceHash(int fd, const struct stat& st, uint64_t off
     }
     return 0;
 }
-inline void prewarmCatalogHash(int fd, uint64_t offset, uint64_t size) {
-    if (fd < 0) return;
-    const auto& catalog = SignatureCatalog::get();
+struct PrewarmedCatalogHash {
+    bool valid = false;
     struct stat st{};
-    if (catalog.generation.empty() || ::fstat(fd, &st) != 0 || st.st_size <= 0 ||
-            offset > static_cast<uint64_t>(st.st_size) ||
-            size > static_cast<uint64_t>(st.st_size) - offset) {
-        return;
+    std::string imageHash;
+    std::string sliceHash;
+};
+inline PrewarmedCatalogHash prewarmCatalogHash(int fd, uint64_t offset, uint64_t size) {
+    PrewarmedCatalogHash out;
+    if (fd < 0) return out;
+    const auto& catalog = SignatureCatalog::get();
+    if (catalog.generation.empty() || ::fstat(fd, &out.st) != 0 || out.st.st_size <= 0 ||
+            offset > static_cast<uint64_t>(out.st.st_size) ||
+            size > static_cast<uint64_t>(out.st.st_size) - offset) {
+        return out;
     }
-    if (catalog.recordsBySize.find(static_cast<uint64_t>(st.st_size)) == catalog.recordsBySize.end()) {
-        return;
+    if (catalog.recordsBySize.find(static_cast<uint64_t>(out.st.st_size)) == catalog.recordsBySize.end()) {
+        return out;
     }
     struct statvfs vfs{};
     if (::fstatvfs(fd, &vfs) != 0 || (vfs.f_flag & ST_RDONLY) == 0) {
-        return;
+        return out;
     }
-    std::string imageHash, sliceHash;
-    (void)cachedRoImageAndSliceHash(fd, st, offset, size, imageHash, sliceHash);
+    if (cachedRoImageAndSliceHash(fd, out.st, offset, size, out.imageHash, out.sliceHash) == 0) {
+        out.valid = true;
+    }
+    return out;
 }
 class CatalogBinding {
 public:
@@ -618,17 +626,32 @@ public:
         record_=&r;identity_=identity;generation_=generation;
         ranges_.commit({{header,header+r.codeLimit}});guarantee_=Guarantee::AtLoad;
     }
-    void bind(int fd,pid_t pid,uint64_t offset,uint64_t size,uintptr_t header,const StartupIdentity& identity) {
+    void bind(int fd,pid_t pid,uint64_t offset,uint64_t size,uintptr_t header,const StartupIdentity& identity,
+            const PrewarmedCatalogHash* prewarmed = nullptr) {
         std::lock_guard lock(mutex_);reset();guarantee_=Guarantee::Verifying;
         const auto& catalog=SignatureCatalog::get(); struct stat st{};
-        if(catalog.generation.empty()||fstat(fd,&st)||st.st_size<=0||
-                offset>static_cast<uint64_t>(st.st_size)||size>static_cast<uint64_t>(st.st_size)-offset) {
-            guarantee_=Guarantee::Invalid;return;
-        }
-        auto sizeIt = catalog.recordsBySize.find(static_cast<uint64_t>(st.st_size));
-        if(sizeIt == catalog.recordsBySize.end()) {guarantee_=Guarantee::Invalid;return;}
         std::string hash, sliceHash;
-        if(cachedRoImageAndSliceHash(fd,st,offset,size,hash,sliceHash)) {guarantee_=Guarantee::Invalid;return;}
+        std::unordered_map<uint64_t, std::vector<size_t>>::const_iterator sizeIt;
+        if (prewarmed && prewarmed->valid) {
+            if (catalog.generation.empty()) { guarantee_=Guarantee::Invalid;return; }
+            st = prewarmed->st;
+            sizeIt = catalog.recordsBySize.find(static_cast<uint64_t>(st.st_size));
+            if (sizeIt == catalog.recordsBySize.end()) { guarantee_=Guarantee::Invalid;return; }
+            hash = prewarmed->imageHash;
+            sliceHash = prewarmed->sliceHash;
+        } else {
+            if(catalog.generation.empty()||fstat(fd,&st)||st.st_size<=0||
+                    offset>static_cast<uint64_t>(st.st_size)||size>static_cast<uint64_t>(st.st_size)-offset) {
+                guarantee_=Guarantee::Invalid;return;
+            }
+            sizeIt = catalog.recordsBySize.find(static_cast<uint64_t>(st.st_size));
+            if(sizeIt == catalog.recordsBySize.end()) {guarantee_=Guarantee::Invalid;return;}
+            struct statvfs vfs{};
+            if (::fstatvfs(fd, &vfs) != 0 || (vfs.f_flag & ST_RDONLY) == 0) {
+                guarantee_=Guarantee::Invalid;return;
+            }
+            if(cachedRoImageAndSliceHash(fd,st,offset,size,hash,sliceHash)) {guarantee_=Guarantee::Invalid;return;}
+        }
         for(size_t idx : sizeIt->second) {
             const auto& r = catalog.records[idx];
             if(r.image==hash) {

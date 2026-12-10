@@ -96,6 +96,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
  task->spawn_metadata_pending = false;
  task->sync_ipc_loops = NULL;
  task->dataless_policy = 1;
+ task->cached_self_port_name = 0;
 
 	// this next section uses code adapted from XNU's task_create_internal() in osfmk/kern/task.c
 

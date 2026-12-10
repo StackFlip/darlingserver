@@ -7,6 +7,8 @@
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <atomic>
+#include <cstring>
+#include <cerrno>
 
 static DarlingServer::Log kqchanLog("kqchan");
 static DarlingServer::Log kqchanMachPortLog("kqchan:mach_port");
@@ -57,12 +59,7 @@ int DarlingServer::Kqchan::setup() {
 	kqchanLog.debug() << *this << ": Keeping socket " << fds[0] << " and giving away " << fds[1] << kqchanLog.endLog;
 
 	// set O_NONBLOCK on our socket
-	int flags = fcntl(_socket->fd(), F_GETFL);
-	if (flags < 0) {
-		int ret = errno;
-		throw std::system_error(ret, std::generic_category());
-	}
-	if (fcntl(_socket->fd(), F_SETFL, flags | O_NONBLOCK) < 0) {
+	if (fcntl(_socket->fd(), F_SETFL, O_NONBLOCK) < 0) {
 		int ret = errno;
 		throw std::system_error(ret, std::generic_category());
 	}
@@ -150,6 +147,37 @@ void DarlingServer::Kqchan::_flushOutboxLocked() {
 			true,
 			false);
 	}
+};
+
+void DarlingServer::Kqchan::_sendRaw(const void* data, size_t size) {
+	if (!data || size == 0) {
+		return;
+	}
+	{
+		std::unique_lock lock(_sendingMutex);
+		if (_canSend && !_outbox.hasQueuedFast()) {
+			ssize_t written;
+			do {
+				written = ::send(_socket->fd(), data, size, MSG_NOSIGNAL);
+			} while (written < 0 && errno == EINTR);
+			if (written == static_cast<ssize_t>(size)) {
+				return;
+			}
+			if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				_canSend = false;
+				if (!_writableArmed && _monitor) {
+					_writableArmed = true;
+					_monitor->setEvents(
+						Monitor::Event::Readable | Monitor::Event::Writable | Monitor::Event::HangUp,
+						true,
+						false);
+				}
+			}
+		}
+	}
+	Message msg(size, 0);
+	std::memcpy(msg.data().data(), data, size);
+	_outbox.push(std::move(msg));
 };
 
 void DarlingServer::Kqchan::_sendMessage(Message&& msg) {
@@ -271,10 +299,11 @@ int DarlingServer::Kqchan::MachPort::setup() {
 	// NOTE: the duct-taped kqchan will never notify us after we die
 	//       since we disable notifications upon destruction,
 	//       so using `this` here is safe
+	bool hasEvents = false;
 	_dtapeKqchan = dtape_kqchan_mach_port_create(proc->_dtapeTask, _port, _receiveBuffer, _receiveBufferSize, _savedFilterFlags, [](void* context) {
 		auto self = reinterpret_cast<MachPort*>(context);
 		self->_notify();
-	}, this);
+	}, this, &hasEvents);
 	if (!_dtapeKqchan) {
 		kqchanMachPortLog.debug() << *this << ": Failed to create duct-taped Mach port kqchan for port " << _port << kqchanMachPortLog.endLog;
 		throw std::system_error(ESRCH, std::generic_category());
@@ -282,7 +311,7 @@ int DarlingServer::Kqchan::MachPort::setup() {
 
 	int fd = Kqchan::setup();
 
-	if (dtape_kqchan_mach_port_has_events(_dtapeKqchan)) {
+	if (hasEvents) {
 		// if we already have an event, notify the kqchan;
 		// this will simply enqueue a message to be sent to the peer.
 		// since our libkqueue filter uses level-triggered epoll,
@@ -340,7 +369,8 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 	auto thread = *maybeThread;
 
 	auto self = shared_from_this();
-	Thread::kernelAsync([self, thread, receiveBuffer, receiveBufferSize, savedFilterFlags]() {
+	auto dispatch = thread->isRunning() ? Thread::kernelAsync : Thread::kernelInlineAsync;
+	dispatch([self, thread, receiveBuffer, receiveBufferSize, savedFilterFlags]() {
 		kqchanMachPortLog.debug() << *self << ": Handling modification request in microthread" << kqchanMachPortLog.endLog;
 
 		Thread::currentThread()->impersonate(thread);
@@ -348,16 +378,14 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 		Thread::currentThread()->impersonate(nullptr);
 		const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(self->_dtapeKqchan);
 
-		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0);
+		dserver_kqchan_reply_mach_port_modify_t reply{};
 
-		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_modify_t*>(msg.data().data());
-
-		reply->header.number = dserver_kqchan_msgnum_mach_port_modify;
-		reply->header.code = 0;
+		reply.header.number = dserver_kqchan_msgnum_mach_port_modify;
+		reply.header.code = 0;
 
 		kqchanMachPortLog.debug() << *self << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog;
 
-		self->_sendMessage(std::move(msg));
+		self->_sendRaw(&reply, sizeof(reply));
 		if (hasMoreEvents) {
 			self->_notify();
 		}
@@ -401,32 +429,41 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 	auto thread = *maybeThread;
 
 	auto self = shared_from_this();
-	Thread::kernelAsync([self, thread, defaultBuffer, defaultBufferSize]() {
-		Message msg(sizeof(dserver_kqchan_reply_mach_port_read_t), 0);
-
+	auto doRead = [self, thread, defaultBuffer, defaultBufferSize]() {
 		kqchanMachPortLog.debug() << *self << ": handling read request in microthread" << kqchanMachPortLog.endLog;
 
-		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_read_t*>(msg.data().data());
+		dserver_kqchan_reply_mach_port_read_t reply{};
 
-		reply->header.code = 0;
-		reply->header.number = dserver_kqchan_msgnum_mach_port_read;
+		reply.header.code = 0;
+		reply.header.number = dserver_kqchan_msgnum_mach_port_read;
 
 		Thread::currentThread()->impersonate(thread);
-		if (!dtape_kqchan_mach_port_fill(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize)) {
+		if (!dtape_kqchan_mach_port_fill(self->_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize)) {
 			kqchanMachPortLog.debug() << *self << ": no events to read" << kqchanMachPortLog.endLog;
-			reply->header.code = 0xdead;
+			reply.header.code = 0xdead;
 		}
 		Thread::currentThread()->impersonate(nullptr);
 		const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(self->_dtapeKqchan);
 
-		self->_sendMessage(std::move(msg));
+		self->_sendRaw(&reply, sizeof(reply));
 		if (hasMoreEvents) {
 			self->_notify();
 		}
 
 		// now let's send any deferred notifications we might have
 		self->_sendDeferredNotification();
-	});
+	};
+	if (thread->isRunning()) {
+		Thread::kernelAsync(std::move(doRead));
+	} else {
+		Thread::kernelInlineAsync([self, doRead = std::move(doRead)]() mutable {
+			if (!dtape_kqchan_mach_port_next_can_fill_inline(self->_dtapeKqchan)) {
+				Thread::kernelAsync(std::move(doRead));
+				return;
+			}
+			doRead();
+		});
+	}
 };
 
 void DarlingServer::Kqchan::MachPort::_notify() {

@@ -33,6 +33,8 @@
 
 #include <unistd.h>
 
+struct dtape_task;
+
 namespace DarlingServer {
 	class CallWithReply;
 
@@ -91,6 +93,7 @@ namespace DarlingServer {
 		static void recordInlineMachSendHit();
 		static void recordInlineMachRecvHit();
 		static void recordInlineMachRecvFlush();
+		static bool canRunMachMsgInline(const Call* call, struct dtape_task* task) noexcept;
 
 		virtual Number number() const = 0;
         // Diagnostic-only immutable metadata: never participates in call routing.

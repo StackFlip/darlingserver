@@ -2076,6 +2076,23 @@ void DarlingServer::Call::sendInlineMachReply(const std::shared_ptr<Call>& self,
 	}
 };
 
+bool DarlingServer::Call::canRunMachMsgInline(const Call* call, struct dtape_task* task) noexcept {
+	if (!call || !task || call->number() != Number::MachMsgOverwrite) {
+		return false;
+	}
+	const auto* machCall = static_cast<const Call::MachMsgOverwrite*>(call);
+	const void* sendBuf = machCall->_inlineMachState.sendValid ? machCall->_inlineMachState.sendBuf : nullptr;
+	const uint16_t sendLen = machCall->_inlineMachState.sendValid ? machCall->_inlineMachState.sendLen : 0;
+	return dtape_mach_msg_can_run_inline(
+		task,
+		static_cast<uint32_t>(machCall->_body.option),
+		machCall->_body.send_size,
+		machCall->_body.timeout,
+		machCall->_body.rcv_name,
+		sendBuf,
+		sendLen);
+};
+
 //
 // call processing
 //

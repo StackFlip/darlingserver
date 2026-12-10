@@ -112,6 +112,8 @@
 #include <security/mac_mach_internal.h>
 
 #include <sys/kdebug.h>
+#include <darlingserver/duct-tape/task.h>
+#include <darlingserver/duct-tape/thread.h>
 
 #ifndef offsetof
 #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
@@ -284,6 +286,83 @@ typedef struct{
 	mach_msg_size_t       msgh_reserved;
 	mach_msg_id_t         msgh_id;
 } mach_msg_user_header_t;
+
+bool
+dtape_mach_msg_can_run_inline(
+	dtape_task_t* task,
+	uint32_t option,
+	uint32_t send_size,
+	uint32_t timeout,
+	uint32_t rcv_name,
+	const void* send_inline_buf,
+	uint16_t send_inline_len)
+{
+	(void)send_size;
+	if (!task || !task->xnu_task.active || task->xnu_task.itk_space == IS_NULL) {
+		return false;
+	}
+	ipc_space_t space = task->xnu_task.itk_space;
+	option &= MACH_MSG_OPTION_USER;
+	if (option & MACH_SEND_MSG) {
+		if (!send_inline_buf || send_inline_len < sizeof(mach_msg_user_header_t)) {
+			return false;
+		}
+		mach_msg_user_header_t hdr;
+		memcpy(&hdr, send_inline_buf, sizeof(hdr));
+		if (hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) {
+			return false;
+		}
+		if (MACH_PORT_VALID(hdr.msgh_remote_port)) {
+			uint32_t remote_disp = MACH_MSGH_BITS_REMOTE(hdr.msgh_bits);
+			bool no_block = (remote_disp == MACH_MSG_TYPE_MOVE_SEND_ONCE ||
+			                 remote_disp == MACH_MSG_TYPE_MAKE_SEND_ONCE ||
+			                 (option & MACH_SEND_ALWAYS) != 0 ||
+			                 ((option & MACH_SEND_TIMEOUT) != 0 && timeout == 0));
+			is_read_lock(space);
+			if (is_active(space)) {
+				ipc_entry_t entry = ipc_entry_lookup(space, hdr.msgh_remote_port);
+				if (entry && (entry->ie_bits & (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_SEND_ONCE | MACH_PORT_TYPE_RECEIVE))) {
+					ipc_port_t port = (ipc_port_t)entry->ie_object;
+					ip_lock(port);
+					bool blocked = ip_active(port) && (ip_kotype(port) != IKOT_NONE || (!no_block && imq_full(&port->ip_messages)));
+					ip_unlock(port);
+					if (blocked) {
+						is_read_unlock(space);
+						return false;
+					}
+				}
+			}
+			is_read_unlock(space);
+		}
+	}
+	if (option & MACH_RCV_MSG) {
+		if (MACH_PORT_VALID(rcv_name)) {
+			is_read_lock(space);
+			if (is_active(space)) {
+				ipc_entry_t entry = ipc_entry_lookup(space, rcv_name);
+				if (entry) {
+					if (entry->ie_bits & MACH_PORT_TYPE_PORT_SET) {
+						is_read_unlock(space);
+						return false;
+					}
+					if (entry->ie_bits & MACH_PORT_TYPE_RECEIVE) {
+						ipc_port_t rport = (ipc_port_t)entry->ie_object;
+						imq_lock(&rport->ip_messages);
+						ipc_kmsg_t first = ipc_kmsg_queue_first(&rport->ip_messages.imq_messages);
+						bool rcv_complex = (first != IKM_NULL) && ((first->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0);
+						imq_unlock(&rport->ip_messages);
+						if (rcv_complex) {
+							is_read_unlock(space);
+							return false;
+						}
+					}
+				}
+			}
+			is_read_unlock(space);
+		}
+	}
+	return true;
+}
 
 /*
  *	Routine:	mach_msg_receive_results

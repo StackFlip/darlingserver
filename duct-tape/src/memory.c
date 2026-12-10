@@ -13,8 +13,12 @@
 
 #include <mach_debug/mach_debug.h>
 #include <kern/ipc_kobject.h>
+#include <ipc/ipc_entry.h>
+#include <ipc/ipc_notify.h>
 #include <ipc/ipc_object.h>
 #include <ipc/ipc_port.h>
+#include <ipc/ipc_right.h>
+#include <ipc/ipc_space.h>
 #include <mach/mach_port.h>
 #include <mach/memory_object_types.h>
 
@@ -1554,22 +1558,39 @@ int dtape_task_map_named_fast(
 	}
 
 	if (((uint32_t)flags & XSIM_MAP_NAMED_FLAG_FD_ONLY_RO) != 0) {
-		ipc_object_t fd_object = IO_NULL;
-		if (ipc_object_copyin(task->xnu_task.itk_space, port_name, MACH_MSG_TYPE_COPY_SEND, &fd_object, 0, NULL, 0) != KERN_SUCCESS) {
+		const bool dealloc_port = ((uint32_t)flags & XSIM_MAP_NAMED_FLAG_DEALLOC_PORT) != 0;
+		ipc_space_t space = task->xnu_task.itk_space;
+		ipc_entry_t entry = IE_NULL;
+		if (ipc_right_lookup_write(space, port_name, &entry) != KERN_SUCCESS) {
 			return KERN_NOT_SUPPORTED;
 		}
-		ipc_port_t fd_port = (ipc_port_t)fd_object;
-		if (!IP_VALID(fd_port) || ip_kotype(fd_port) != IKOT_NAMED_ENTRY) {
-			if (IP_VALID(fd_port)) {
-				ipc_port_release_send(fd_port);
-			}
+		ipc_entry_bits_t bits = entry->ie_bits;
+		if ((bits & MACH_PORT_TYPE_DEAD_NAME) != 0 ||
+		    (IE_BITS_TYPE(bits) & MACH_PORT_TYPE_SEND) == 0 ||
+		    IE_BITS_UREFS(bits) == 0 ||
+		    entry->ie_object == IO_NULL) {
+			is_write_unlock(space);
 			return KERN_NOT_SUPPORTED;
 		}
-		vm_named_entry_t fd_entry = (vm_named_entry_t)ip_get_kobject(fd_port);
+		ipc_port_t candidate = ip_object_to_port(entry->ie_object);
+		if (!IP_VALID(candidate)) {
+			is_write_unlock(space);
+			return KERN_NOT_SUPPORTED;
+		}
+		ip_lock(candidate);
+		if (!ip_active(candidate) ||
+		    ip_kotype(candidate) != IKOT_NAMED_ENTRY ||
+		    candidate->ip_pinned != 0) {
+			ip_unlock(candidate);
+			is_write_unlock(space);
+			return KERN_NOT_SUPPORTED;
+		}
+		vm_named_entry_t fd_entry = (vm_named_entry_t)ip_get_kobject(candidate);
 		if (!fd_entry || fd_entry->dtape_backing_fd < 0 ||
 		    (fd_entry->protection & VM_PROT_READ) == 0 ||
 		    (!fd_entry->is_copy && (fd_entry->protection & VM_PROT_WRITE) != 0)) {
-			ipc_port_release_send(fd_port);
+			ip_unlock(candidate);
+			is_write_unlock(space);
 			return KERN_NOT_SUPPORTED;
 		}
 		uint64_t page_size = dtape_cached_page_size();
@@ -1580,27 +1601,65 @@ int dtape_task_map_named_fast(
 		    __builtin_add_overflow(byte_offset, initial_size, &map_end) ||
 		    map_end > fd_entry->size ||
 		    __builtin_add_overflow(map_end, page_size - 1, &map_end)) {
-			ipc_port_release_send(fd_port);
+			ip_unlock(candidate);
+			is_write_unlock(space);
 			return KERN_NOT_SUPPORTED;
 		}
 		uint64_t page_offset = byte_offset & ~(page_size - 1);
 		uint64_t within_page = byte_offset & (page_size - 1);
 		uint64_t map_size = (map_end & ~(page_size - 1)) - page_offset;
 		if (map_size == 0) {
-			ipc_port_release_send(fd_port);
+			ip_unlock(candidate);
+			is_write_unlock(space);
 			return KERN_NOT_SUPPORTED;
 		}
-		*out_fd = fd_entry->dtape_backing_fd;
+		int backing_fd = fd_entry->dtape_backing_fd;
+		uint64_t file_offset = fd_entry->dtape_backing_offset + page_offset;
+		ip_unlock(candidate);
+
+		ipc_object_t fd_object = IO_NULL;
+		ipc_port_t soright = IP_NULL;
+		ipc_port_t release_port = IP_NULL;
+		int assertcnt = 0;
+		mach_msg_type_name_t disp = dealloc_port ? MACH_MSG_TYPE_MOVE_SEND : MACH_MSG_TYPE_COPY_SEND;
+		kern_return_t ckr = ipc_right_copyin(
+			space,
+			port_name,
+			entry,
+			disp,
+			IPC_OBJECT_COPYIN_FLAGS_ALLOW_IMMOVABLE_SEND |
+			IPC_OBJECT_COPYIN_FLAGS_SOFT_FAIL_IMMOVABLE_SEND |
+			IPC_OBJECT_COPYIN_FLAGS_DEADOK,
+			&fd_object,
+			&soright,
+			&release_port,
+			&assertcnt,
+			0,
+			NULL);
+		if (IE_BITS_TYPE(entry->ie_bits) == MACH_PORT_TYPE_NONE) {
+			ipc_entry_dealloc(space, port_name, entry);
+		}
+		is_write_unlock(space);
+		if (release_port != IP_NULL) {
+			ip_release(release_port);
+		}
+		if (ckr == KERN_SUCCESS && soright != IP_NULL) {
+			ipc_notify_port_deleted(soright, port_name);
+		}
+		if (ckr != KERN_SUCCESS || !IP_VALID((ipc_port_t)fd_object)) {
+			if (ckr == KERN_SUCCESS && IP_VALID((ipc_port_t)fd_object)) {
+				ipc_port_release_send((ipc_port_t)fd_object);
+			}
+			return KERN_NOT_SUPPORTED;
+		}
+		*out_fd = backing_fd;
 		*out_fd_owned = 0;
-		*out_deferred_port = fd_port;
-		*out_file_offset = fd_entry->dtape_backing_offset + page_offset;
+		*out_deferred_port = (ipc_port_t)fd_object;
+		*out_file_offset = file_offset;
 		*out_map_size = map_size;
 		*out_within_page = within_page;
 		*out_linux_prot = PROT_READ;
 		*out_effective_max = VM_PROT_READ;
-		if (((uint32_t)flags & XSIM_MAP_NAMED_FLAG_DEALLOC_PORT) != 0) {
-			(void)mach_port_deallocate(task->xnu_task.itk_space, port_name);
-		}
 		return KERN_SUCCESS;
 	}
 
@@ -2247,7 +2306,7 @@ mach_vm_deallocate(
  * another range within that same map (i.e. both address ranges
  * are "over there").
  */
-#define DTAPE_VM_COPY_CHUNK (256u * 1024u)
+#define DTAPE_VM_COPY_CHUNK (2u * 1024u * 1024u)
 #define DTAPE_VM_COPY_FAST_MAX (16u * 1024u * 1024u)
 #define DTAPE_VM_COPY_SLOTS 4u
 

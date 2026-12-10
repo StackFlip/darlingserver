@@ -491,7 +491,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
     const uint64_t tPrewarm0 = profilePhases ? xsim_dserver_mono_ns() : 0;
     // Warm SHA-256 and page cache before taking any Process lock so concurrent
     // lookupTask()/readMemory()/verifyExtendedId() calls on tid 19 never stall.
-    Xsim::prewarmCatalogHash(fd, offset, size);
+    const auto prewarmedCatalog = Xsim::prewarmCatalogHash(fd, offset, size);
     if (profilePhases) {
         xsim_dserver_record_phase_stat(4, xsim_dserver_mono_ns() - tPrewarm0);
     }
@@ -523,7 +523,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         error = _startupBinding.consume(fd, _startupIdentityLocked(), startupLoader, offset, size, header,
             [&](int actualFD, pid_t actualPID, uint64_t actualOffset, uint64_t actualSize, uintptr_t actualHeader) {
                 const uint64_t tCat0 = profilePhases ? xsim_dserver_mono_ns() : 0;
-                _catalogMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked());
+                _catalogMain.bind(actualFD,actualPID,actualOffset,actualSize,actualHeader,_startupIdentityLocked(),&prewarmedCatalog);
                 const auto* catalogRec = _catalogMain.current(_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation);
                 if (profilePhases) {
                     xsim_dserver_record_phase_stat(1, xsim_dserver_mono_ns() - tCat0);
@@ -2316,6 +2316,17 @@ std::string DarlingServer::Process::executablePath() const {
 	return _executablePath;
 };
 
+uintptr_t DarlingServer::Process::knownMainHeader() const {
+	std::shared_lock lock(_rwlock);
+	return _startupBinding.receipt().header;
+};
+
+bool DarlingServer::Process::isSpringBoardProcess() const {
+	std::shared_lock lock(_rwlock);
+	return _signedSpringBoardMain.valid() ||
+		_executablePath.find("SpringBoard") != std::string::npos;
+};
+
 void DarlingServer::Process::setExecutablePath(std::string path) {
 	std::unique_lock lock(_rwlock);
 	_executablePath = std::move(path);
@@ -2428,6 +2439,9 @@ void DarlingServer::Process::notifyDead() {
 		}
 
 		processLog.info() << *this << ": process dying" << processLog.endLog;
+		if (_signedSpringBoardMain.valid() || _executablePath.find("SpringBoard") != std::string::npos) {
+			processLog.warning() << *this << ": XSIM_SB_DYING path=" << _executablePath << processLog.endLog;
+		}
 		_dead = true;
         _productionAppleMain = false;
         _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
@@ -2583,6 +2597,8 @@ int DarlingServer::Process::terminateRegistered(void* context, int32_t pid,
     }
     lifetime = target->_execWitness.checkLifetime();
     if (lifetime) { close(fd); return lifetime == ESRCH ? -3 : -45; }
+    const bool targetIsSB = target->_signedSpringBoardMain.valid() ||
+        target->_executablePath.find("SpringBoard") != std::string::npos;
     std::unique_lock dirtyLock(target->_dirtyMutex);
     result = xsim_terminate_task(target->_dtapeTask,
         xsim_dirty_signal(&target->_dirtyState), terminate_pidfd, &fd);
@@ -2592,6 +2608,11 @@ int DarlingServer::Process::terminateRegistered(void* context, int32_t pid,
     callerLock.unlock(); targetLock.unlock();
     if (result > 0) target->_notifyListeningKqchannels(NOTE_SIGNAL, result);
     static Log log("proc-terminate");
+    if (targetIsSB) {
+        log.warning() << "XSIM_SB_TERMINATE caller=" << caller->_pid << "/" << caller->_nspid
+            << " target=" << target->_pid << "/" << target->_nspid
+            << " birth=" << target->_watchBirthSequence << " result=" << result << log.endLog;
+    }
     log.info() << "caller " << caller->_pid << "/" << caller->_nspid
         << " target " << target->_pid << "/" << target->_nspid
         << " birth " << target->_watchBirthSequence << " result " << result;
@@ -2672,6 +2693,8 @@ int DarlingServer::Process::lifecycleRegistered(void* context, int32_t pid,
         if (sent) return sent;
     }
     if (operation != 0x100) target->_dirtyState = candidate;
+    const bool targetIsSB = target->_signedSpringBoardMain.valid() ||
+        target->_executablePath.find("SpringBoard") != std::string::npos;
     dirtyLock.unlock();
     if (callerLock.owns_lock()) callerLock.unlock();
     targetLock.unlock();
@@ -2679,6 +2702,11 @@ int DarlingServer::Process::lifecycleRegistered(void* context, int32_t pid,
     // lock order forbids notification while holding _rwlock).
     if (signal) target->_notifyListeningKqchannels(NOTE_SIGNAL, signal);
     static Log log("proc-lifecycle");
+    if (targetIsSB && signal != 0) {
+        log.warning() << "XSIM_SB_LIFECYCLE caller=" << actualPid << " target=" << pid
+            << " op=" << operation << " arg=" << argument
+            << " signal=" << signal << " result=" << result << log.endLog;
+    }
     if (log.isEnabled(Log::Type::Debug)) {
         log.debug() << "caller " << actualPid << " target " << pid << " operation " << operation
             << " argument " << argument << " flags " << candidate.flags

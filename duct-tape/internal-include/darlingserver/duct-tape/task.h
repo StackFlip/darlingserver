@@ -34,6 +34,7 @@ struct dtape_task {
  bool spawn_metadata_pending;
  struct dtape_sync_loop *sync_ipc_loops;
  int dataless_policy;
+ uint32_t cached_self_port_name;
 };
 
 __attribute__((always_inline))

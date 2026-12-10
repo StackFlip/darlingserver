@@ -58,6 +58,7 @@ namespace DarlingServer {
 		void _sendDeferredNotification();
 		void _flushOutboxLocked();
 		void _sendMessage(Message&& msg);
+		void _sendRaw(const void* data, size_t size);
 
 	public:
 		virtual ~Kqchan();
