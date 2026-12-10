@@ -190,6 +190,8 @@ inline int entitlementBlobBytes(
     return 0;
 }
 
+inline void seedRoHashCacheFromPinnedIndex(const std::string& generationHex);
+
 class SignatureCatalog {
 public:
     std::string generation;
@@ -355,6 +357,7 @@ public:
         for (size_t i = 0; i < records.size(); ++i) {
             recordsBySize[records[i].fileSize].push_back(i);
         }
+        seedRoHashCacheFromPinnedIndex(generation);
         } else {
         if(!nextLine(bytes, cursor, line) || line.rfind("XSIM_CATALOG_V1\t",0)!=0) return;
         std::string gen=line.substr(16); if(!catalogHex(gen,64)) return;
@@ -389,6 +392,7 @@ public:
         for (size_t i = 0; i < records.size(); ++i) {
             recordsBySize[records[i].fileSize].push_back(i);
         }
+        seedRoHashCacheFromPinnedIndex(generation);
         }
     }
     static const SignatureCatalog& get() {static SignatureCatalog c;return c;}
@@ -427,6 +431,99 @@ struct RoSliceHashKeyHash {
         return static_cast<size_t>(h);
     }
 };
+struct RoHashCacheStore {
+    std::mutex mu;
+    std::unordered_map<RoFileHashKey, std::string, RoFileHashKeyHash> images;
+    std::unordered_map<RoSliceHashKey, std::string, RoSliceHashKeyHash> slices;
+    static constexpr size_t kMaxEntries = 16384;
+    static RoHashCacheStore& get() {
+        static RoHashCacheStore store;
+        return store;
+    }
+};
+inline uint32_t roLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+inline uint64_t roLe64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    }
+    return v;
+}
+inline void seedRoHashCacheFromPinnedIndex(const std::string& generationHex) {
+    const char* idxPath = std::getenv("XSIM_RO_HASH_INDEX_PATH");
+    const char* idxSha = std::getenv("XSIM_RO_HASH_INDEX_SHA");
+    if (!idxPath || !*idxPath || !idxSha || !*idxSha) return;
+    std::string expectedSha(idxSha);
+    if (!catalogHex(expectedSha, 64) || !catalogHex(generationHex, 64)) return;
+    int fd = ::open(idxPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    struct stat before{}, after{};
+    bool good = !::fstat(fd, &before) && S_ISREG(before.st_mode) && !(before.st_mode & 0222) &&
+        before.st_size >= 64 && before.st_size <= 32 * 1024 * 1024;
+    std::vector<uint8_t> bytes(good ? static_cast<size_t>(before.st_size) : 0);
+    if (good) good = !joinRead(fd, bytes.data(), bytes.size(), 0);
+    if (good) good = !::fstat(fd, &after) &&
+        before.st_dev == after.st_dev && before.st_ino == after.st_ino &&
+        before.st_size == after.st_size &&
+        before.st_mtim.tv_sec == after.st_mtim.tv_sec && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+        before.st_ctim.tv_sec == after.st_ctim.tv_sec && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+    ::close(fd);
+    if (!good) return;
+    if (catalogSha256Hex(bytes.data(), bytes.size()) != expectedSha) return;
+    if (std::memcmp(bytes.data(), "XSIMROH1", 8) != 0) return;
+    if (roLe32(bytes.data() + 8) != 1u || roLe32(bytes.data() + 12) != 0u) return;
+    std::string hdrGen;
+    formatSha256Hex(bytes.data() + 16, hdrGen);
+    if (hdrGen != generationHex) return;
+    const uint64_t runtimeRootIno = roLe64(bytes.data() + 48);
+    const uint64_t recordCount = roLe64(bytes.data() + 56);
+    if (recordCount > (bytes.size() - 64) / 128 || bytes.size() != 64 + static_cast<size_t>(recordCount) * 128) {
+        return;
+    }
+    struct stat rootSt{};
+    struct statvfs rootVfs{};
+    if (::stat("/ios-mount", &rootSt) != 0 || ::statvfs("/ios-mount", &rootVfs) != 0) return;
+    if ((rootVfs.f_flag & ST_RDONLY) == 0 || static_cast<uint64_t>(rootSt.st_ino) != runtimeRootIno) return;
+    std::vector<uint64_t> devs{static_cast<uint64_t>(rootSt.st_dev)};
+    struct stat appsSt{};
+    struct statvfs appsVfs{};
+    if (::stat("/var/lib/xsim/overlay/Applications", &appsSt) == 0 &&
+            ::statvfs("/var/lib/xsim/overlay/Applications", &appsVfs) == 0 &&
+            (appsVfs.f_flag & ST_RDONLY) != 0 &&
+            static_cast<uint64_t>(appsSt.st_dev) != devs[0]) {
+        devs.push_back(static_cast<uint64_t>(appsSt.st_dev));
+    }
+    auto& store = RoHashCacheStore::get();
+    std::lock_guard<std::mutex> lock(store.mu);
+    std::string imgHex, slcHex;
+    for (uint64_t i = 0; i < recordCount; ++i) {
+        const uint8_t* rec = bytes.data() + 64 + static_cast<size_t>(i) * 128;
+        const uint64_t ino = roLe64(rec + 0);
+        const int64_t fileSize = static_cast<int64_t>(roLe64(rec + 8));
+        const int64_t mtimSec = static_cast<int64_t>(roLe64(rec + 16));
+        const int64_t mtimNsec = static_cast<int64_t>(roLe64(rec + 24));
+        const int64_t ctimSec = static_cast<int64_t>(roLe64(rec + 32));
+        const int64_t ctimNsec = static_cast<int64_t>(roLe64(rec + 40));
+        const uint64_t sliceOff = roLe64(rec + 48);
+        const uint64_t sliceLen = roLe64(rec + 56);
+        formatSha256Hex(rec + 64, imgHex);
+        formatSha256Hex(rec + 96, slcHex);
+        for (uint64_t dev : devs) {
+            RoFileHashKey fk{dev, ino, fileSize, mtimSec, mtimNsec, ctimSec, ctimNsec};
+            if (store.images.size() < RoHashCacheStore::kMaxEntries) {
+                store.images.emplace(fk, imgHex);
+            }
+            if (store.slices.size() < RoHashCacheStore::kMaxEntries) {
+                store.slices.emplace(RoSliceHashKey{fk, sliceOff, sliceLen}, slcHex);
+            }
+        }
+    }
+}
 inline int cachedRoImageAndSliceHash(int fd, const struct stat& st, uint64_t offset, uint64_t size,
         std::string& imageHashOut, std::string& sliceHashOut) {
     struct statvfs vfs{};
@@ -438,17 +535,15 @@ inline int cachedRoImageAndSliceHash(int fd, const struct stat& st, uint64_t off
         static_cast<int64_t>(st.st_ctim.tv_sec), static_cast<int64_t>(st.st_ctim.tv_nsec),
     };
     RoSliceHashKey sliceKey{fileKey, offset, size};
-    static std::mutex cacheMu;
-    static std::unordered_map<RoFileHashKey, std::string, RoFileHashKeyHash> roHashCache;
-    static std::unordered_map<RoSliceHashKey, std::string, RoSliceHashKeyHash> roSliceHashCache;
+    auto& store = RoHashCacheStore::get();
     bool gotImage = false, gotSlice = false;
     if (isReadonly) {
-        std::lock_guard<std::mutex> lock(cacheMu);
-        if (auto it = roHashCache.find(fileKey); it != roHashCache.end()) {
+        std::lock_guard<std::mutex> lock(store.mu);
+        if (auto it = store.images.find(fileKey); it != store.images.end()) {
             imageHashOut = it->second;
             gotImage = true;
         }
-        if (auto sit = roSliceHashCache.find(sliceKey); sit != roSliceHashCache.end()) {
+        if (auto sit = store.slices.find(sliceKey); sit != store.slices.end()) {
             sliceHashOut = sit->second;
             gotSlice = true;
         }
@@ -470,12 +565,12 @@ inline int cachedRoImageAndSliceHash(int fd, const struct stat& st, uint64_t off
     }
     if (err != 0) return err;
     if (isReadonly) {
-        std::lock_guard<std::mutex> lock(cacheMu);
-        if (!gotImage && roHashCache.size() < 4096) {
-            roHashCache.emplace(fileKey, imageHashOut);
+        std::lock_guard<std::mutex> lock(store.mu);
+        if (!gotImage && store.images.size() < RoHashCacheStore::kMaxEntries) {
+            store.images.emplace(fileKey, imageHashOut);
         }
-        if (!gotSlice && roSliceHashCache.size() < 4096) {
-            roSliceHashCache.emplace(sliceKey, sliceHashOut);
+        if (!gotSlice && store.slices.size() < RoHashCacheStore::kMaxEntries) {
+            store.slices.emplace(sliceKey, sliceHashOut);
         }
     }
     return 0;

@@ -183,7 +183,7 @@ public:
     // this snapshot. Exact trusted loader Checkin must retire old policy before
     // a raw same-loader exec can map its next guest main. Old-mm bytes alone
     // are not a general proof of target-mm equality with CLONE_VM retainers.
-    int validateCurrent(const StartupIdentity& identity, const LoaderPin& loader) const {
+    int validateCurrent(const StartupIdentity& identity, const LoaderPin& loader, int cachedMapsFd = -1) const {
         if (open_ || !main_ || !current_ || !(identity == identity_)) return ESTALE;
         auto state = current_->observe(current_->active());
         if (state.state != ExecWitness::State::OldMmActive || state.error)
@@ -196,7 +196,13 @@ public:
             return ESTALE;
         bool matched = false;
         xsim_procmap_query q{};
-        const auto qres = procmapQueryPid(pid_, static_cast<uint64_t>(receipt_.header), 0, q);
+        auto qres = (cachedMapsFd >= 0)
+            ? procmapQueryFd(cachedMapsFd, static_cast<uint64_t>(receipt_.header), 0, q)
+            : ProcmapQueryResult::Unsupported;
+        if (qres == ProcmapQueryResult::Unsupported ||
+                (cachedMapsFd >= 0 && qres == ProcmapQueryResult::NotFound)) {
+            qres = procmapQueryPid(pid_, static_cast<uint64_t>(receipt_.header), 0, q);
+        }
         if (qres == ProcmapQueryResult::Found) {
             matched = q.vma_end - receipt_.header >= 32 &&
                 (q.vma_flags & kProcmapQueryVmaReadable) &&

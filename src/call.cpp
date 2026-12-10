@@ -1015,15 +1015,7 @@ void sendMapNamedReply(
 		(sendFd >= 0) ? 0 : -1,
 		0,
 	};
-	if (sendFd < 0) {
-		DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &payload, sizeof(payload));
-		return;
-	}
-	DarlingServer::Message reply(sizeof(xsim_map_named_reply_t), 1);
-	reply.setAddress(replyAddr);
-	reply.pushDescriptor(sendFd);
-	std::memcpy(reply.data().data(), &payload, sizeof(payload));
-	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+	DarlingServer::Server::sharedInstance().sendRawReplyWithFd(replyAddr, &payload, sizeof(payload), sendFd);
 }
 
 class XsimMapNamedCall final : public DarlingServer::Call {
@@ -1046,6 +1038,8 @@ public:
 	void processCall() override {
 		int32_t code = 46; /* KERN_NOT_SUPPORTED */
 		int sendFd = -1;
+		int fdOwned = 0;
+		void* deferredPort = nullptr;
 		uint64_t fileOffset = 0;
 		uint64_t mapSize = 0;
 		uint64_t withinPage = 0;
@@ -1071,18 +1065,29 @@ public:
 				&mapSize,
 				&withinPage,
 				&linuxProt,
-				&effectiveMax);
+				&effectiveMax,
+				&fdOwned,
+				&deferredPort);
 			dtape_task_release(task);
 		}
-		if (code != 0 && sendFd >= 0) {
-			::close(sendFd);
+		if (code != 0) {
+			if (fdOwned && sendFd >= 0) {
+				::close(sendFd);
+			}
+			dtape_finish_map_named_fast(deferredPort);
 			sendFd = -1;
+			fdOwned = 0;
+			deferredPort = nullptr;
 		}
 		std::shared_ptr<DarlingServer::Call> selfKeepAlive;
 		if (auto th = _thread.lock()) {
 			selfKeepAlive = th->deactivateCallRaw(this);
 		}
 		sendMapNamedReply(_replyAddress, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax, sendFd);
+		if (fdOwned && sendFd >= 0) {
+			::close(sendFd);
+		}
+		dtape_finish_map_named_fast(deferredPort);
 	}
 
 private:

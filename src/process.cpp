@@ -731,10 +731,12 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         if(target->_catalogMain.publish(current) && !target->_signedLsdMain.valid() &&
             !target->_signedInstalldMain.valid() && !target->_signedSpringBoardMain.valid()) {
             if(caller->_dead||target->_dead) return -3;
+            auto callerMapsFd = (caller != target) ? caller->cachedProcMapsFd() : nullptr;
+            auto targetMapsFd = target->cachedProcMapsFd();
             if(caller->_replacementInProgress||caller->_execTransaction||caller->_pendingReplacement||
                 target->_replacementInProgress||target->_execTransaction||target->_pendingReplacement||
-                (caller!=target && caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader))||
-                target->_startupBinding.validateCurrent(current,startupLoader)) return -45;
+                (caller!=target && caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader,callerMapsFd ? callerMapsFd->fd() : -1))||
+                target->_startupBinding.validateCurrent(current,startupLoader,targetMapsFd ? targetMapsFd->fd() : -1)) return -45;
             uint32_t token[8]{};
             if(withAudit) {
                 if(!caller->_readOrWriteMemory(false,audit,token,sizeof(token),nullptr,true)) return -14;
@@ -789,10 +791,12 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             !target->_signedLsdMain.valid() && !target->_signedInstalldMain.valid() &&
             !target->_signedSpringBoardMain.valid()) {
             if(caller->_dead||target->_dead) return -3;
+            auto callerMapsFd = (caller != target) ? caller->cachedProcMapsFd() : nullptr;
+            auto targetMapsFd = target->cachedProcMapsFd();
             if(caller->_replacementInProgress||caller->_execTransaction||caller->_pendingReplacement||
                 target->_replacementInProgress||target->_execTransaction||target->_pendingReplacement||
-                (caller!=target && caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader))||
-                target->_startupBinding.validateCurrent(current,startupLoader)) return -45;
+                (caller!=target && caller->_startupBinding.validateCurrent(caller->_startupIdentityLocked(),startupLoader,callerMapsFd ? callerMapsFd->fd() : -1))||
+                target->_startupBinding.validateCurrent(current,startupLoader,targetMapsFd ? targetMapsFd->fd() : -1)) return -45;
             uint32_t token[8]{};
             if(withAudit) {
                 if(!caller->_readOrWriteMemory(false,audit,token,sizeof(token),nullptr,true)) return -14;
@@ -1010,6 +1014,14 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             << " target_nspid=" << pid << " op=" << operation << " usersize=" << usersize
             << " with_audit=" << withAudit << " result=" << rawResult << processLog.endLog;
     return rawResult;
+}
+
+bool DarlingServer::Process::canRunCheckinInline(int32_t headerTid, int32_t headerPid, pid_t threadId) const {
+	std::shared_lock lock(_rwlock);
+	if (headerTid == headerPid && threadId == _pid) {
+		return false;
+	}
+	return !_dead && !_pendingReplacement && !_execTransaction && !_replacementInProgress && !_execCheckinBlocked;
 }
 
 int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainThread) {

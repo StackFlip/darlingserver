@@ -207,6 +207,7 @@ struct vm_named_entry {
 	uint32_t                dtape_backing_dev_major;
 	uint32_t                dtape_backing_dev_minor;
 	uint64_t                dtape_backing_inode;
+	uint8_t                 dtape_ro_sealed;
 #endif /* __DARLING__ */
 #if VM_NAMED_ENTRY_LIST
 	queue_chain_t           named_entry_list;

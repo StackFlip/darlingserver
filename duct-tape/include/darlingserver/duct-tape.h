@@ -81,7 +81,11 @@ int dtape_task_map_named_fast(
 	uint64_t* out_map_size,
 	uint64_t* out_within_page,
 	int* out_linux_prot,
-	int* out_effective_max);
+	int* out_effective_max,
+	int* out_fd_owned,
+	void** out_deferred_port);
+void dtape_finish_map_named_fast(
+	void* deferred_port);
 int dtape_task_make_named_copy_fast(
 	dtape_task_t* task,
 	int backing_fd,

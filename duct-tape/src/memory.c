@@ -1460,6 +1460,15 @@ int dtape_task_make_named_copy_fast(
 	if (alloc_kr != KERN_SUCCESS) {
 		return alloc_kr;
 	}
+	if (!(protections & VM_PROT_WRITE)) {
+		int seals = fcntl(backing_fd, 1034 /* F_GET_SEALS */);
+		if (seals > 0 && (seals & 8 /* F_SEAL_WRITE */) != 0) {
+			vm_named_entry_t entry = (vm_named_entry_t)ip_get_kobject(handle);
+			if (entry) {
+				entry->dtape_ro_sealed = 1;
+			}
+		}
+	}
 
 	/* Consumes handle and destroys it on failure. */
 	mach_port_name_t port_name = ipc_port_copyout_send(handle, task->xnu_task.itk_space);
@@ -1489,9 +1498,11 @@ int dtape_task_map_named_fast(
 	uint64_t* out_map_size,
 	uint64_t* out_within_page,
 	int* out_linux_prot,
-	int* out_effective_max)
+	int* out_effective_max,
+	int* out_fd_owned,
+	void** out_deferred_port)
 {
-	if (!task || !out_fd || !out_file_offset || !out_map_size || !out_within_page || !out_linux_prot || !out_effective_max) {
+	if (!task || !out_fd || !out_file_offset || !out_map_size || !out_within_page || !out_linux_prot || !out_effective_max || !out_fd_owned || !out_deferred_port) {
 		return KERN_INVALID_ARGUMENT;
 	}
 	*out_fd = -1;
@@ -1500,6 +1511,8 @@ int dtape_task_map_named_fast(
 	*out_within_page = 0;
 	*out_linux_prot = 0;
 	*out_effective_max = 0;
+	*out_fd_owned = 0;
+	*out_deferred_port = NULL;
 
 	vm_map_t target_map = task->xnu_task.map;
 	if (!task->xnu_task.active || target_map == VM_MAP_NULL || target_map == kernel_map) {
@@ -1529,18 +1542,14 @@ int dtape_task_map_named_fast(
 			ipc_port_release_send(fd_port);
 			return KERN_NOT_SUPPORTED;
 		}
-		int dup_fd = fcntl(fd_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0);
-		if (dup_fd < 0) {
-			ipc_port_release_send(fd_port);
-			return KERN_RESOURCE_SHORTAGE;
-		}
-		*out_fd = dup_fd;
+		*out_fd = fd_entry->dtape_backing_fd;
+		*out_fd_owned = 0;
+		*out_deferred_port = fd_port;
 		*out_file_offset = 0;
 		*out_map_size = fd_entry->size;
 		*out_within_page = 0;
 		*out_linux_prot = dtape_linux_protection(fd_entry->protection);
 		*out_effective_max = fd_entry->protection;
-		ipc_port_release_send(fd_port);
 		return KERN_SUCCESS;
 	}
 
@@ -1581,18 +1590,14 @@ int dtape_task_map_named_fast(
 			ipc_port_release_send(fd_port);
 			return KERN_NOT_SUPPORTED;
 		}
-		int dup_fd = fcntl(fd_entry->dtape_backing_fd, DTAPE_F_DUPFD_CLOEXEC, 0);
-		if (dup_fd < 0) {
-			ipc_port_release_send(fd_port);
-			return KERN_RESOURCE_SHORTAGE;
-		}
-		*out_fd = dup_fd;
+		*out_fd = fd_entry->dtape_backing_fd;
+		*out_fd_owned = 0;
+		*out_deferred_port = fd_port;
 		*out_file_offset = fd_entry->dtape_backing_offset + page_offset;
 		*out_map_size = map_size;
 		*out_within_page = within_page;
 		*out_linux_prot = PROT_READ;
 		*out_effective_max = VM_PROT_READ;
-		ipc_port_release_send(fd_port);
 		if (((uint32_t)flags & XSIM_MAP_NAMED_FLAG_DEALLOC_PORT) != 0) {
 			(void)mach_port_deallocate(task->xnu_task.itk_space, port_name);
 		}
@@ -1691,6 +1696,8 @@ int dtape_task_map_named_fast(
 	int private_fd = -1;
 	int temporary = -1;
 	int send_fd = -1;
+	int fd_owned = 0;
+	void* deferred_port = NULL;
 	if (entry->is_copy && copy && (max_protection & VM_PROT_WRITE)) {
 		private_fd = dtape_named_copy_clone(fd, file_offset, map_size);
 		if (private_fd < 0) {
@@ -1702,7 +1709,8 @@ int dtape_task_map_named_fast(
 		fd = private_fd;
 		file_offset = 0;
 	}
-	if (!(max_protection & VM_PROT_WRITE) && ((entry->protection & VM_PROT_WRITE) || (entry->is_copy && copy))) {
+	if (!(max_protection & VM_PROT_WRITE) && !entry->dtape_ro_sealed &&
+	    ((entry->protection & VM_PROT_WRITE) || (entry->is_copy && copy))) {
 		temporary = dtape_reopen_descriptor_readonly(fd);
 		if (private_fd >= 0) {
 			close(private_fd);
@@ -1715,16 +1723,14 @@ int dtape_task_map_named_fast(
 			return KERN_RESOURCE_SHORTAGE;
 		}
 		send_fd = temporary;
+		fd_owned = 1;
 	} else if (private_fd >= 0) {
 		send_fd = private_fd;
+		fd_owned = 1;
 	} else {
-		send_fd = fcntl(fd, DTAPE_F_DUPFD_CLOEXEC, 0);
-		if (send_fd < 0) {
-			if (tracking) free(tracking);
-			dtape_named_vm_unlock(target_map);
-			ipc_port_release_send(port);
-			return KERN_RESOURCE_SHORTAGE;
-		}
+		send_fd = fd;
+		fd_owned = 0;
+		deferred_port = port;
 	}
 
 	if (dtape_hooks->task_named_add && target_map->dtape_task) {
@@ -1764,7 +1770,9 @@ int dtape_task_map_named_fast(
 	}
 
 	dtape_named_vm_unlock(target_map);
-	ipc_port_release_send(port);
+	if (!deferred_port) {
+		ipc_port_release_send(port);
+	}
 
 	*out_fd = send_fd;
 	*out_file_offset = file_offset;
@@ -1772,8 +1780,18 @@ int dtape_task_map_named_fast(
 	*out_within_page = within_page;
 	*out_linux_prot = dtape_linux_protection(cur_protection);
 	*out_effective_max = max_protection;
+	*out_fd_owned = fd_owned;
+	*out_deferred_port = deferred_port;
 	return KERN_SUCCESS;
 };
+
+void dtape_finish_map_named_fast(
+	void* deferred_port)
+{
+	if (deferred_port) {
+		ipc_port_release_send((ipc_port_t)deferred_port);
+	}
+}
 
 kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, vm_sync_t sync_flags) {
 	int linux_flags = 0;

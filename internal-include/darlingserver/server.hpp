@@ -90,6 +90,7 @@ namespace DarlingServer {
 
 		void sendMessage(Message&& message);
 		void sendRawReply(const Address& address, const void* data, size_t size);
+		void sendRawReplyWithFd(const Address& address, const void* data, size_t size, int fd);
 	};
 };
 

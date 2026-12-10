@@ -754,7 +754,6 @@ void DarlingServer::Server::start() {
 			}
 			_inbox.recycleMessages(inboxBatch);
 			_workQueue.pushMany(workBatch);
-			_workQueue.pushMany(workBatch);
 		}
 
 		if (_wakeupFired) {
@@ -1108,6 +1107,65 @@ void DarlingServer::Server::sendRawReply(const Address& address, const void* dat
 
 	Message fallback(size, 0);
 	fallback.setAddress(address);
+	if (size > 0 && data != nullptr) {
+		std::memcpy(fallback.data().data(), data, size);
+	}
+	_outbox.push(std::move(fallback));
+};
+
+void DarlingServer::Server::sendRawReplyWithFd(const Address& address, const void* data, size_t size, int fd) {
+	if (fd < 0) {
+		sendRawReply(address, data, size);
+		return;
+	}
+	if (!_outbox.hasQueuedFast()) {
+		struct sockaddr_un addr = address.raw();
+		struct iovec iov = { const_cast<void*>(data), size };
+		struct msghdr hdr = {};
+		static constexpr char emptyPath[sizeof(addr.sun_path)] = {};
+		if (address.rawSize() > 0 && std::memcmp(addr.sun_path, emptyPath, sizeof(emptyPath)) != 0) {
+			hdr.msg_name = &addr;
+			hdr.msg_namelen = static_cast<socklen_t>(address.rawSize());
+		}
+		hdr.msg_iov = &iov;
+		hdr.msg_iovlen = 1;
+		union {
+			struct cmsghdr align;
+			char buf[CMSG_SPACE(sizeof(int))];
+		} control{};
+		hdr.msg_control = control.buf;
+		hdr.msg_controllen = sizeof(control.buf);
+		struct cmsghdr* cmsg = CMSG_FIRSTHDR(&hdr);
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_RIGHTS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+		std::memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
+
+		for (;;) {
+			ssize_t ret = ::sendmsg(_listenerSocket, &hdr, MSG_DONTWAIT | MSG_NOSIGNAL);
+			if (ret >= 0) {
+				return;
+			}
+			if (errno == EINTR) {
+				continue;
+			}
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				break;
+			}
+			if (errno == EPIPE || errno == ECONNREFUSED) {
+				return;
+			}
+			throw std::system_error(errno, std::generic_category(), "Failed to send raw reply with fd through socket");
+		}
+	}
+
+	int dupFd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	if (dupFd < 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to dup fd for queued reply");
+	}
+	Message fallback(size, 1);
+	fallback.setAddress(address);
+	fallback.pushDescriptor(dupFd);
 	if (size > 0 && data != nullptr) {
 		std::memcpy(fallback.data().data(), data, size);
 	}

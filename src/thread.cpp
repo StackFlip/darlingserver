@@ -135,6 +135,8 @@ static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 		case Number::Fileport:
 		case Number::WorkloopSyncIpc:
 		case Number::FilesystemIdentity:
+		case Number::KqchanMachPortOpen:
+		case Number::Checkout:
 			return true;
 		default:
 			return false;
@@ -734,9 +736,11 @@ void DarlingServer::Thread::doWork() {
 	notifyRunning = _runningWaiters.load(std::memory_order_seq_cst) > 0;
 	runInline = !_suspended && !_continuationCallback && !_stack.isValid() &&
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
-		isInlineSafeCall(_pendingCall->number()) &&
-		(static_cast<uint32_t>(_pendingCall->number()) != 0x5853000EU ||
-		 dtape_task_named_vm_unlocked(xsimCachedDtapeTask));
+		((isInlineSafeCall(_pendingCall->number()) &&
+		  (static_cast<uint32_t>(_pendingCall->number()) != 0x5853000EU ||
+		   dtape_task_named_vm_unlocked(xsimCachedDtapeTask))) ||
+		 (_pendingCall->number() == Call::Number::Checkin && _process &&
+		  _process->canRunCheckinInline(_pendingCall->diagnosticHeader().tid, _pendingCall->diagnosticHeader().pid, _tid)));
 	if (!runInline && !_suspended && !_continuationCallback && !_stack.isValid() &&
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
 		_pendingCall->number() == Call::Number::SemaphoreWait) {
