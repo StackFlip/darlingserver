@@ -1079,6 +1079,9 @@ public:
 			::close(sendFd);
 			sendFd = -1;
 		}
+		if (auto th = _thread.lock()) {
+			th->deactivateCallRaw(this);
+		}
 		sendMapNamedReply(_replyAddress, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax, sendFd);
 	}
 
@@ -1198,6 +1201,10 @@ public:
 		return static_cast<Number>(XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY);
 	}
 
+	void clearThread() {
+		_thread.reset();
+	}
+
 	void processCall() override {
 		int fd = _fd;
 		_fd = -1;
@@ -1218,6 +1225,9 @@ public:
 		}
 		if (code != 0) {
 			portName = 0;
+		}
+		if (auto th = _thread.lock()) {
+			th->deactivateCallRaw(this);
 		}
 		sendMakeNamedCopyReply(_replyAddress, code, portName);
 	}
@@ -1270,6 +1280,7 @@ std::shared_ptr<DarlingServer::Call> handleMakeNamedCopyCall(DarlingServer::Mess
 	if (tFound && *tFound && (*tFound)->process() == process && (*tFound)->trySetInlineCall(call)) {
 		return call;
 	}
+	call->clearThread();
 	DarlingServer::Thread::kernelAsync([process, call]() {
 		const bool statsOn = DarlingServer::Call::callStatsEnabled();
 		const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;

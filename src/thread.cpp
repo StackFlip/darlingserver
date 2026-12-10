@@ -536,6 +536,14 @@ void DarlingServer::Thread::deactivateCall(std::shared_ptr<Call> expectedCall) {
 	_deactivateCallLocked(expectedCall);
 };
 
+void DarlingServer::Thread::deactivateCallRaw(const Call* expectedCall) {
+	std::unique_lock lock(_rwlock);
+	if ((_interruptedForSignal ? _interrupts.top().interruptedCall : _activeCall).get() != expectedCall) {
+		throw std::runtime_error("Upon deactivating the active call found active/interrupted call != expected call");
+	}
+	(_interruptedForSignal ? _interrupts.top().interruptedCall : _activeCall) = nullptr;
+};
+
 bool DarlingServer::Thread::trySetInlineCall(std::shared_ptr<Call> newPendingCall) {
 	std::unique_lock lock(_rwlock);
 	if (!newPendingCall || _pendingCall || _activeCall || _suspended ||

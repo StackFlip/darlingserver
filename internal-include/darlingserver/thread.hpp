@@ -211,6 +211,7 @@ namespace DarlingServer {
 		std::shared_ptr<Call> activeCall() const;
 		void makePendingCallActive();
 		void deactivateCall(std::shared_ptr<Call> expectedCall);
+		void deactivateCallRaw(const Call* expectedCall);
 
 		bool waitingForReply() const;
 
