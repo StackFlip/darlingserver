@@ -127,6 +127,10 @@ static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 		case Number::MachPortInsertRight:
 		case Number::MkTimerCreate:
 		case Number::MkTimerArmLeeway:
+		case Number::Watchports:
+		case Number::Fileport:
+		case Number::WorkloopSyncIpc:
+		case Number::FilesystemIdentity:
 			return true;
 		default:
 			return false;

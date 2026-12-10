@@ -199,24 +199,22 @@ struct PgidCacheKeyHash {
         return static_cast<size_t>(h);
     }
 };
+std::mutex g_pgid_cache_mu;
+std::unordered_map<PgidCacheKey,uint32_t,PgidCacheKeyHash> g_pgid_cache;
 bool lookup_cached_darwin_pgid(uint32_t linux_pid,uint64_t start,uint32_t linux_pgrp,uint32_t& out_pgid)
 {
-    static std::mutex mu;
-    static std::unordered_map<PgidCacheKey,uint32_t,PgidCacheKeyHash> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it=cache.find(PgidCacheKey{linux_pid,linux_pgrp,start});
-    if(it==cache.end())return false;
+    std::lock_guard<std::mutex> lock(g_pgid_cache_mu);
+    auto it=g_pgid_cache.find(PgidCacheKey{linux_pid,linux_pgrp,start});
+    if(it==g_pgid_cache.end())return false;
     out_pgid=it->second;
     return true;
 }
 void store_cached_darwin_pgid(uint32_t linux_pid,uint64_t start,uint32_t linux_pgrp,uint32_t darwin_pgid)
 {
     if(!darwin_pgid||!start)return;
-    static std::mutex mu;
-    static std::unordered_map<PgidCacheKey,uint32_t,PgidCacheKeyHash> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    if(cache.size()>=1024)cache.clear();
-    cache.emplace(PgidCacheKey{linux_pid,linux_pgrp,start},darwin_pgid);
+    std::lock_guard<std::mutex> lock(g_pgid_cache_mu);
+    if(g_pgid_cache.size()>=1024)g_pgid_cache.clear();
+    g_pgid_cache.emplace(PgidCacheKey{linux_pid,linux_pgrp,start},darwin_pgid);
 }
 bool read_stat(const char* path,linux_stat& result)
 {
