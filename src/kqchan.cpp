@@ -69,19 +69,10 @@ int DarlingServer::Kqchan::setup() {
 
 	std::weak_ptr<Kqchan> weakThis = sharedFromRoot();
 
-	_outbox.setMessageArrivalNotificationCallback([this]() {
-		std::unique_lock lock(_sendingMutex);
+	_canSend = true;
+	_writableArmed = false;
 
-		kqchanLog.debug() << *this << ": Got messages to send, attempting to send them" << kqchanLog.endLog;
-
-		// we probably won't be sending very many messages at once;
-		// we can send all the messages in the same context that they were pushed
-		do {
-			_canSend = _outbox.sendMany(_socket->fd());
-		} while (_canSend && !_outbox.empty());
-	});
-
-	_monitor = std::make_shared<Monitor>(_socket, Monitor::Event::Readable | Monitor::Event::Writable | Monitor::Event::HangUp, true, false, [weakThis](std::shared_ptr<Monitor> monitor, Monitor::Event event) {
+	_monitor = std::make_shared<Monitor>(_socket, Monitor::Event::Readable | Monitor::Event::HangUp, true, false, [weakThis](std::shared_ptr<Monitor> monitor, Monitor::Event event) {
 		auto self = weakThis.lock();
 
 		if (!self) {
@@ -127,15 +118,48 @@ int DarlingServer::Kqchan::setup() {
 			std::unique_lock lock(self->_sendingMutex);
 
 			kqchanLog.debug() << *self << ": socket is now writable; sending all pending outgoing messages" << kqchanLog.endLog;
-			do {
-				self->_canSend = self->_outbox.sendMany(self->_socket->fd());
-			} while (self->_canSend  && !self->_outbox.empty());
+			self->_flushOutboxLocked();
 		}
+	});
+
+	_outbox.setMessageArrivalNotificationCallback([this]() {
+		std::unique_lock lock(_sendingMutex);
+
+		kqchanLog.debug() << *this << ": Got messages to send, attempting to send them" << kqchanLog.endLog;
+
+		_flushOutboxLocked();
 	});
 
 	DarlingServer::Server::sharedInstance().addMonitor(_monitor);
 
 	return fds[1];
+};
+
+void DarlingServer::Kqchan::_flushOutboxLocked() {
+	do {
+		_canSend = _outbox.sendMany(_socket->fd());
+	} while (_canSend && !_outbox.empty());
+
+	const bool wantWritable = !_canSend;
+	if (wantWritable != _writableArmed && _monitor) {
+		_writableArmed = wantWritable;
+		_monitor->setEvents(
+			wantWritable
+				? (Monitor::Event::Readable | Monitor::Event::Writable | Monitor::Event::HangUp)
+				: (Monitor::Event::Readable | Monitor::Event::HangUp),
+			true,
+			false);
+	}
+};
+
+void DarlingServer::Kqchan::_sendMessage(Message&& msg) {
+	{
+		std::unique_lock lock(_sendingMutex);
+		if (_canSend && !_outbox.hasQueuedFast() && _outbox.trySendDirect(_socket->fd(), msg)) {
+			return;
+		}
+	}
+	_outbox.push(std::move(msg));
 };
 
 void DarlingServer::Kqchan::_sendNotification() {
@@ -166,7 +190,7 @@ void DarlingServer::Kqchan::_sendNotification() {
 		_deferredNotification = std::move(msg);
 	} else {
 		lock.unlock(); // the outbox has its own lock
-		_outbox.push(std::move(msg));
+		_sendMessage(std::move(msg));
 	}
 };
 
@@ -180,7 +204,7 @@ void DarlingServer::Kqchan::_sendDeferredNotification() {
 		_deferredNotification = std::nullopt;
 
 		lock.unlock(); // the outbox has its own lock
-		_outbox.push(std::move(notification));
+		_sendMessage(std::move(notification));
 	}
 };
 
@@ -333,7 +357,7 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 
 		kqchanMachPortLog.debug() << *self << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog;
 
-		self->_outbox.push(std::move(msg));
+		self->_sendMessage(std::move(msg));
 		if (hasMoreEvents) {
 			self->_notify();
 		}
@@ -395,7 +419,7 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 		Thread::currentThread()->impersonate(nullptr);
 		const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(self->_dtapeKqchan);
 
-		self->_outbox.push(std::move(msg));
+		self->_sendMessage(std::move(msg));
 		if (hasMoreEvents) {
 			self->_notify();
 		}
@@ -554,7 +578,7 @@ void DarlingServer::Kqchan::Process::_modify(uint32_t flags) {
 	kqchanProcLog.debug() << *this << ": Sending modification reply/acknowledgement" << kqchanProcLog.endLog;
 
 	lock.unlock(); // the outbox has its own lock
-	_outbox.push(std::move(msg));
+	_sendMessage(std::move(msg));
 };
 
 void DarlingServer::Kqchan::Process::_read() {
@@ -658,7 +682,7 @@ void DarlingServer::Kqchan::Process::_read() {
 		}
 	}
 
-	_outbox.push(std::move(msg));
+	_sendMessage(std::move(msg));
 
 	// now let's send any deferred notifications we might have
 	_sendDeferredNotification();

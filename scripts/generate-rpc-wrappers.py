@@ -1001,13 +1001,15 @@ for call in calls:
 	reply_parameters = call[2]
 	flags = call[3] if len(call) >= 4 else 0
 	camel_name = to_camel_case(call_name)
-	fd_count_in_reply = 0
+	fd_count_in_reply = sum(1 for param in reply_parameters if is_fd(param))
+	extra_private_field = "InlineMachMsgState _inlineMachState; \\" if call_name == "mach_msg_overwrite" else "\\"
 
 	internal_header.write(textwrap.indent(textwrap.dedent("""\
 		class Call::{1}: public Call, public std::enable_shared_from_this<Call::{1}> {{ \\
 			friend class Call; \\
 		private: \\
 			{2}
+			{5}
 		public: \\
 			{1}(std::shared_ptr<Thread> thread, dserver_rpc_call_{0}_t* data, Message&& requestMessage): \\
 				Call(thread, requestMessage.address(), reinterpret_cast<dserver_rpc_callhdr_t*>(data)){3} \\
@@ -1018,7 +1020,8 @@ for call in calls:
 			camel_name,
 			("dserver_call_" + call_name + "_t _body; \\") if len(call_parameters) > 0 else "\\",
 			"," if len(call_parameters) > 0 else "",
-			"_body(data->body) \\" if len(call_parameters) > 0 else "\\"
+			"_body(data->body) \\" if len(call_parameters) > 0 else "\\",
+			extra_private_field
 		)
 	)
 
@@ -1055,9 +1058,6 @@ for call in calls:
 	for param in reply_parameters:
 		param_name = param[0]
 
-		if is_fd(param):
-			fd_count_in_reply += 1
-
 		internal_header.write(", " + parse_type(param, False) + " " + param_name)
 	internal_header.write(") { \\\n")
 
@@ -1070,39 +1070,66 @@ for call in calls:
 
 	internal_header.write("<< rpcReplyLog.endLog; \\\n")
 
-	internal_header.write(textwrap.indent(textwrap.dedent("""\
-		Message reply(sizeof(dserver_rpc_reply_{0}_t), 0); \\
-		int fdIndex = 0; \\
-		reply.setAddress(_replyAddress); \\
-		auto replyStruct = reinterpret_cast<dserver_rpc_reply_{0}_t*>(reply.data().data()); \\
-		replyStruct->header.number = dserver_callnum_{0}; \\
-		replyStruct->header.code = resultCode; \\
-		"""), '\t\t\t').format(call_name))
+	if fd_count_in_reply == 0:
+		internal_header.write(textwrap.indent(textwrap.dedent("""\
+			dserver_rpc_reply_{0}_t replyStruct = {{}}; \\
+			replyStruct.header.number = dserver_callnum_{0}; \\
+			replyStruct.header.code = resultCode; \\
+			"""), '\t\t\t').format(call_name))
+		for param in reply_parameters:
+			param_name = param[0]
+			internal_header.write("\t\t\treplyStruct.body." + param_name + " = " + param_name + "; \\\n")
+		internal_header.write("\t\t\tif (auto thread = _thread.lock()) { \\\n")
+		internal_header.write("\t\t\t\tthread->pushCallReplyRaw(shared_from_this(), _replyAddress, &replyStruct, sizeof(replyStruct)); \\\n")
+		internal_header.write("\t\t\t} else { \\\n")
+		internal_header.write("\t\t\t\tCall::sendReplyRaw(_replyAddress, &replyStruct, sizeof(replyStruct)); \\\n")
+		internal_header.write("\t\t\t} \\\n")
+		internal_header.write("\t\t}; \\\n")
+	else:
+		internal_header.write(textwrap.indent(textwrap.dedent("""\
+			Message reply(sizeof(dserver_rpc_reply_{0}_t), 0); \\
+			int fdIndex = 0; \\
+			reply.setAddress(_replyAddress); \\
+			auto replyStruct = reinterpret_cast<dserver_rpc_reply_{0}_t*>(reply.data().data()); \\
+			replyStruct->header.number = dserver_callnum_{0}; \\
+			replyStruct->header.code = resultCode; \\
+			"""), '\t\t\t').format(call_name))
 
-	fd_index = 0
-	for param in reply_parameters:
-		param_name = param[0]
-		val = param_name
+		fd_index = 0
+		for param in reply_parameters:
+			param_name = param[0]
+			val = param_name
 
-		if is_fd(param):
-			val = "((" + param_name + " >= 0) ? (fdIndex++) : (-1))"
-			internal_header.write("\t\t\tif (" + param_name + " >= 0) { \\\n")
-			internal_header.write("\t\t\t\treply.pushDescriptor(" + param_name + "); \\\n")
-			internal_header.write("\t\t\t} \\\n")
+			if is_fd(param):
+				val = "((" + param_name + " >= 0) ? (fdIndex++) : (-1))"
+				internal_header.write("\t\t\tif (" + param_name + " >= 0) { \\\n")
+				internal_header.write("\t\t\t\treply.pushDescriptor(" + param_name + "); \\\n")
+				internal_header.write("\t\t\t} \\\n")
 
-		internal_header.write("\t\t\treplyStruct->body." + param_name + " = " + val + "; \\\n")
-	internal_header.write("\t\t\tif (auto thread = _thread.lock()) { \\\n")
-	internal_header.write("\t\t\t\tthread->pushCallReply(shared_from_this(), std::move(reply)); \\\n")
-	internal_header.write("\t\t\t} else { \\\n")
-	internal_header.write("\t\t\t\tCall::sendReply(std::move(reply)); \\\n")
-	internal_header.write("\t\t\t} \\\n")
-	internal_header.write("\t\t}; \\\n")
+			internal_header.write("\t\t\treplyStruct->body." + param_name + " = " + val + "; \\\n")
+		internal_header.write("\t\t\tif (auto thread = _thread.lock()) { \\\n")
+		internal_header.write("\t\t\t\tthread->pushCallReply(shared_from_this(), std::move(reply)); \\\n")
+		internal_header.write("\t\t\t} else { \\\n")
+		internal_header.write("\t\t\t\tCall::sendReply(std::move(reply)); \\\n")
+		internal_header.write("\t\t\t} \\\n")
+		internal_header.write("\t\t}; \\\n")
 
 	if len(reply_parameters) == 0:
 		internal_header.write("\tpublic: \\\n")
-		internal_header.write("\t\tvoid sendBasicReply(int resultCode) override { \\\n")
-		internal_header.write("\t\t\t_sendReply(resultCode); \\\n")
-		internal_header.write("\t\t}; \\\n")
+		if call_name == "mach_msg_overwrite":
+			internal_header.write("\t\tInlineMachMsgState* inlineMachState() noexcept override { return _inlineMachState.active ? &_inlineMachState : nullptr; }; \\\n")
+			internal_header.write("\t\tInlineMachMsgState& mutableInlineMachState() noexcept { return _inlineMachState; }; \\\n")
+			internal_header.write("\t\tvoid sendBasicReply(int resultCode) override { \\\n")
+			internal_header.write("\t\t\tif (_inlineMachState.active) { \\\n")
+			internal_header.write("\t\t\t\tCall::sendInlineMachReply(shared_from_this(), _inlineMachState, resultCode); \\\n")
+			internal_header.write("\t\t\t\treturn; \\\n")
+			internal_header.write("\t\t\t} \\\n")
+			internal_header.write("\t\t\t_sendReply(resultCode); \\\n")
+			internal_header.write("\t\t}; \\\n")
+		else:
+			internal_header.write("\t\tvoid sendBasicReply(int resultCode) override { \\\n")
+			internal_header.write("\t\t\t_sendReply(resultCode); \\\n")
+			internal_header.write("\t\t}; \\\n")
 
 	if (flags & XNU_TRAP_CALL) != 0:
 		internal_header.write("\t\tbool isXNUTrap() const override { \\\n")
@@ -1400,6 +1427,7 @@ for call in calls:
 			other_fd_count_in_reply = 0
 			other_flags = other_call[3] if len(other_call) >= 4 else 0
 			library_source.write("\t\tdserver_rpc_reply_" + other_call_name + "_t potential_reply_" + other_call_name + ";\n")
+		library_source.write("\t\tchar xsim_inline_reply_pad[2304];\n")
 
 	library_source.write("\t} reply_msg;\n")
 

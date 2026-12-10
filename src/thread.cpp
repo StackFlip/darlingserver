@@ -1964,6 +1964,56 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	}
 };
 
+void DarlingServer::Thread::pushCallReplyRaw(std::shared_ptr<Call> expectedCall, const Address& address, const void* data, size_t size) {
+	std::unique_lock lock(_rwlock);
+
+	if (expectedCall) {
+		_deactivateCallLocked(expectedCall);
+	}
+
+	if (_interruptedForSignal) {
+		Message reply(size, 0);
+		reply.setAddress(address);
+		if (size > 0 && data != nullptr) {
+			std::memcpy(reply.data().data(), data, size);
+		}
+		if (_interrupts.top().savedReply) {
+			throw std::runtime_error("New reply would overwrite existing saved reply");
+		}
+
+		_recordReply("save-normal", &reply);
+		_interrupts.top().savedReply = std::move(reply);
+	} else if (_deferReplyForS2C) {
+		Message reply(size, 0);
+		reply.setAddress(address);
+		if (size > 0 && data != nullptr) {
+			std::memcpy(reply.data().data(), data, size);
+		}
+		_deferredReply = std::move(reply);
+	} else if (!_dead) {
+		if (SavedReplyCapture::enabled()) {
+			Message reply(size, 0);
+			reply.setAddress(address);
+			if (size > 0 && data != nullptr) {
+				std::memcpy(reply.data().data(), data, size);
+			}
+			_recordReply("send", &reply);
+		}
+		lock.unlock();
+		Server::sharedInstance().sendRawReply(address, data, size);
+	}
+};
+
+DarlingServer::InlineMachMsgState* DarlingServer::Thread::activeInlineMachState() const noexcept {
+	if (_impersonating) {
+		return nullptr;
+	}
+	Call* call = (_interruptedForSignal && !_interrupts.empty())
+		? _interrupts.top().interruptedCall.get()
+		: _activeCall.get();
+	return call ? call->inlineMachState() : nullptr;
+};
+
 DarlingServer::Thread::RunState DarlingServer::Thread::getRunState() const {
 	auto process = this->process();
 	if (!process || isDead()) {

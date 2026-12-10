@@ -659,11 +659,13 @@ DarlingServer::Server::Server(std::string prefix):
 
 	struct epoll_event settings;
 	settings.data.ptr = this;
-	settings.events = EPOLLIN | EPOLLOUT | EPOLLET;
+	settings.events = EPOLLIN | EPOLLET;
 
 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, _listenerSocket, &settings) < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to add listener socket to epoll context");
 	}
+
+	_inbox.setRecvBufferSize(2304);
 
 	settings.data.ptr = &_wakeupFD;
 	settings.events = EPOLLIN;
@@ -750,7 +752,8 @@ void DarlingServer::Server::start() {
 					workBatch.push_back(call->thread());
 				}
 			}
-			inboxBatch.clear();
+			_inbox.recycleMessages(inboxBatch);
+			_workQueue.pushMany(workBatch);
 			_workQueue.pushMany(workBatch);
 		}
 
@@ -763,6 +766,19 @@ void DarlingServer::Server::start() {
 
 		if (_canWrite && _outbox.hasQueuedFast()) {
 			_canWrite = _outbox.sendMany(_listenerSocket);
+		}
+
+		const bool wantListenerOut = !_canWrite;
+		if (wantListenerOut != _listenerOutArmed) {
+			struct epoll_event lsettings;
+			lsettings.data.ptr = this;
+			lsettings.events = EPOLLIN | EPOLLET | (wantListenerOut ? EPOLLOUT : 0);
+
+			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _listenerSocket, &lsettings) < 0) {
+				throw std::system_error(errno, std::generic_category(), "Failed to modify listener socket in epoll context");
+			}
+
+			_listenerOutArmed = wantListenerOut;
 		}
 
 		const bool shouldArm = _canWrite;
@@ -778,8 +794,8 @@ void DarlingServer::Server::start() {
 			_wakeupArmed = shouldArm;
 		}
 
-		struct epoll_event events[16];
-		int ret = epoll_wait(_epollFD, events, 16, -1);
+		struct epoll_event events[64];
+		int ret = epoll_wait(_epollFD, events, 64, -1);
 
 		if (ret < 0) {
 			if (errno == EINTR) {
@@ -946,11 +962,15 @@ void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
 	_hasMonitorsWaitingToDie.store(true, std::memory_order_release);
 	_monitors.erase(it);
 
+	monitor->_lock.lock();
 	if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
+		monitor->_lock.unlock();
+		_monitorsLock.unlock();
 		throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
 	}
 
 	monitor->_server = nullptr;
+	monitor->_lock.unlock();
 
 	_monitorsLock.unlock();
 
@@ -996,6 +1016,36 @@ void DarlingServer::Monitor::enable(bool edgeTriggered, bool oneshot) {
 	}
 };
 
+void DarlingServer::Monitor::setEvents(Event events, bool edgeTriggered, bool oneshot) {
+	std::unique_lock lock(_lock);
+
+	if (!_server) {
+		return;
+	}
+
+	_userEvents = events;
+	_events = (uint32_t)events;
+
+	if (edgeTriggered) {
+		_events |= EPOLLET;
+	}
+
+	if (oneshot) {
+		_events |= EPOLLONESHOT;
+	}
+
+	struct epoll_event settings;
+	settings.data.ptr = this;
+	settings.events = _events;
+
+	if (epoll_ctl(_server->_epollFD, EPOLL_CTL_MOD, _fd->fd(), &settings) < 0) {
+		if (errno == ENOENT || errno == EBADF) {
+			return;
+		}
+		throw std::system_error(errno, std::generic_category(), "Failed to modify descriptor in epoll context");
+	}
+};
+
 void DarlingServer::Monitor::disable() {
 	std::unique_lock lock(_lock);
 
@@ -1023,4 +1073,43 @@ void DarlingServer::Server::sendMessage(Message&& message) {
 		return;
 	}
 	_outbox.push(std::move(message));
+};
+
+void DarlingServer::Server::sendRawReply(const Address& address, const void* data, size_t size) {
+	if (!_outbox.hasQueuedFast()) {
+		struct sockaddr_un addr = address.raw();
+		struct iovec iov = { const_cast<void*>(data), size };
+		struct msghdr hdr = {};
+		static constexpr char emptyPath[sizeof(addr.sun_path)] = {};
+		if (address.rawSize() > 0 && std::memcmp(addr.sun_path, emptyPath, sizeof(emptyPath)) != 0) {
+			hdr.msg_name = &addr;
+			hdr.msg_namelen = static_cast<socklen_t>(address.rawSize());
+		}
+		hdr.msg_iov = &iov;
+		hdr.msg_iovlen = 1;
+
+		for (;;) {
+			ssize_t ret = ::sendmsg(_listenerSocket, &hdr, MSG_DONTWAIT | MSG_NOSIGNAL);
+			if (ret >= 0) {
+				return;
+			}
+			if (errno == EINTR) {
+				continue;
+			}
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				break;
+			}
+			if (errno == EPIPE || errno == ECONNREFUSED) {
+				return;
+			}
+			throw std::system_error(errno, std::generic_category(), "Failed to send raw reply through socket");
+		}
+	}
+
+	Message fallback(size, 0);
+	fallback.setAddress(address);
+	if (size > 0 && data != nullptr) {
+		std::memcpy(fallback.data().data(), data, size);
+	}
+	_outbox.push(std::move(fallback));
 };

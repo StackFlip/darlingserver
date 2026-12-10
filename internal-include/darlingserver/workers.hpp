@@ -22,6 +22,7 @@
 
 #include <queue>
 #include <functional>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 #include <mutex>
@@ -70,17 +71,34 @@ namespace DarlingServer {
 			return std::chrono::seconds(15);
 		};
 
+		static unsigned int workerSpinLimit() {
+			static const unsigned int limit = []() -> unsigned int {
+				const char* env = std::getenv("DSERVER_WORKER_SPIN");
+				if (env && env[0] != '\0') {
+					char* end = nullptr;
+					unsigned long v = std::strtoul(env, &end, 10);
+					if (end != env && *end == '\0' && v <= 4096) {
+						return static_cast<unsigned int>(v);
+					}
+				}
+				return 16U;
+			}();
+			return limit;
+		};
+
 		void worker(bool permanent) {
 			std::vector<WorkItem> localBatch;
 			localBatch.reserve(32);
 			std::unique_lock lock(_queueMutex, std::defer_lock);
+			bool ranWork = false;
+			const unsigned int spinLimit = workerSpinLimit();
 
 			while (true) {
 				bool countedSpin = false;
-				if (permanent && !_hasWork.load(std::memory_order_acquire)) {
+				if (permanent && ranWork && spinLimit > 0 && !_hasWork.load(std::memory_order_acquire)) {
 					_spinningWorkers.fetch_add(1, std::memory_order_acq_rel);
 					countedSpin = true;
-					for (unsigned spin = 0; spin < 128; ++spin) {
+					for (unsigned spin = 0; spin < spinLimit; ++spin) {
 						if (_hasWork.load(std::memory_order_acquire)) {
 							break;
 						}
@@ -112,8 +130,11 @@ namespace DarlingServer {
 						_workerFunction(std::move(item));
 					}
 					localBatch.clear();
+					ranWork = true;
 					continue;
 				}
+
+				ranWork = false;
 
 				// we're going to wait for work, so we're available
 				++_threadsAvailable;
@@ -175,6 +196,7 @@ namespace DarlingServer {
 					_workerFunction(std::move(item));
 				}
 				localBatch.clear();
+				ranWork = true;
 			}
 		};
 

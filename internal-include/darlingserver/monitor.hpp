@@ -35,6 +35,7 @@ namespace DarlingServer {
 		Monitor(std::shared_ptr<FD> descriptor, Event events, bool edgeTriggered, bool oneshot, std::function<void(std::shared_ptr<Monitor>, Event)> callback);
 
 		void enable(bool edgeTriggered = false, bool oneshot = false);
+		void setEvents(Event events, bool edgeTriggered = true, bool oneshot = false);
 		void disable();
 
 		std::shared_ptr<FD> fd() const;

@@ -66,4 +66,13 @@ template<class Message> void recordUnowned(const Message& message) {
 template<class Emit> void dumpUnowned(Emit emit) {
  std::lock_guard<std::mutex> lock(unownedLock);unowned.dump(emit);
 }
+template<class AddressT> void recordUnownedRaw(const AddressT& a, const void* data, size_t length) {
+ if (!enabled()) return;
+ Event e;e.kind="send-unowned";e.pid=e.darwinPid=e.tid=e.darwinTid=-1;
+ e.length=length;e.descriptors=0;
+ if(length>=8 && data){e.header=true;memcpy(&e.number,data,4);memcpy(&e.code,static_cast<const unsigned char*>(data)+4,4);}
+ e.addressSize=a.rawSize();
+ memcpy(e.address.data(),&a.raw(),std::min(e.addressSize,e.address.size()));
+ std::lock_guard<std::mutex> lock(unownedLock);unowned.record(e);
+}
 }

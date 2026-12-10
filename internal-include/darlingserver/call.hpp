@@ -26,6 +26,7 @@
 #include <darlingserver/message.hpp>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/logging.hpp>
+#include <darlingserver/saved_reply_ring.hpp>
 
 #include <memory>
 #include <chrono>
@@ -34,6 +35,21 @@
 
 namespace DarlingServer {
 	class CallWithReply;
+
+	struct InlineMachMsgState {
+		static constexpr uint32_t kMagic = 0x58534D49U;
+		static constexpr size_t kMaxBytes = 2048U;
+		bool active = false;
+		bool sendValid = false;
+		bool recvActive = false;
+		uintptr_t sendBase = 0;
+		uint16_t sendLen = 0;
+		uintptr_t recvBase = 0;
+		uint16_t recvCap = 0;
+		uint16_t recvWrittenEnd = 0;
+		uint8_t sendBuf[kMaxBytes];
+		uint8_t recvBuf[kMaxBytes];
+	};
 
 	class Call {
 	public:
@@ -61,6 +77,8 @@ namespace DarlingServer {
 		static DarlingServer::Log rpcReplyLog;
 
 		static void sendReply(Message&& reply);
+		static void sendReplyRaw(const Address& address, const void* data, size_t size);
+		void sendInlineMachReply(const std::shared_ptr<Call>& self, InlineMachMsgState& state, int resultCode);
 
 	public:
 		Call(std::shared_ptr<Thread> thread, Address replyAddress, dserver_rpc_callhdr_t* callHeader);
@@ -69,6 +87,10 @@ namespace DarlingServer {
 		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
 		static bool callStatsEnabled();
 		static void recordCallExecStats(uint32_t callnum, uint64_t execNs, bool isInline, bool isKernel, bool isResume, int32_t linuxPid, int32_t darwinPid);
+		static void recordInlineMachEligible();
+		static void recordInlineMachSendHit();
+		static void recordInlineMachRecvHit();
+		static void recordInlineMachRecvFlush();
 
 		virtual Number number() const = 0;
         // Diagnostic-only immutable metadata: never participates in call routing.
@@ -81,6 +103,8 @@ namespace DarlingServer {
 		virtual void sendBasicReply(int resultCode);
 		// FIXME: this should actually be in a "BSD" subclass with BSD traps inheriting from it
 		virtual void sendBSDReply(int resultCode, uint32_t returnValue);
+
+		virtual InlineMachMsgState* inlineMachState() noexcept { return nullptr; };
 
 		virtual bool isXNUTrap() const;
 		virtual bool isBSDTrap() const;

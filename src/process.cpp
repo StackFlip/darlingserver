@@ -274,6 +274,77 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	if (isWrite && _signedLsdMain.invalidate(remoteAddress,length))
         processLog.info() << "XSIM_LSD_INVALIDATE pid=" << id() << " reason=server-process-vm-writev address="
             << remoteAddress << " length=" << length << processLog.endLog;
+
+	if (auto curThread = Thread::currentThread();
+	    curThread && curThread->process().get() == this) {
+		if (auto* st = curThread->activeInlineMachState(); st && st->active && length <= UINTPTR_MAX - remoteAddress) {
+			const uintptr_t remoteEnd = remoteAddress + length;
+			auto rangesOverlap = [](uintptr_t a0, uintptr_t a1, uintptr_t b0, uintptr_t b1) -> bool {
+				return a0 < b1 && b0 < a1;
+			};
+			auto flushRecvBuf = [&]() {
+				if (st->recvWrittenEnd > 0) {
+					struct iovec fLocal = { st->recvBuf, st->recvWrittenEnd };
+					struct iovec fRemote = { reinterpret_cast<void*>(st->recvBase), st->recvWrittenEnd };
+					(void)process_vm_writev(id(), &fLocal, 1, &fRemote, 1, 0);
+				}
+				st->recvActive = false;
+				st->recvWrittenEnd = 0;
+				Call::recordInlineMachRecvFlush();
+			};
+			if (!isWrite) {
+				if (st->recvActive && st->recvWrittenEnd > 0) {
+					const uintptr_t rStart = st->recvBase;
+					const uintptr_t rEnd = st->recvBase + st->recvWrittenEnd;
+					if (remoteAddress >= rStart && remoteEnd <= rEnd) {
+						std::memcpy(localBuffer, st->recvBuf + (remoteAddress - rStart), length);
+						if (errorCode) {
+							*errorCode = 0;
+						}
+						return true;
+					}
+					if (rangesOverlap(remoteAddress, remoteEnd, rStart, rEnd)) {
+						flushRecvBuf();
+					}
+				}
+				if (st->sendValid && remoteAddress >= st->sendBase && remoteEnd <= st->sendBase + st->sendLen) {
+					std::memcpy(localBuffer, st->sendBuf + (remoteAddress - st->sendBase), length);
+					Call::recordInlineMachSendHit();
+					if (errorCode) {
+						*errorCode = 0;
+					}
+					return true;
+				}
+			} else {
+				if (st->sendValid && rangesOverlap(remoteAddress, remoteEnd, st->sendBase, st->sendBase + st->sendLen)) {
+					st->sendValid = false;
+				}
+				if (st->recvActive) {
+					if (remoteAddress >= st->recvBase &&
+					    remoteAddress - st->recvBase <= st->recvCap &&
+					    length <= st->recvCap - (remoteAddress - st->recvBase)) {
+						const size_t off = static_cast<size_t>(remoteAddress - st->recvBase);
+						if (off <= st->recvWrittenEnd) {
+							std::memcpy(st->recvBuf + off, localBuffer, length);
+							if (off + length > st->recvWrittenEnd) {
+								st->recvWrittenEnd = static_cast<uint16_t>(off + length);
+							}
+							Call::recordInlineMachRecvHit();
+							if (errorCode) {
+								*errorCode = 0;
+							}
+							return true;
+						}
+						flushRecvBuf();
+					} else if (st->recvWrittenEnd > 0 &&
+					           rangesOverlap(remoteAddress, remoteEnd, st->recvBase, st->recvBase + st->recvWrittenEnd)) {
+						flushRecvBuf();
+					}
+				}
+			}
+		}
+	}
+
     const auto transferred = func(id(), &local, 1, &remote, 1, 0);
 	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
 		// process_vm_readv/writev can stop at a remote page boundary after

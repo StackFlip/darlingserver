@@ -104,9 +104,89 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
 	_dataDescriptor.iov_len = _buffer.size();
 };
 
+DarlingServer::Message::Message(RecvInitTag, size_t bufferSpace, size_t descriptorSpace):
+	_isRecvUnfilled(true)
+{
+	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
+	_controlInline = (controlLen <= sizeof(_inlineControl));
+	_controlHeader = _controlInline
+		? reinterpret_cast<decltype(_controlHeader)>(_inlineControl)
+		: static_cast<decltype(_controlHeader)>(malloc(controlLen));
+
+	if (!_controlHeader) {
+		throw std::bad_alloc();
+	}
+
+	_buffer.resize(bufferSpace);
+
+	_header.msg_name = &_socketAddress.raw();
+	_header.msg_namelen = sizeof(_socketAddress.raw());
+	_header.msg_iov = &_dataDescriptor;
+	_header.msg_iovlen = 1;
+	_header.msg_control = _controlHeader;
+	_header.msg_controllen = controlLen;
+	_header.msg_flags = 0;
+
+	_dataDescriptor.iov_base = _buffer.data();
+	_dataDescriptor.iov_len = bufferSpace;
+};
+
+DarlingServer::Message DarlingServer::Message::createRecvBuffer(size_t bufferSpace, size_t descriptorSpace) {
+	return Message(RecvInitTag{}, bufferSpace, descriptorSpace);
+};
+
+void DarlingServer::Message::resetForRecv(size_t bufferSpace, size_t descriptorSpace) {
+	if (!_isRecvUnfilled && _controlHeader && _header.msg_controllen > 0) {
+		auto fdHeader = _descriptorHeader();
+		if (fdHeader) {
+			for (size_t i = 0; i < _descriptorSpace(); ++i) {
+				int fd = -1;
+				memcpy(&fd, CMSG_DATA(fdHeader) + (sizeof(int) * i), sizeof(int));
+				if (fd != -1) {
+					close(fd);
+				}
+			}
+		}
+	}
+
+	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
+	if (controlLen <= sizeof(_inlineControl)) {
+		if (!_controlInline && _controlHeader) {
+			free(_controlHeader);
+		}
+		_controlInline = true;
+		_controlHeader = reinterpret_cast<decltype(_controlHeader)>(_inlineControl);
+	} else {
+		auto* prev = _controlInline ? nullptr : _controlHeader;
+		auto* grown = static_cast<decltype(_controlHeader)>(realloc(prev, controlLen));
+		if (!grown) {
+			throw std::bad_alloc();
+		}
+		_controlInline = false;
+		_controlHeader = grown;
+	}
+
+	_isRecvUnfilled = true;
+	_sendNotificationCallback = nullptr;
+	_buffer.resize(bufferSpace);
+
+	_header.msg_name = &_socketAddress.raw();
+	_header.msg_namelen = sizeof(_socketAddress.raw());
+	_header.msg_iov = &_dataDescriptor;
+	_header.msg_iovlen = 1;
+	_header.msg_control = _controlHeader;
+	_header.msg_controllen = controlLen;
+	_header.msg_flags = 0;
+
+	_dataDescriptor.iov_base = _buffer.data();
+	_dataDescriptor.iov_len = bufferSpace;
+};
+
 void DarlingServer::Message::_initWithOther(Message&& other) {
 	_sendNotificationCallback = std::move(other._sendNotificationCallback);
 	other._sendNotificationCallback = nullptr;
+	_isRecvUnfilled = other._isRecvUnfilled;
+	other._isRecvUnfilled = false;
 
 	_buffer = std::move(other._buffer);
 	_socketAddress = std::move(other._socketAddress);
@@ -146,13 +226,15 @@ void DarlingServer::Message::_initWithOther(Message&& other) {
 
 void DarlingServer::Message::_cleanupSelf() {
 	if (_controlHeader) {
-		auto fdHeader = _descriptorHeader();
-		if (fdHeader) {
-			for (size_t i = 0; i < _descriptorSpace(); ++i) {
-				int fd = -1;
-				memcpy(&fd, CMSG_DATA(fdHeader) + (sizeof(int) * i), sizeof(int));
-				if (fd != -1) {
-					close(fd);
+		if (!_isRecvUnfilled) {
+			auto fdHeader = _descriptorHeader();
+			if (fdHeader) {
+				for (size_t i = 0; i < _descriptorSpace(); ++i) {
+					int fd = -1;
+					memcpy(&fd, CMSG_DATA(fdHeader) + (sizeof(int) * i), sizeof(int));
+					if (fd != -1) {
+						close(fd);
+					}
 				}
 			}
 		}
@@ -162,6 +244,7 @@ void DarlingServer::Message::_cleanupSelf() {
 		_controlHeader = nullptr;
 		_controlInline = false;
 	}
+	_isRecvUnfilled = false;
 };
 
 struct cmsghdr* DarlingServer::Message::_credentialsHeader() {
@@ -710,7 +793,10 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 	std::unique_lock lock(_lock);
 	static constexpr size_t kBatchSize = 64;
 	if (_recvScratch.size() != kBatchSize) {
-		_recvScratch.resize(kBatchSize);
+		_recvScratch.reserve(kBatchSize);
+		while (_recvScratch.size() < kBatchSize) {
+			_recvScratch.push_back(Message::createRecvBuffer(_recvBufSize, 4));
+		}
 		_recvMmsgs.resize(kBatchSize);
 		for (size_t i = 0; i < kBatchSize; ++i) {
 			_recvMmsgs[i].msg_hdr = _recvScratch[i].rawHeader();
@@ -749,11 +835,18 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 		}
 
 		for (size_t i = 0; i < static_cast<size_t>(ret); ++i) {
+			_recvScratch[i].markRecvFilled();
 			_recvScratch[i].rawHeader() = _recvMmsgs[i].msg_hdr;
 			_recvScratch[i].data().resize(_recvMmsgs[i].msg_len);
 			_recvScratch[i].setAddress(Address(*(const struct sockaddr_un*)_recvMmsgs[i].msg_hdr.msg_name, _recvMmsgs[i].msg_hdr.msg_namelen));
 			_messages.push_back(std::move(_recvScratch[i]));
-			_recvScratch[i] = Message();
+			if (!_recvRecycle.empty()) {
+				_recvScratch[i] = std::move(_recvRecycle.back());
+				_recvRecycle.pop_back();
+				_recvScratch[i].resetForRecv(_recvBufSize, 4);
+			} else {
+				_recvScratch[i] = Message::createRecvBuffer(_recvBufSize, 4);
+			}
 		}
 
 		_recvDirty = static_cast<size_t>(ret) < kBatchSize ? static_cast<size_t>(ret) + 1 : kBatchSize;
@@ -778,4 +871,18 @@ void DarlingServer::MessageQueue::setMessageArrivalNotificationCallback(std::fun
 bool DarlingServer::MessageQueue::empty() const {
 	std::unique_lock lock(_lock);
 	return _messages.empty();
+};
+
+void DarlingServer::MessageQueue::recycleMessages(std::vector<Message>& batch) {
+	static constexpr size_t kRecycleCap = 64;
+	std::scoped_lock lock(_lock);
+	for (auto& msg : batch) {
+		if (_recvRecycle.size() >= kRecycleCap) {
+			break;
+		}
+		if (msg.data().capacity() >= _recvBufSize) {
+			_recvRecycle.push_back(std::move(msg));
+		}
+	}
+	batch.clear();
 };

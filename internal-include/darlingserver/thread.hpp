@@ -66,6 +66,7 @@ namespace DarlingServer {
 
 	class Process;
 	class Call;
+	struct InlineMachMsgState;
 
 	class Thread: public std::enable_shared_from_this<Thread>, public Loggable {
 		friend class Process;
@@ -294,6 +295,8 @@ namespace DarlingServer {
 		uint32_t* bsdReturnValuePointer();
 
 		void pushCallReply(std::shared_ptr<Call> expectedCall, Message&& reply);
+		void pushCallReplyRaw(std::shared_ptr<Call> expectedCall, const Address& address, const void* data, size_t size);
+		InlineMachMsgState* activeInlineMachState() const noexcept;
 
 		RunState getRunState() const;
 

@@ -66,9 +66,13 @@ namespace DarlingServer {
 		std::vector<uint8_t> _buffer;
 		alignas(struct cmsghdr) uint8_t _inlineControl[64];
 		bool _controlInline = false;
+		bool _isRecvUnfilled = false;
 		struct cmsghdr* _controlHeader = nullptr;
 		Address _socketAddress;
 		std::function<void()> _sendNotificationCallback = nullptr;
+
+		struct RecvInitTag {};
+		Message(RecvInitTag, size_t bufferSpace, size_t descriptorSpace);
 
 		void _initWithOther(Message&&);
 		void _cleanupSelf();
@@ -96,6 +100,10 @@ namespace DarlingServer {
 		 */
 		Message(size_t bufferSpace = 256, size_t descriptorSpace = 4, std::function<void()> sendNotificationCallback = nullptr);
 		~Message();
+
+		static Message createRecvBuffer(size_t bufferSpace, size_t descriptorSpace = 4);
+		void resetForRecv(size_t bufferSpace, size_t descriptorSpace = 4);
+		void markRecvFilled() noexcept { _isRecvUnfilled = false; };
 
 		Message(Message&&);
 		Message& operator=(Message&&);
@@ -178,11 +186,15 @@ namespace DarlingServer {
 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
 		std::vector<Message> _recvScratch;
 		std::vector<struct mmsghdr> _recvMmsgs;
+		std::vector<Message> _recvRecycle;
+		size_t _recvBufSize = 256;
 		size_t _recvDirty = 0;
 		std::atomic<bool> _hasQueued{false};
 
 	public:
 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
+		void setRecvBufferSize(size_t bufferSize) noexcept { _recvBufSize = bufferSize; };
+		void recycleMessages(std::vector<Message>& batch);
 
 		void push(Message&& message);
 		std::optional<Message> pop();

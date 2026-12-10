@@ -2229,35 +2229,43 @@ mach_vm_deallocate(
  * another range within that same map (i.e. both address ranges
  * are "over there").
  */
-#define DTAPE_VM_COPY_BOUNCE_MAX (4u * 1024u * 1024u)
-static void* dtape_vm_copy_buf = NULL;
-static size_t dtape_vm_copy_cap = 0;
-static volatile int dtape_vm_copy_lock = 0;
+#define DTAPE_VM_COPY_CHUNK (256u * 1024u)
+#define DTAPE_VM_COPY_FAST_MAX (16u * 1024u * 1024u)
+#define DTAPE_VM_COPY_SLOTS 4u
 
-static void* dtape_vm_copy_acquire(size_t need) {
-	while (__atomic_test_and_set(&dtape_vm_copy_lock, __ATOMIC_ACQUIRE)) {
+struct dtape_vm_copy_slot {
+	void* buf;
+	volatile int in_use;
+};
+
+static struct dtape_vm_copy_slot dtape_vm_copy_slots[DTAPE_VM_COPY_SLOTS];
+
+static int dtape_vm_copy_acquire(void** buf_out) {
+	for (;;) {
+		for (unsigned i = 0; i < DTAPE_VM_COPY_SLOTS; ++i) {
+			if (!__atomic_test_and_set(&dtape_vm_copy_slots[i].in_use, __ATOMIC_ACQUIRE)) {
+				if (dtape_vm_copy_slots[i].buf == NULL) {
+					void* p = malloc(DTAPE_VM_COPY_CHUNK);
+					if (p == NULL) {
+						__atomic_clear(&dtape_vm_copy_slots[i].in_use, __ATOMIC_RELEASE);
+						return -1;
+					}
+					dtape_vm_copy_slots[i].buf = p;
+				}
+				*buf_out = dtape_vm_copy_slots[i].buf;
+				return (int)i;
+			}
+		}
 #if defined(__x86_64__) || defined(__i386__)
 		__builtin_ia32_pause();
 #endif
 	}
-	if (need > dtape_vm_copy_cap) {
-		size_t rounded = (need + 65535u) & ~(size_t)65535u;
-		if (rounded > DTAPE_VM_COPY_BOUNCE_MAX) {
-			rounded = DTAPE_VM_COPY_BOUNCE_MAX;
-		}
-		void* grown = realloc(dtape_vm_copy_buf, rounded);
-		if (!grown) {
-			__atomic_clear(&dtape_vm_copy_lock, __ATOMIC_RELEASE);
-			return NULL;
-		}
-		dtape_vm_copy_buf = grown;
-		dtape_vm_copy_cap = rounded;
-	}
-	return dtape_vm_copy_buf;
 }
 
-static void dtape_vm_copy_release(void) {
-	__atomic_clear(&dtape_vm_copy_lock, __ATOMIC_RELEASE);
+static void dtape_vm_copy_release(int slot) {
+	if (slot >= 0 && (unsigned)slot < DTAPE_VM_COPY_SLOTS) {
+		__atomic_clear(&dtape_vm_copy_slots[slot].in_use, __ATOMIC_RELEASE);
+	}
 }
 
 kern_return_t
@@ -2278,15 +2286,52 @@ mach_vm_copy(
 		return KERN_SUCCESS;
 	}
 
-	if (size <= DTAPE_VM_COPY_BOUNCE_MAX) {
-		void* bounce = dtape_vm_copy_acquire((size_t)size);
-		if (bounce != NULL) {
-			kr = copyinmap(map, (vm_map_offset_t)source_address, bounce, (vm_size_t)size);
-			if (KERN_SUCCESS == kr &&
-			    copyoutmap(map, bounce, (vm_map_address_t)dest_address, (vm_size_t)size) != KERN_SUCCESS) {
-				kr = KERN_INVALID_ADDRESS;
+	if (size <= DTAPE_VM_COPY_FAST_MAX) {
+		if (dest_address == source_address) {
+			return KERN_SUCCESS;
+		}
+		void* bounce = NULL;
+		int slot = dtape_vm_copy_acquire(&bounce);
+		if (slot >= 0 && bounce != NULL) {
+			const int reverse = (dest_address > source_address) &&
+				((dest_address - source_address) < size);
+			kr = KERN_SUCCESS;
+			if (!reverse) {
+				mach_vm_size_t offset = 0;
+				while (offset < size) {
+					mach_vm_size_t remaining = size - offset;
+					vm_size_t chunk = (remaining > DTAPE_VM_COPY_CHUNK)
+						? (vm_size_t)DTAPE_VM_COPY_CHUNK
+						: (vm_size_t)remaining;
+					kr = copyinmap(map, (vm_map_offset_t)(source_address + offset), bounce, chunk);
+					if (kr != KERN_SUCCESS) {
+						break;
+					}
+					if (copyoutmap(map, bounce, (vm_map_address_t)(dest_address + offset), chunk) != KERN_SUCCESS) {
+						kr = KERN_INVALID_ADDRESS;
+						break;
+					}
+					offset += chunk;
+				}
+			} else {
+				mach_vm_size_t remaining = size;
+				while (remaining > 0) {
+					vm_size_t chunk = (remaining > DTAPE_VM_COPY_CHUNK)
+						? (vm_size_t)DTAPE_VM_COPY_CHUNK
+						: (vm_size_t)remaining;
+					mach_vm_size_t offset = remaining - chunk;
+					kr = copyinmap(map, (vm_map_offset_t)(source_address + offset), bounce, chunk);
+					if (kr != KERN_SUCCESS) {
+						break;
+					}
+					if (copyoutmap(map, bounce, (vm_map_address_t)(dest_address + offset), chunk) != KERN_SUCCESS) {
+						kr = KERN_INVALID_ADDRESS;
+						break;
+					}
+					remaining = offset;
+				}
 			}
-			dtape_vm_copy_release();
+			dtape_vm_copy_release(slot);
 			return kr;
 		}
 	}

@@ -171,6 +171,10 @@ struct xsim_call_stats_t {
 	std::atomic<uint64_t> kernel_async_ns{0};
 	std::atomic<uint64_t> fiber_resume_count{0};
 	std::atomic<uint64_t> fiber_resume_ns{0};
+	std::atomic<uint64_t> inline_mach_eligible{0};
+	std::atomic<uint64_t> inline_mach_send_hits{0};
+	std::atomic<uint64_t> inline_mach_recv_hits{0};
+	std::atomic<uint64_t> inline_mach_recv_flushes{0};
 	std::atomic<uint64_t> last_dump_ns{0};
 	PidStatSlot pid_slots[XSIM_CALL_STAT_PID_SLOTS]{};
 	MigStatSlot mig_slots[XSIM_CALL_STAT_MIG_SLOTS]{};
@@ -424,6 +428,10 @@ void dumpCallStats() {
 	    << ",\n  \"other\": " << other
 	    << ",\n  \"kernel_async\": {\"count\": " << kernelAsyncCount << ", \"total_ns\": " << kernelAsyncNs << "}"
 	    << ",\n  \"fiber_resumes\": {\"count\": " << fiberResumeCount << ", \"total_ns\": " << fiberResumeNs << "}"
+	    << ",\n  \"mach_msg_inline\": {\"eligible\": " << stats.inline_mach_eligible.load(std::memory_order_relaxed)
+	    << ", \"send_hits\": " << stats.inline_mach_send_hits.load(std::memory_order_relaxed)
+	    << ", \"recv_hits\": " << stats.inline_mach_recv_hits.load(std::memory_order_relaxed)
+	    << ", \"recv_flushes\": " << stats.inline_mach_recv_flushes.load(std::memory_order_relaxed) << "}"
 	    << ",\n  \"calls\": [\n";
 	for (size_t i = 0; i < entries.size(); ++i) {
 		const auto& e = entries[i];
@@ -702,15 +710,12 @@ struct AddFileSigsJob {
 };
 
 void sendAddFileSigsReply(const DarlingServer::Address& replyAddr, int32_t code, int64_t outFileStart) {
-	DarlingServer::Message reply(sizeof(xsim_addfilesigs_reply_t), 0);
-	reply.setAddress(replyAddr);
 	xsim_addfilesigs_reply_t payload{
 		XSIM_DSERVER_CALLNUM_ADDFILESIGS,
 		code,
 		outFileStart,
 	};
-	std::memcpy(reply.data().data(), &payload, sizeof(payload));
-	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+	DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &payload, sizeof(payload));
 }
 
 auto& getAddFileSigsPool() {
@@ -827,14 +832,11 @@ static_assert(sizeof(xsim_proc_verify_id_req_t) == 32, "unexpected xsim_proc_ver
 static_assert(sizeof(xsim_proc_verify_id_reply_t) == 8, "unexpected xsim_proc_verify_id_reply_t size");
 
 void sendProcVerifyIdReply(const DarlingServer::Address& replyAddr, int32_t code) {
-	DarlingServer::Message reply(sizeof(xsim_proc_verify_id_reply_t), 0);
-	reply.setAddress(replyAddr);
 	xsim_proc_verify_id_reply_t payload{
 		XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID,
 		code,
 	};
-	std::memcpy(reply.data().data(), &payload, sizeof(payload));
-	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+	DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &payload, sizeof(payload));
 }
 
 void handleProcVerifyIdCall(DarlingServer::Message&& requestMessage) {
@@ -908,11 +910,8 @@ static_assert(sizeof(dserver_s2c_call_msync_t) == 32, "unexpected dserver_s2c_ca
 static_assert(sizeof(dserver_s2c_reply_msync_t) == 28, "unexpected dserver_s2c_reply_msync_t size");
 
 void sendVmFastReply(const DarlingServer::Address& replyAddr, uint32_t number, int32_t code) {
-	DarlingServer::Message reply(sizeof(xsim_vm_fast_reply_t), 0);
-	reply.setAddress(replyAddr);
 	xsim_vm_fast_reply_t payload{number, code};
-	std::memcpy(reply.data().data(), &payload, sizeof(payload));
-	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+	DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &payload, sizeof(payload));
 }
 
 void handleRegisterBackingFdCall(DarlingServer::Message&& requestMessage) {
@@ -1005,13 +1004,6 @@ void sendMapNamedReply(
 	int32_t effectiveMax,
 	int sendFd
 ) {
-	DarlingServer::Message reply(sizeof(xsim_map_named_reply_t), (sendFd >= 0) ? 1 : 0);
-	reply.setAddress(replyAddr);
-	int32_t fdIndex = -1;
-	if (sendFd >= 0) {
-		reply.pushDescriptor(sendFd);
-		fdIndex = 0;
-	}
 	xsim_map_named_reply_t payload{
 		XSIM_DSERVER_CALLNUM_MAP_NAMED,
 		code,
@@ -1020,9 +1012,16 @@ void sendMapNamedReply(
 		withinPage,
 		linuxProt,
 		effectiveMax,
-		fdIndex,
+		(sendFd >= 0) ? 0 : -1,
 		0,
 	};
+	if (sendFd < 0) {
+		DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &payload, sizeof(payload));
+		return;
+	}
+	DarlingServer::Message reply(sizeof(xsim_map_named_reply_t), 1);
+	reply.setAddress(replyAddr);
+	reply.pushDescriptor(sendFd);
 	std::memcpy(reply.data().data(), &payload, sizeof(payload));
 	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
 }
@@ -1164,16 +1163,13 @@ void sendMakeNamedCopyReply(
 	int32_t code,
 	uint32_t portName
 ) {
-	DarlingServer::Message reply(sizeof(xsim_make_named_copy_reply_t), 0);
-	reply.setAddress(replyAddr);
 	xsim_make_named_copy_reply_t payload{
 		XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY,
 		code,
 		portName,
 		0,
 	};
-	std::memcpy(reply.data().data(), &payload, sizeof(payload));
-	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+	DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &payload, sizeof(payload));
 }
 
 class XsimMakeNamedCopyCall final : public DarlingServer::Call {
@@ -1321,17 +1317,15 @@ void sendMainImageCommitReply(
 	uint32_t auditVersion,
 	uint32_t closed
 ) {
-	DarlingServer::Message reply(sizeof(dserver_rpc_reply_main_image_commit_t), 0);
-	reply.setAddress(replyAddr);
-	auto* replyStruct = reinterpret_cast<dserver_rpc_reply_main_image_commit_t*>(reply.data().data());
-	replyStruct->header.number = dserver_callnum_main_image_commit;
-	replyStruct->header.code = code;
-	replyStruct->body.epoch = epoch;
-	replyStruct->body.audit_pid = auditPid;
-	replyStruct->body.audit_version = auditVersion;
-	replyStruct->body.closed = closed;
-	SavedReplyCapture::recordUnowned(reply);
-	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+	dserver_rpc_reply_main_image_commit_t replyStruct{};
+	replyStruct.header.number = dserver_callnum_main_image_commit;
+	replyStruct.header.code = code;
+	replyStruct.body.epoch = epoch;
+	replyStruct.body.audit_pid = auditPid;
+	replyStruct.body.audit_version = auditVersion;
+	replyStruct.body.closed = closed;
+	SavedReplyCapture::recordUnownedRaw(replyAddr, &replyStruct, sizeof(replyStruct));
+	DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &replyStruct, sizeof(replyStruct));
 }
 
 struct CsopsStatusJob {
@@ -1351,14 +1345,29 @@ struct CsopsStatusJob {
 };
 
 void sendCsopsStatusReply(const DarlingServer::Address& replyAddr, int32_t code) {
-	DarlingServer::Message reply(sizeof(dserver_rpc_reply_csops_status_t), 0);
-	reply.setAddress(replyAddr);
-	auto* replyStruct = reinterpret_cast<dserver_rpc_reply_csops_status_t*>(reply.data().data());
-	replyStruct->header.number = dserver_callnum_csops_status;
-	replyStruct->header.code = code;
-	SavedReplyCapture::recordUnowned(reply);
-	DarlingServer::Server::sharedInstance().sendMessage(std::move(reply));
+	dserver_rpc_reply_csops_status_t replyStruct{};
+	replyStruct.header.number = dserver_callnum_csops_status;
+	replyStruct.header.code = code;
+	SavedReplyCapture::recordUnownedRaw(replyAddr, &replyStruct, sizeof(replyStruct));
+	DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &replyStruct, sizeof(replyStruct));
 }
+
+struct XsimMachInlineReqMeta {
+	uint32_t magic;
+	uint16_t send_inline_len;
+	uint16_t recv_inline_cap;
+};
+
+struct XsimMachInlineReplyHdr {
+	dserver_rpc_reply_mach_msg_overwrite_t base;
+	uint32_t magic;
+	uint16_t recv_inline_len;
+	uint16_t reserved;
+};
+
+static_assert(sizeof(dserver_rpc_call_mach_msg_overwrite_t) == 56, "unexpected call_mach_msg_overwrite size");
+static_assert(sizeof(XsimMachInlineReqMeta) == 8, "unexpected XsimMachInlineReqMeta size");
+static_assert(sizeof(XsimMachInlineReplyHdr) == 16, "unexpected XsimMachInlineReplyHdr size");
 
 auto& getCsopsStatusPool() {
 	static BoundedWorkerPool<CsopsStatusJob, void(*)(CsopsStatusJob&&), void(*)(CsopsStatusJob&)> pool(
@@ -1714,15 +1723,13 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
         uint32_t low = 0, high = 0;
         int error = xsimTranslateFilesystemErrno(
             filesystemRegistry.lookup(fd, admitted, expectedEpoch, epoch, low, high));
-        Message reply(sizeof(dserver_rpc_reply_filesystem_identity_t), 0);
-        reply.setAddress(requestMessage.address());
-        auto* replyStruct = reinterpret_cast<dserver_rpc_reply_filesystem_identity_t*>(reply.data().data());
-        replyStruct->header.number = dserver_callnum_filesystem_identity;
-        replyStruct->header.code = -error;
-        replyStruct->body.epoch = epoch;
-        replyStruct->body.low = low;
-        replyStruct->body.high = high;
-        Server::sharedInstance().sendMessage(std::move(reply));
+        dserver_rpc_reply_filesystem_identity_t replyStruct{};
+        replyStruct.header.number = dserver_callnum_filesystem_identity;
+        replyStruct.header.code = -error;
+        replyStruct.body.epoch = epoch;
+        replyStruct.body.low = low;
+        replyStruct.body.high = high;
+        Server::sharedInstance().sendRawReply(requestMessage.address(), &replyStruct, sizeof(replyStruct));
         return nullptr;
     }
 
@@ -1921,6 +1928,40 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	#undef CALL_CASE
+	if (header->number == dserver_callnum_mach_msg_overwrite &&
+	    requestMessage.data().size() >= sizeof(dserver_rpc_call_mach_msg_overwrite_t) + sizeof(XsimMachInlineReqMeta)) {
+		XsimMachInlineReqMeta meta{};
+		std::memcpy(&meta,
+		            requestMessage.data().data() + sizeof(dserver_rpc_call_mach_msg_overwrite_t),
+		            sizeof(meta));
+		if (meta.magic == InlineMachMsgState::kMagic &&
+		    meta.send_inline_len <= InlineMachMsgState::kMaxBytes &&
+		    meta.recv_inline_cap <= InlineMachMsgState::kMaxBytes &&
+		    requestMessage.data().size() == sizeof(dserver_rpc_call_mach_msg_overwrite_t) + sizeof(XsimMachInlineReqMeta) + meta.send_inline_len) {
+			const auto* callReq = reinterpret_cast<const dserver_rpc_call_mach_msg_overwrite_t*>(header);
+			auto* machCall = static_cast<Call::MachMsgOverwrite*>(result.get());
+			auto& st = machCall->mutableInlineMachState();
+			st.active = true;
+			st.recvWrittenEnd = 0;
+			if (meta.send_inline_len > 0) {
+				st.sendValid = true;
+				st.sendBase = static_cast<uintptr_t>(callReq->body.msg);
+				st.sendLen = meta.send_inline_len;
+				std::memcpy(st.sendBuf,
+				            requestMessage.data().data() + sizeof(dserver_rpc_call_mach_msg_overwrite_t) + sizeof(XsimMachInlineReqMeta),
+				            meta.send_inline_len);
+			}
+			if (meta.recv_inline_cap > 0) {
+				const uint64_t rcvPtr = (callReq->body.rcv_msg != 0) ? callReq->body.rcv_msg : callReq->body.msg;
+				if (rcvPtr != 0) {
+					st.recvActive = true;
+					st.recvBase = static_cast<uintptr_t>(rcvPtr);
+					st.recvCap = meta.recv_inline_cap;
+				}
+			}
+			Call::recordInlineMachEligible();
+		}
+	}
     result->_filesystemCaller = process;
     result->_filesystemShape = false;
 
@@ -1974,6 +2015,60 @@ bool DarlingServer::Call::isBSDTrap() const {
 void DarlingServer::Call::sendReply(Message&& reply) {
     SavedReplyCapture::recordUnowned(reply);
 	Server::sharedInstance().sendMessage(std::move(reply));
+};
+
+void DarlingServer::Call::sendReplyRaw(const Address& address, const void* data, size_t size) {
+	SavedReplyCapture::recordUnownedRaw(address, data, size);
+	Server::sharedInstance().sendRawReply(address, data, size);
+};
+
+void DarlingServer::Call::recordInlineMachEligible() {
+	auto& stats = getCallStats();
+	if (__builtin_expect(stats.enabled, 0)) {
+		stats.inline_mach_eligible.fetch_add(1, std::memory_order_relaxed);
+	}
+};
+
+void DarlingServer::Call::recordInlineMachSendHit() {
+	auto& stats = getCallStats();
+	if (__builtin_expect(stats.enabled, 0)) {
+		stats.inline_mach_send_hits.fetch_add(1, std::memory_order_relaxed);
+	}
+};
+
+void DarlingServer::Call::recordInlineMachRecvHit() {
+	auto& stats = getCallStats();
+	if (__builtin_expect(stats.enabled, 0)) {
+		stats.inline_mach_recv_hits.fetch_add(1, std::memory_order_relaxed);
+	}
+};
+
+void DarlingServer::Call::recordInlineMachRecvFlush() {
+	auto& stats = getCallStats();
+	if (__builtin_expect(stats.enabled, 0)) {
+		stats.inline_mach_recv_flushes.fetch_add(1, std::memory_order_relaxed);
+	}
+};
+
+void DarlingServer::Call::sendInlineMachReply(const std::shared_ptr<Call>& self, InlineMachMsgState& state, int resultCode) {
+	const uint16_t recvLen = state.recvActive ? state.recvWrittenEnd : 0;
+	uint8_t out[sizeof(XsimMachInlineReplyHdr) + InlineMachMsgState::kMaxBytes];
+	XsimMachInlineReplyHdr hdr{};
+	hdr.base.header.number = dserver_callnum_mach_msg_overwrite;
+	hdr.base.header.code = resultCode;
+	hdr.magic = InlineMachMsgState::kMagic;
+	hdr.recv_inline_len = recvLen;
+	hdr.reserved = 0;
+	std::memcpy(out, &hdr, sizeof(hdr));
+	if (recvLen > 0) {
+		std::memcpy(out + sizeof(hdr), state.recvBuf, recvLen);
+	}
+	const size_t totalLen = sizeof(hdr) + recvLen;
+	if (auto thread = _thread.lock()) {
+		thread->pushCallReplyRaw(self, _replyAddress, out, totalLen);
+	} else {
+		Call::sendReplyRaw(_replyAddress, out, totalLen);
+	}
 };
 
 //

@@ -37,7 +37,8 @@ namespace DarlingServer {
 		std::shared_ptr<Monitor> _monitor;
 		MessageQueue _inbox;
 		MessageQueue _outbox;
-		bool _canSend = false;
+		bool _canSend = true;
+		bool _writableArmed = false;
 		std::mutex _notificationMutex;
 		bool _canSendNotification = true;
 		bool _deferNotification = false;
@@ -55,6 +56,8 @@ namespace DarlingServer {
 
 		void _sendNotification();
 		void _sendDeferredNotification();
+		void _flushOutboxLocked();
+		void _sendMessage(Message&& msg);
 
 	public:
 		virtual ~Kqchan();
