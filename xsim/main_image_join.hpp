@@ -156,7 +156,7 @@ inline int joinHashImageAndSliceMmap(int fd, uint64_t fileSize, uint64_t sliceOf
         if (imgErr == 0) {
             sliceHashOut = imageHashOut;
         }
-    } else if (sliceSize >= 1048576ULL) {
+    } else if (sliceSize >= 262144ULL) {
         std::thread sliceWorker([&]() {
             sliceErr = hashMappedRange(
                 bytes + static_cast<size_t>(sliceOffset),
