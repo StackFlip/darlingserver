@@ -3210,8 +3210,8 @@ static std::string describeFaultNeighbours(pid_t hostPid, uint64_t address) {
 		if (dash == std::string::npos || space == std::string::npos || dash > space) {
 			continue;
 		}
-		uint64_t start = std::stoull(line.substr(0, dash), nullptr, 16);
-		uint64_t end = std::stoull(line.substr(dash + 1, space - dash - 1), nullptr, 16);
+		uint64_t start = strtoull(line.substr(0, dash).c_str(), nullptr, 16);
+		uint64_t end = strtoull(line.substr(dash + 1, space - dash - 1).c_str(), nullptr, 16);
 		if (end <= address) {
 			below = line;
 		} else if (start > address) {

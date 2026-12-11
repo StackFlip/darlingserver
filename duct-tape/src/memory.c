@@ -421,7 +421,7 @@ kern_return_t vm_deallocate(vm_map_t map, vm_offset_t start, vm_size_t size) {
 };
 
 kern_return_t vm_allocate_kernel(vm_map_t map, vm_offset_t* addr, vm_size_t size, int flags, vm_tag_t tag) {
-	mach_vm_offset_t tmp;
+	mach_vm_offset_t tmp = *addr;
 	kern_return_t status = mach_vm_allocate_kernel(map, &tmp, size, flags, tag);
 	if (status == KERN_SUCCESS) {
 		*addr = tmp;
@@ -1121,6 +1121,62 @@ kern_return_t vm_map_remove(vm_map_t map, vm_map_offset_t start, vm_map_offset_t
  dtape_named_vm_unlock(map); return result;
 };
 
+/* A user-map mach_vm_allocate honors the caller's placement request.
+ * VM_FLAGS_FIXED is the absence of VM_FLAGS_ANYWHERE and demands exactly
+ * *addr; libmalloc's large_try_realloc_in_place relies on that to grow a
+ * block in place and never re-checks the address, so answering with a
+ * different region leaves a hole behind the block and the next copy faults. */
+static kern_return_t mach_vm_allocate_user_xsim_unlocked(vm_map_t map, mach_vm_offset_t* addr, mach_vm_size_t size, int flags) {
+	const uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+	const uint64_t page_mask = page_size - 1;
+	if (size == 0) {
+		return KERN_SUCCESS;
+	}
+	if (size > UINT64_MAX - page_mask) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (flags & VM_FLAGS_ANYWHERE) {
+		uintptr_t tmp = dtape_hooks->task_allocate_pages(map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size), PROT_READ | PROT_WRITE, 0, dtape_memory_flag_none);
+		if (tmp == 0) {
+			return KERN_RESOURCE_SHORTAGE;
+		}
+		*addr = tmp;
+		return KERN_SUCCESS;
+	}
+	const uint64_t requested = *addr;
+	if (requested == 0) {
+		return KERN_INVALID_ADDRESS;
+	}
+	if (size > UINT64_MAX - requested || size + requested > UINT64_MAX - page_mask) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	const uint64_t start = requested & ~page_mask;
+	const uint64_t end = (requested + size + page_mask) & ~page_mask;
+	const bool overwrite = (flags & VM_FLAGS_OVERWRITE) != 0;
+	dtape_memory_flags_t mem_flags = dtape_memory_flag_fixed;
+	if (overwrite) {
+		/* Replacing part of a named-entry mapping cannot be done truthfully. */
+		if (dtape_hooks->task_named_has_partial_overlap && map->dtape_task &&
+		    dtape_hooks->task_named_has_partial_overlap(map->dtape_task->context, start, end)) {
+			return KERN_NOT_SUPPORTED;
+		}
+		mem_flags |= dtape_memory_flag_overwrite;
+	}
+	uintptr_t tmp = dtape_hooks->task_allocate_pages(map->dtape_task->context, (size_t)((end - start) / page_size), PROT_READ | PROT_WRITE, (uintptr_t)start, mem_flags);
+	if (tmp == 0) {
+		return KERN_NO_SPACE;
+	}
+	if (tmp != (uintptr_t)start) {
+		dtape_hooks->task_free_pages(map->dtape_task->context, tmp, (size_t)((end - start) / page_size));
+		return KERN_NO_SPACE;
+	}
+	if (overwrite && dtape_hooks->task_named_remove_covered && map->dtape_task) {
+		dtape_hooks->task_named_remove_covered(map->dtape_task->context, start, end);
+	}
+	*addr = tmp;
+	return KERN_SUCCESS;
+}
+
 static kern_return_t mach_vm_allocate_kernel_xsim_unlocked(vm_map_t map, mach_vm_offset_t* addr, mach_vm_size_t size, int flags, vm_tag_t tag) {
 	if (map == kernel_map) {
 		vm_offset_t tmp;
@@ -1129,15 +1185,8 @@ static kern_return_t mach_vm_allocate_kernel_xsim_unlocked(vm_map_t map, mach_vm
 			*addr = tmp;
 		}
 		return kr;
-	} else {
-		// mach_vm_allocate_kernel allocates with default protection
-		uintptr_t tmp = dtape_hooks->task_allocate_pages(map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size), PROT_READ | PROT_WRITE, 0, 0);
-		if (tmp == 0) {
-			return KERN_RESOURCE_SHORTAGE;
-		}
-		*addr = tmp;
-		return KERN_SUCCESS;
 	}
+	return mach_vm_allocate_user_xsim_unlocked(map, addr, size, flags);
 };
 kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach_vm_size_t size, int flags, vm_tag_t tag) {
  dtape_named_vm_lock(map);
