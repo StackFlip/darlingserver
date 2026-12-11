@@ -403,3 +403,7 @@ add_dependencies(darlingserver_duct_tape
 target_link_libraries(darlingserver_duct_tape PUBLIC
 	libsimple_darlingserver
 )
+
+if (DSERVER_OPTIMIZE)
+	target_compile_options(darlingserver_duct_tape PRIVATE -O2)
+endif()
