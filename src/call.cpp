@@ -3197,6 +3197,33 @@ static std::string describeHostMapping(pid_t hostPid, uint64_t address) {
 	return "<anon>";
 }
 
+/* Reports the mappings that touch a faulting data address: the last mapping
+ * that ends at or below it and the first that starts above it, as raw
+ * /proc/<pid>/maps lines, so a read that runs off the end of a mapping shows
+ * which mapping it was. */
+static std::string describeFaultNeighbours(pid_t hostPid, uint64_t address) {
+	std::ifstream mapsFile("/proc/" + std::to_string(hostPid) + "/maps");
+	std::string line, below = "none", above = "none";
+	while (std::getline(mapsFile, line)) {
+		size_t dash = line.find('-');
+		size_t space = line.find(' ');
+		if (dash == std::string::npos || space == std::string::npos || dash > space) {
+			continue;
+		}
+		uint64_t start = std::stoull(line.substr(0, dash), nullptr, 16);
+		uint64_t end = std::stoull(line.substr(dash + 1, space - dash - 1), nullptr, 16);
+		if (end <= address) {
+			below = line;
+		} else if (start > address) {
+			above = line;
+			break;
+		} else {
+			return "contains[" + line + "]";
+		}
+	}
+	return "below[" + below + "] above[" + above + "]";
+}
+
 static void logFatalSignalForensics(
 	const std::shared_ptr<DarlingServer::Thread>& thread,
 	int bsdSignal,
@@ -3271,6 +3298,7 @@ static void logFatalSignalForensics(
 		    << " rsi=0x" << regs[5]
 		    << " bytes=" << bytesHex.str()
 		    << " map=" << mapDesc
+		    << " fault_maps=" << describeFaultNeighbours(process->id(), static_cast<uint64_t>(signalAddress))
 		    << " bt=" << (backtrace.str().empty() ? "unavailable" : backtrace.str());
 		callLog.warning() << msg.str() << callLog.endLog;
 	} catch (...) {
