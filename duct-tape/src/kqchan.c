@@ -182,6 +182,12 @@ bool dtape_kqchan_mach_port_can_destroy_inline(dtape_kqchan_mach_port_t* kqchan)
 	if (!kqchan || !kqchan->task) {
 		return true;
 	}
+	if (kqchan->waitq != NULL || kqchan->waiter_thread != NULL) {
+		return false;
+	}
+	if (kqchan->knote.kn_mqueue != IMQ_NULL && imq_is_set(kqchan->knote.kn_mqueue)) {
+		return false;
+	}
 	return os_ref_get_count(&kqchan->task->xnu_task.ref_count) > 1;
 };
 

@@ -2186,7 +2186,7 @@ void DarlingServer::Process::releaseAllCopyArenaResources(dtape_task_t* ownerTas
 
 bool DarlingServer::Process::hasPendingReplacement() const {
 	std::shared_lock lock(_rwlock);
-	return _pendingReplacement;
+	return _pendingReplacement || _replacementInProgress || _execTransaction != 0;
 };
 
 DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {

@@ -450,7 +450,7 @@ void DarlingServer::Kqchan::MachPort::_drainInline(const std::shared_ptr<MachPor
 					op.owner->_notify();
 				}
 			};
-			if (Thread::runInlineKernelOp(nullptr, runModify)) {
+			if (Thread::runInlineKernelOp(op.thread, runModify)) {
 				continue;
 			}
 			Thread::kernelAsync([state, op = std::move(op)]() {
