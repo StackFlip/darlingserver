@@ -2500,6 +2500,8 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 
 void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
+	int bsdWaitStatus = 0;
+	bool hasWaitStatus = false;
 	{
 		std::unique_lock lock(_rwlock);
 		if (_dead) {
@@ -2514,8 +2516,7 @@ void DarlingServer::Process::notifyDead() {
 			processLog.warning() << *this << ": XSIM_SB_DYING path=" << _executablePath
 				<< " state=" << exitStat.state << " exit_code=" << exitStat.exitCode << processLog.endLog;
 		}
-		int bsdWaitStatus = 0;
-		const bool hasWaitStatus = exitStat.valid &&
+		hasWaitStatus = exitStat.valid &&
 			Xsim::linuxProcExitStatusToBsdWaitStatus(exitStat.state, exitStat.exitCode, bsdWaitStatus);
 		_dead = true;
         _productionAppleMain = false;
