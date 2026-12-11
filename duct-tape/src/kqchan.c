@@ -171,6 +171,9 @@ bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqcha
 };
 
 bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan) {
+	if (!kqchan || kqchan->knote.kn_mqueue == IMQ_NULL) {
+		return false;
+	}
 	if (imq_is_set(kqchan->knote.kn_mqueue)) {
 		return ipc_mqueue_set_peek(kqchan->knote.kn_mqueue);
 	} else {
@@ -263,8 +266,8 @@ static void kqchan_waitq_waiter_entry(void* context, wait_result_t wait_result) 
 
 		dtape_log_debug("kqchan waitq waiter thread unblocked with wait result: %d", wait_result);
 
-		if (wait_result == THREAD_INTERRUPTED) {
-			// a wakeup with "THREAD_INTERRUPTED" indicates we should die
+		if (wait_result == THREAD_INTERRUPTED || kqchan->waitq == NULL || kqchan->knote.kn_mqueue == IMQ_NULL) {
+			// a wakeup with "THREAD_INTERRUPTED" (or teardown after an earlier wake) indicates we should die
 			break;
 		} else {
 			if (filt_machportpeek(&kqchan->knote) & FILTER_ACTIVE) {
@@ -273,7 +276,7 @@ static void kqchan_waitq_waiter_entry(void* context, wait_result_t wait_result) 
 				}
 			}
 			// wait until it's read
-			if (!dtape_semaphore_down_simple(kqchan->waiter_read_semaphore)) {
+			if (kqchan->waitq == NULL || !dtape_semaphore_down_simple(kqchan->waiter_read_semaphore)) {
 				// we got interrupted
 				break;
 			}
