@@ -2,6 +2,7 @@
 #include <darlingserver/server.hpp>
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/thread.hpp>
+#include <darlingserver/exit_status.hpp>
 #include <darlingserver/logging.hpp>
 
 #include <sys/socket.h>
@@ -686,6 +687,10 @@ int DarlingServer::Kqchan::Process::setup() {
 
 	auto targetProcess = *maybeTargetProcess;
 
+	if ((_flags & NOTE_REAP) != 0) {
+		throw std::system_error(ENOTSUP, std::generic_category());
+	}
+
 	// Signal subscriptions are in-process only. The low byte is the signal
 	// number in this internal channel mode, not EVFILT_PROC tracking flags.
 	if (_flags & NOTE_SIGNAL) {
@@ -755,14 +760,15 @@ void DarlingServer::Kqchan::Process::_modify(uint32_t flags) {
 	std::unique_lock lock(_mutex);
 
 	const bool invalidSignalChange = ((flags | _flags) & NOTE_SIGNAL) && flags != _flags;
-	if (!invalidSignalChange) _flags = flags;
+	const bool unsupportedFlags = (flags & NOTE_REAP) != 0;
+	if (!invalidSignalChange && !unsupportedFlags) _flags = flags;
 
 	Message msg(sizeof(dserver_kqchan_reply_proc_modify_t), 0, _checkForEventsAsyncFactory());
 
 	auto reply = reinterpret_cast<dserver_kqchan_reply_proc_modify_t*>(msg.data().data());
 
 	reply->header.number = dserver_kqchan_msgnum_proc_modify;
-	reply->header.code = invalidSignalChange ? -EINVAL : 0;
+	reply->header.code = invalidSignalChange ? -EINVAL : (unsupportedFlags ? -ENOTSUP : 0);
 
 	kqchanProcLog.debug() << *this << ": Sending modification reply/acknowledgement" << kqchanProcLog.endLog;
 
@@ -823,8 +829,7 @@ void DarlingServer::Kqchan::Process::_read() {
 			// when dying (and the fewer active locks we hold concurrently, the better)
 			lock.unlock();
 
-			reply->data = event.data;
-			reply->fflags = event.events & savedFlags;
+			Xsim::maskProcReadExitReply(event.events, savedFlags, event.data, reply->fflags, reply->data);
 
 			if (reply->fflags == 0) {
 				// if this event contains no events that the user is interested in, drop it
