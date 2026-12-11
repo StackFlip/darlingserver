@@ -3165,6 +3165,38 @@ void DarlingServer::Call::ForkWaitForChild::processCall() {
 	_sendReply(code);
 };
 
+/* Names the host mapping that holds a guest address as "path+0xfileoffset",
+ * or "<anon>" when no file backs it. */
+static std::string describeHostMapping(pid_t hostPid, uint64_t address) {
+	std::ifstream mapsFile("/proc/" + std::to_string(hostPid) + "/maps");
+	std::string line;
+	while (std::getline(mapsFile, line)) {
+		std::istringstream iss(line);
+		std::string range, perms, offStr, dev, inode;
+		if (!(iss >> range >> perms >> offStr >> dev >> inode)) {
+			continue;
+		}
+		size_t dash = range.find('-');
+		if (dash == std::string::npos) {
+			continue;
+		}
+		uint64_t start = std::stoull(range.substr(0, dash), nullptr, 16);
+		uint64_t end = std::stoull(range.substr(dash + 1), nullptr, 16);
+		if (address < start || address >= end) {
+			continue;
+		}
+		std::string mapPath;
+		std::getline(iss >> std::ws, mapPath);
+		if (mapPath.empty()) {
+			return "<anon>";
+		}
+		std::ostringstream ms;
+		ms << mapPath << "+0x" << std::hex << (std::stoull(offStr, nullptr, 16) + (address - start));
+		return ms.str();
+	}
+	return "<anon>";
+}
+
 static void logFatalSignalForensics(
 	const std::shared_ptr<DarlingServer::Thread>& thread,
 	int bsdSignal,
@@ -3205,33 +3237,22 @@ static void logFatalSignalForensics(
 		if (insnLen == 0) {
 			bytesHex << "unreadable";
 		}
-		std::string mapDesc = "<anon>";
-		std::ifstream mapsFile("/proc/" + std::to_string(process->id()) + "/maps");
-		std::string line;
-		while (std::getline(mapsFile, line)) {
-			std::istringstream iss(line);
-			std::string range, perms, offStr, dev, inode;
-			if (!(iss >> range >> perms >> offStr >> dev >> inode)) {
-				continue;
+		std::string mapDesc = describeHostMapping(process->id(), rip);
+		/* Walk the System V frame-pointer chain: each frame is {saved rbp,
+		 * return address}. Bounded, and stops at the first unreadable frame,
+		 * so the walk never invents a caller. */
+		std::ostringstream backtrace;
+		uint64_t frame = regs[6];
+		for (unsigned depth = 0; depth < 8 && frame >= 4096 && (frame & 7) == 0; ++depth) {
+			uint64_t pair[2] = {};
+			if (!process->readMemory(frame, pair, sizeof(pair)) || pair[1] < 4096) {
+				break;
 			}
-			size_t dash = range.find('-');
-			if (dash == std::string::npos) {
-				continue;
+			backtrace << (depth ? "," : "") << describeHostMapping(process->id(), pair[1]);
+			if (pair[0] <= frame) {
+				break;
 			}
-			uint64_t start = std::stoull(range.substr(0, dash), nullptr, 16);
-			uint64_t end = std::stoull(range.substr(dash + 1), nullptr, 16);
-			if (rip < start || rip >= end) {
-				continue;
-			}
-			uint64_t fileOff = std::stoull(offStr, nullptr, 16);
-			std::string mapPath;
-			std::getline(iss >> std::ws, mapPath);
-			if (!mapPath.empty()) {
-				std::ostringstream ms;
-				ms << mapPath << "+0x" << std::hex << (fileOff + (rip - start));
-				mapDesc = ms.str();
-			}
-			break;
+			frame = pair[0];
 		}
 		std::ostringstream msg;
 		msg << "XSIM_FATAL_SIGNAL pid=" << process->id() << "(" << process->nsid() << ")"
@@ -3244,10 +3265,13 @@ static void logFatalSignalForensics(
 		    << " rsp=0x" << regs[7]
 		    << " rbp=0x" << regs[6]
 		    << " rax=0x" << regs[0]
+		    << " rcx=0x" << regs[2]
+		    << " rdx=0x" << regs[3]
 		    << " rdi=0x" << regs[4]
 		    << " rsi=0x" << regs[5]
 		    << " bytes=" << bytesHex.str()
-		    << " map=" << mapDesc;
+		    << " map=" << mapDesc
+		    << " bt=" << (backtrace.str().empty() ? "unavailable" : backtrace.str());
 		callLog.warning() << msg.str() << callLog.endLog;
 	} catch (...) {
 	}
