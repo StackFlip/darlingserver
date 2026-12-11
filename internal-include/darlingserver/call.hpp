@@ -72,6 +72,7 @@ namespace DarlingServer {
         bool _descriptorShapeValid = false;
         bool _requestShapeValid = false;
         uint32_t _semaphoreWaitName = 0;
+        bool _nonExecCheckout = false;
 		Address _replyAddress;
 		dserver_rpc_callhdr_t _header;
         const std::chrono::steady_clock::time_point _diagnosticCreated = std::chrono::steady_clock::now();
@@ -112,6 +113,7 @@ namespace DarlingServer {
 		virtual bool isXNUTrap() const;
 		virtual bool isBSDTrap() const;
 		uint32_t semaphoreWaitName() const noexcept { return _semaphoreWaitName; }
+		bool isNonExecCheckout() const noexcept { return _nonExecCheckout; }
 
 		DSERVER_CLASS_DECLS;
 	};

@@ -39,6 +39,8 @@ static kern_return_t dtape_named_create(memory_object_size_t requested,
     entry->size = extent;
     entry->ref_count = 1;
     entry->dtape_backing_fd = fd;
+    entry->dtape_ro_fd = -1;
+    entry->dtape_owns_backing_fd = 1;
     /* No public control operation reports this state until it has a backend. */
     entry->dtape_purgable_state = (permission & MAP_MEM_PURGABLE) ?
         VM_PURGABLE_NONVOLATILE : VM_PURGABLE_DENY;

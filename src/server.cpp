@@ -738,7 +738,7 @@ void DarlingServer::Server::start() {
 
 	std::vector<Message> inboxBatch;
 	inboxBatch.reserve(64);
-	std::vector<std::shared_ptr<Thread>> workBatch;
+	std::vector<ServerWorkItem> workBatch;
 	workBatch.reserve(64);
 
 	while (true) {
@@ -749,7 +749,7 @@ void DarlingServer::Server::start() {
 			for (auto& msg : inboxBatch) {
 				auto call = DarlingServer::Call::callFromMessage(std::move(msg));
 				if (call) {
-					workBatch.push_back(call->thread());
+					workBatch.push_back(ServerWorkItem{call->thread(), {}});
 				}
 			}
 			_inbox.recycleMessages(inboxBatch);
@@ -915,12 +915,22 @@ std::string DarlingServer::Server::prefix() const {
 	return _prefix;
 };
 
-void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
-	thread->doWork();
+void DarlingServer::Server::_worker(ServerWorkItem item) {
+	if (item.inlineTask) {
+		item.inlineTask();
+		return;
+	}
+	if (item.thread) {
+		item.thread->doWork();
+	}
 };
 
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
-	_workQueue.push(thread);
+	_workQueue.push(ServerWorkItem{std::move(thread), {}});
+};
+
+void DarlingServer::Server::scheduleInlineKernelTask(std::function<void()> task) {
+	_workQueue.push(ServerWorkItem{{}, std::move(task)});
 };
 
 void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {

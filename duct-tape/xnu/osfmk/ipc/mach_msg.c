@@ -287,6 +287,100 @@ typedef struct{
 	mach_msg_id_t         msgh_id;
 } mach_msg_user_header_t;
 
+static bool
+dtape_mach_msg_body_is_port_only(const void* buf, uint16_t len)
+{
+	if (!buf || len < sizeof(mach_msg_user_header_t) + sizeof(mach_msg_body_t)) {
+		return false;
+	}
+	const uint8_t* bytes = (const uint8_t*)buf;
+	mach_msg_size_t dcount = 0;
+	memcpy(&dcount, bytes + sizeof(mach_msg_user_header_t), sizeof(dcount));
+	if (dcount > 32U) {
+		return false;
+	}
+	size_t off = sizeof(mach_msg_user_header_t) + sizeof(mach_msg_body_t);
+	for (mach_msg_size_t i = 0; i < dcount; ++i) {
+		if (off + 12U > (size_t)len) {
+			return false;
+		}
+		uint8_t dtype = bytes[off + 11U];
+		if (dtype == MACH_MSG_PORT_DESCRIPTOR) {
+			off += 12U;
+		} else if (dtype == MACH_MSG_GUARDED_PORT_DESCRIPTOR) {
+			if (off + 16U > (size_t)len) {
+				return false;
+			}
+			off += 16U;
+		} else {
+			return false;
+		}
+	}
+	return off <= (size_t)len;
+}
+
+bool
+dtape_kmsg_is_port_only(ipc_kmsg_t kmsg)
+{
+	if (kmsg == IKM_NULL || kmsg->ikm_header == NULL) {
+		return false;
+	}
+	if (!(kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
+		return true;
+	}
+	if (kmsg->ikm_header->msgh_size < sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t)) {
+		return false;
+	}
+	const mach_msg_body_t* body = (const mach_msg_body_t*)(kmsg->ikm_header + 1);
+	mach_msg_size_t dcount = body->msgh_descriptor_count;
+	if (dcount > 64U) {
+		return false;
+	}
+	size_t needed = sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t) +
+	    (size_t)dcount * sizeof(mach_msg_descriptor_t);
+	if (needed > (size_t)kmsg->ikm_header->msgh_size) {
+		return false;
+	}
+	const mach_msg_descriptor_t* desc = (const mach_msg_descriptor_t*)(body + 1);
+	for (mach_msg_size_t i = 0; i < dcount; ++i) {
+		mach_msg_descriptor_type_t dtype = desc[i].type.type;
+		if (dtype != MACH_MSG_PORT_DESCRIPTOR &&
+		    dtype != MACH_MSG_GUARDED_PORT_DESCRIPTOR) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+dtape_mig_id_can_run_inline(mach_msg_id_t id)
+{
+	switch (id) {
+	case 200:
+	case 206:
+	case 1000:
+	case 3205:
+	case 3207:
+	case 3215:
+	case 3218:
+	case 3228:
+	case 3409:
+	case 3410:
+	case 3418:
+	case 3419:
+	case 3603:
+	case 716205:
+	case 716206:
+	case 716208:
+	case 716209:
+	case 716212:
+	case 716213:
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool
 dtape_mach_msg_can_run_inline(
 	dtape_task_t* task,
@@ -297,7 +391,6 @@ dtape_mach_msg_can_run_inline(
 	const void* send_inline_buf,
 	uint16_t send_inline_len)
 {
-	(void)send_size;
 	if (!task || !task->xnu_task.active || task->xnu_task.itk_space == IS_NULL) {
 		return false;
 	}
@@ -310,7 +403,10 @@ dtape_mach_msg_can_run_inline(
 		mach_msg_user_header_t hdr;
 		memcpy(&hdr, send_inline_buf, sizeof(hdr));
 		if (hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) {
-			return false;
+			if (send_size > (uint32_t)send_inline_len ||
+			    !dtape_mach_msg_body_is_port_only(send_inline_buf, send_inline_len)) {
+				return false;
+			}
 		}
 		if (MACH_PORT_VALID(hdr.msgh_remote_port)) {
 			uint32_t remote_disp = MACH_MSGH_BITS_REMOTE(hdr.msgh_bits);
@@ -324,7 +420,10 @@ dtape_mach_msg_can_run_inline(
 				if (entry && (entry->ie_bits & (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_SEND_ONCE | MACH_PORT_TYPE_RECEIVE))) {
 					ipc_port_t port = (ipc_port_t)entry->ie_object;
 					ip_lock(port);
-					bool blocked = ip_active(port) && (ip_kotype(port) != IKOT_NONE || (!no_block && imq_full(&port->ip_messages)));
+					bool mig_safe = dtape_mig_id_can_run_inline(hdr.msgh_id);
+					bool blocked = ip_active(port) &&
+					    ((ip_kotype(port) != IKOT_NONE && !mig_safe) ||
+					     (!no_block && imq_full(&port->ip_messages)));
 					ip_unlock(port);
 					if (blocked) {
 						is_read_unlock(space);
@@ -349,9 +448,9 @@ dtape_mach_msg_can_run_inline(
 						ipc_port_t rport = (ipc_port_t)entry->ie_object;
 						imq_lock(&rport->ip_messages);
 						ipc_kmsg_t first = ipc_kmsg_queue_first(&rport->ip_messages.imq_messages);
-						bool rcv_complex = (first != IKM_NULL) && ((first->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0);
+						bool rcv_non_inline = (first != IKM_NULL) && !dtape_kmsg_is_port_only(first);
 						imq_unlock(&rport->ip_messages);
-						if (rcv_complex) {
+						if (rcv_non_inline) {
 							is_read_unlock(space);
 							return false;
 						}

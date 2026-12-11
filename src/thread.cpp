@@ -87,7 +87,8 @@ static inline uint64_t xsimMonoNs() {
 static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 	using Number = DarlingServer::Call::Number;
 	const uint32_t raw = static_cast<uint32_t>(n);
-	if (raw == 0x5853000EU || raw == 0x5853000FU) {
+	if (raw == 0x5853000EU || raw == 0x5853000FU ||
+	    raw == 0x58530010U || raw == 0x58530011U || raw == 0x58530012U) {
 		return true;
 	}
 	switch (n) {
@@ -136,6 +137,9 @@ static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 		case Number::Watchports:
 		case Number::Fileport:
 		case Number::WorkloopSyncIpc:
+		case Number::KqchanMachPortOpen:
+		case Number::Checkin:
+		case Number::Checkout:
 		case Number::FilesystemIdentity:
 			return true;
 		default:
@@ -271,6 +275,26 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 	_tid = -1;
 
 	auto& tidRegistry = threadRegistry();
+	if (_nstid > 0 && !tidRegistry.lookupEntryByID(_nstid).has_value()) {
+		std::ifstream directStatus("/proc/" + std::to_string(process->id()) + "/task/" + std::to_string(_nstid) + "/status");
+		if (directStatus.is_open()) {
+			std::string line;
+			while (std::getline(directStatus, line)) {
+				if (line.size() >= sizeof("NSpid") - 1 && line.compare(0, sizeof("NSpid") - 1, "NSpid") == 0) {
+					auto pos = line.find_last_of('\t');
+					const char* idStr = (pos != line.npos) ? (line.c_str() + pos + 1) : "";
+					char* idEnd = nullptr;
+					long parsedNstid = std::strtol(idStr, &idEnd, 10);
+					if (idEnd != idStr && parsedNstid == _nstid) {
+						_tid = _nstid;
+					}
+					break;
+				}
+			}
+		}
+	}
+
+	if (_tid == -1)
 	for (const auto& entry: std::filesystem::directory_iterator("/proc/" + std::to_string(process->id()) + "/task")) {
 		const std::string filename = entry.path().filename().native();
 		char* nameEnd = nullptr;
@@ -380,10 +404,6 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 
 	// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
 	_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
-	_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
-	_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptExitSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
 
 	threadLog.info() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << (process ? process->id() : -1) << " and NSID " << (process ? process->nsid() : -1);
 };
@@ -740,7 +760,9 @@ void DarlingServer::Thread::doWork() {
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
 		isInlineSafeCall(_pendingCall->number()) &&
 		(static_cast<uint32_t>(_pendingCall->number()) != 0x5853000EU ||
-		 dtape_task_named_vm_unlocked(xsimCachedDtapeTask));
+		 dtape_task_named_vm_unlocked(xsimCachedDtapeTask)) &&
+		(_pendingCall->number() != Call::Number::Checkin || (_process && !_process->hasPendingReplacement())) &&
+		(_pendingCall->number() != Call::Number::Checkout || _pendingCall->isNonExecCheckout());
 	if (!runInline && !_suspended && !_continuationCallback && !_stack.isValid() &&
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
 		_pendingCall->number() == Call::Number::SemaphoreWait) {
@@ -750,14 +772,19 @@ void DarlingServer::Thread::doWork() {
 	if (!runInline && trySemaName == 0) {
 		if (!_suspended && !_continuationCallback && !_stack.isValid() &&
 			_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
-			_pendingCall->number() == Call::Number::MachMsgOverwrite &&
-			Call::canRunMachMsgInline(_pendingCall.get(), xsimCachedDtapeTask)) {
+			((_pendingCall->number() == Call::Number::MachMsgOverwrite &&
+			  Call::canRunMachMsgInline(_pendingCall.get(), xsimCachedDtapeTask)) ||
+			 _pendingCall->number() == Call::Number::SemaphoreTimedwait)) {
 			runInlineMach = true;
 		} else if (_suspended && _continuationCallback && !_stack.isValid() &&
 			!_dead && _interrupts.empty() && !_pendingCallOverride &&
 			(!_pendingCall || (_activeCall && _pendingCall->number() != Call::Number::InterruptEnter)) &&
-			_activeCall && _activeCall->number() == Call::Number::MachMsgOverwrite &&
-			dtape_thread_mach_msg_cont_can_run_inline(_dtapeThread)) {
+			_activeCall &&
+			((_activeCall->number() == Call::Number::MachMsgOverwrite &&
+			  dtape_thread_mach_msg_cont_can_run_inline(_dtapeThread)) ||
+			 ((_activeCall->number() == Call::Number::SemaphoreWait ||
+			   _activeCall->number() == Call::Number::SemaphoreTimedwait) &&
+			  dtape_thread_sema_cont_can_run_inline(_dtapeThread)))) {
 			runInlineCont = true;
 		}
 	}
@@ -809,12 +836,27 @@ void DarlingServer::Thread::doWork() {
 		}
 		inlineCallActive = false;
 		_rwlock.lock();
+#ifdef __x86_64__
+		if (!_pendingCall && _interrupts.empty() && _pendingInterrupts.empty() && !_dead) {
+			runInlineMach = true;
+			tlsWorkIsInline = true;
+			_rwlock.unlock();
+		} else {
+			if (_pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
+				_pendingInterrupts.push(std::move(_pendingCall));
+			}
+			_pendingCall = std::move(_activeCall);
+			_activeCall = nullptr;
+			_rwlock.unlock();
+		}
+#else
 		if (_pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
 			_pendingInterrupts.push(std::move(_pendingCall));
 		}
 		_pendingCall = std::move(_activeCall);
 		_activeCall = nullptr;
 		_rwlock.unlock();
+#endif
 	}
 
 	if (runInline) {
@@ -1303,6 +1345,83 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::impersonatingThrea
 	return _impersonating;
 };
 
+bool DarlingServer::Thread::runInlineKernelOp(const std::shared_ptr<Thread>& targetThread, const std::function<void()>& op, uint32_t statCallNum) {
+	if (!op || currentThreadVar != nullptr) {
+		return false;
+	}
+
+	thread_local std::shared_ptr<Thread> inlineKernelHelper = std::make_shared<Thread>(KernelThreadConstructorTag());
+
+	if (targetThread != nullptr) {
+		std::unique_lock<std::shared_mutex> lock(targetThread->_rwlock, std::try_to_lock);
+		if (!lock.owns_lock() || targetThread->_running || targetThread->_deferralState != DeferralState::NotDeferred || targetThread->_dead) {
+			return false;
+		}
+		targetThread->_deferLocked(false, lock);
+		targetThread->_running = true;
+		const bool notifyTarget = targetThread->_runningWaiters.load(std::memory_order_seq_cst) > 0;
+		lock.unlock();
+		if (notifyTarget) {
+			targetThread->_runningCondvar.notify_all();
+		}
+		std::unique_lock hlock(inlineKernelHelper->_rwlock);
+		inlineKernelHelper->_impersonating = targetThread;
+	}
+
+	const bool statsOn = Call::callStatsEnabled();
+	const uint64_t t0 = statsOn ? xsimMonoNs() : 0;
+
+	struct InlineOpGuard {
+		std::shared_ptr<Thread>& helper;
+		const std::shared_ptr<Thread>& target;
+		bool statsOn;
+		uint64_t t0;
+		uint32_t statCallNum;
+
+		~InlineOpGuard() {
+			inlineCallActive = false;
+			dtape_thread_exiting(helper->_dtapeThread);
+			currentThreadVar = nullptr;
+			_syncDtapeCurrentCache(nullptr);
+			if (target != nullptr) {
+				{
+					std::unique_lock hlock(helper->_rwlock);
+					helper->_impersonating = nullptr;
+				}
+				bool notifyOld = false;
+				{
+					std::unique_lock lock(target->_rwlock);
+					target->_running = false;
+					target->_undeferLocked(lock);
+					notifyOld = target->_runningWaiters.load(std::memory_order_seq_cst) > 0;
+				}
+				if (notifyOld) {
+					target->_runningCondvar.notify_all();
+				}
+			}
+			if (statsOn) {
+				auto proc = target ? target->_process : nullptr;
+				Call::recordCallExecStats(
+					statCallNum,
+					xsimMonoNs() - t0,
+					true,
+					true,
+					false,
+					proc ? proc->id() : -1,
+					proc ? proc->nsid() : -1
+				);
+			}
+		}
+	} guard{inlineKernelHelper, targetThread, statsOn, t0, statCallNum};
+
+	currentThreadVar = inlineKernelHelper;
+	_syncDtapeCurrentCache(inlineKernelHelper.get());
+	dtape_thread_entering(inlineKernelHelper->_dtapeThread);
+	inlineCallActive = true;
+	op();
+	return true;
+};
+
 void DarlingServer::Thread::interruptDisable() {
 	++interruptDisableCount;
 };
@@ -1611,6 +1730,22 @@ void DarlingServer::Thread::setPendingCallOverride(bool pendingCallOverride) {
 
 static DarlingServer::Log s2cLog("s2c");
 
+void DarlingServer::Thread::_ensureS2CSemaphores() {
+	std::unique_lock lock(_rwlock);
+	if (_s2cPerformSempahore != nullptr) {
+		return;
+	}
+	auto proc = _process;
+	dtape_task_t* task = proc ? proc->_dtapeTask : nullptr;
+	if (!task) {
+		return;
+	}
+	_s2cPerformSempahore = dtape_semaphore_create(task, 1);
+	_s2cReplySempahore = dtape_semaphore_create(task, 0);
+	_s2cInterruptEnterSemaphore = dtape_semaphore_create(task, 0);
+	_s2cInterruptExitSemaphore = dtape_semaphore_create(task, 0);
+};
+
 std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize) {
 	std::optional<Message> reply = std::nullopt;
 	bool usingInterrupt = false;
@@ -1662,7 +1797,8 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 	} handoff(this);
 
 	// make sure we're the only one performing an S2C call on this thread
-	if (!dtape_semaphore_down_simple(_s2cPerformSempahore)) {
+	_ensureS2CSemaphores();
+	if (!_s2cPerformSempahore || !dtape_semaphore_down_simple(_s2cPerformSempahore)) {
 		// got interrupted while waiting
 		return std::nullopt;
 	}

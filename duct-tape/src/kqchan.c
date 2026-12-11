@@ -7,6 +7,8 @@
 #include <kern/debug.h>
 #include <stdlib.h>
 #include <ipc/ipc_mqueue.h>
+#include <ipc/ipc_kmsg.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 
 extern int filt_machportattach(struct knote *kn, struct kevent_qos_s *kev);
@@ -174,6 +176,36 @@ bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan) {
 	} else {
 		return ipc_mqueue_peek(kqchan->knote.kn_mqueue, NULL, NULL, NULL, NULL, NULL);
 	}
+};
+
+bool dtape_kqchan_mach_port_can_destroy_inline(dtape_kqchan_mach_port_t* kqchan) {
+	if (!kqchan || !kqchan->task) {
+		return true;
+	}
+	return os_ref_get_count(&kqchan->task->xnu_task.ref_count) > 1;
+};
+
+bool dtape_kqchan_mach_port_can_fill_inline(dtape_kqchan_mach_port_t* kqchan) {
+	if (!kqchan) {
+		return true;
+	}
+	if ((kqchan->knote.kn_status & KN_VANISHED) ||
+	    (kqchan->knote.kn_flags & EV_EOF) ||
+	    !(kqchan->knote.kn_sfflags & MACH_RCV_MSG)) {
+		return true;
+	}
+	ipc_mqueue_t mqueue = kqchan->knote.kn_mqueue;
+	if (!mqueue) {
+		return true;
+	}
+	if (imq_is_set(mqueue)) {
+		return !ipc_mqueue_set_peek(mqueue);
+	}
+	imq_lock(mqueue);
+	ipc_kmsg_t first = ipc_kmsg_queue_first(&mqueue->imq_messages);
+	bool ok = (first == IKM_NULL) || dtape_kmsg_is_port_only(first);
+	imq_unlock(mqueue);
+	return ok;
 };
 
 kevent_ctx_t kevent_get_context(thread_t xthread) {

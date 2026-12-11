@@ -162,6 +162,7 @@ namespace DarlingServer {
 
 		friend struct ::DTapeHooks;
 
+		void _ensureS2CSemaphores();
 		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize);
 
 		uintptr_t _mmap(uintptr_t address, size_t length, int protection, int flags, int fd, off_t offset, int& outErrno);
@@ -313,6 +314,8 @@ namespace DarlingServer {
 		 * @note Only to be used by direct XNU traps! (e.g. Mach IPC, psynch, etc.)
 		 */
 		static void syscallReturn(int resultCode);
+
+		static bool runInlineKernelOp(const std::shared_ptr<Thread>& targetThread, const std::function<void()>& op, uint32_t statCallNum = 0);
 
 		static std::shared_ptr<Thread> currentThread();
 		static dtape_thread_t* currentDtapeThread();

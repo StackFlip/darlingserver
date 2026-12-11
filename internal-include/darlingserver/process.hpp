@@ -33,6 +33,7 @@
 #include <atomic>
 #include <vector>
 #include <mutex>
+#include <utility>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -150,6 +151,23 @@ namespace DarlingServer {
 		std::atomic<bool> _backingPruneInFlight{false};
 		mutable std::mutex _namedMappingsLock;
 		std::vector<NamedMappingEntry> _namedMappings;
+		struct CopyArenaSlotKey {
+			uint64_t arenaId = 0;
+			uint32_t slotIdx = 0;
+
+			bool operator==(const CopyArenaSlotKey& other) const noexcept {
+				return arenaId == other.arenaId && slotIdx == other.slotIdx;
+			}
+		};
+		struct CopyArenaSlotKeyHash {
+			size_t operator()(const CopyArenaSlotKey& k) const noexcept {
+				uint64_t h = k.arenaId ^ (static_cast<uint64_t>(k.slotIdx) * 0x9e3779b97f4a7c15ULL);
+				return static_cast<size_t>(h ^ (h >> 32));
+			}
+		};
+		mutable std::mutex _copyArenaHoldsMutex;
+		std::unordered_map<CopyArenaSlotKey, uint32_t, CopyArenaSlotKeyHash> _heldCopyArenaSlots;
+		bool _copyArenaRetired = false;
 		std::mutex _startupCommitLock;
 		mutable std::shared_mutex _rwlock;
 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
@@ -318,6 +336,10 @@ namespace DarlingServer {
 		int namedMappingCheckProtect(uint64_t start, uint64_t size, bool setMaximum, int newProtection) const;
 		int untrackNamedMappingVerified(uint64_t address, uint64_t size);
 		void clearNamedMappings();
+		bool recordCopyArenaHold(uint64_t arenaId, uint32_t slotIdx);
+		void releaseCopyArenaHolds(const std::pair<uint64_t, uint32_t>* items, size_t count);
+		void releaseAllCopyArenaResources(dtape_task_t* ownerTask, bool retire);
+		bool hasPendingReplacement() const;
 
 		std::shared_ptr<Process> tracerProcess() const;
 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);

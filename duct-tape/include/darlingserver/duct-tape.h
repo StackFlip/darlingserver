@@ -83,12 +83,34 @@ int dtape_task_map_named_fast(
 	int* out_linux_prot,
 	int* out_effective_max,
 	int* out_fd_owned,
-	void** out_deferred_port);
+	void** out_deferred_port,
+	uint64_t* out_arena_id,
+	uint32_t* out_arena_slot);
 void dtape_finish_map_named_fast(
 	void* deferred_port);
 int dtape_task_make_named_copy_fast(
 	dtape_task_t* task,
 	int backing_fd,
+	uint64_t map_size,
+	uint64_t data_offset,
+	uint32_t protections,
+	uint32_t* out_port_name);
+int dtape_copy_arena_register(
+	dtape_task_t* owner_task,
+	int backing_fd,
+	uint64_t size,
+	uint64_t* out_arena_id,
+	int* out_status_fd);
+int dtape_copy_arena_open_ro(
+	uint64_t arena_id,
+	int* out_ro_fd,
+	uint64_t* out_size);
+void dtape_copy_arena_release_owner(dtape_task_t* owner_task);
+void dtape_copy_arena_slot_release_by_id(uint64_t arena_id, uint32_t slot_idx);
+int dtape_task_make_named_copy_arena(
+	dtape_task_t* task,
+	uint64_t arena_id,
+	uint32_t slot_idx,
 	uint64_t map_size,
 	uint64_t data_offset,
 	uint32_t protections,
@@ -162,9 +184,12 @@ void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t re
 void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan);
 bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size);
 bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
+bool dtape_kqchan_mach_port_can_destroy_inline(dtape_kqchan_mach_port_t* kqchan);
+bool dtape_kqchan_mach_port_can_fill_inline(dtape_kqchan_mach_port_t* kqchan);
 bool dtape_mach_msg_can_run_inline(dtape_task_t* task, uint32_t option, uint32_t send_size, uint32_t timeout, uint32_t rcv_name, const void* send_inline_buf, uint16_t send_inline_len);
 bool dtape_thread_is_waiting(dtape_thread_t* thread);
 bool dtape_thread_mach_msg_cont_can_run_inline(dtape_thread_t* thread);
+bool dtape_thread_sema_cont_can_run_inline(dtape_thread_t* thread);
 
 void dtape_semaphore_up(dtape_semaphore_t* semaphore);
 dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore);

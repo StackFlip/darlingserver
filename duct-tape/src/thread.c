@@ -2296,11 +2296,18 @@ bool dtape_thread_mach_msg_cont_can_run_inline(dtape_thread_t* thread) {
 			return false;
 		}
 		ipc_kmsg_t kmsg = thread->xnu_thread.ith_kmsg;
-		if (kmsg == IKM_NULL || (kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
+		if (!dtape_kmsg_is_port_only(kmsg)) {
 			return false;
 		}
 	}
 	return true;
+}
+
+bool dtape_thread_sema_cont_can_run_inline(dtape_thread_t* thread) {
+	return thread != NULL &&
+	       (__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) == 0 &&
+	       thread->xnu_thread.sth_waitsemaphore != SEMAPHORE_NULL &&
+	       thread->xnu_thread.sth_continuation != NULL;
 }
 
 // </copied>

@@ -104,13 +104,18 @@ constexpr uint32_t XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD = 0x5853000CU;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_UNTRACK_NAMED = 0x5853000DU;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_MAP_NAMED = 0x5853000EU;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY = 0x5853000FU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA = 0x58530010U;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA = 0x58530011U;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS = 0x58530012U;
+constexpr uint32_t XSIM_MAP_NAMED_FLAG_ARENA_OK = 0x10000000U;
+constexpr size_t XSIM_MAX_PIGGYBACK_RELEASES = 32U;
 constexpr uint32_t XSIM_F_ADDFILESIGS = 83U;
 constexpr uint32_t XSIM_F_ADDFILESIGS_RETURN = 97U;
 constexpr size_t XSIM_FILESIG_CACHE_MAX = 256;
 
 constexpr size_t XSIM_CALL_STAT_LOW_LIMIT = 512;
 constexpr size_t XSIM_CALL_STAT_XSIM_BASE = XSIM_CALL_STAT_LOW_LIMIT;
-constexpr size_t XSIM_CALL_STAT_XSIM_COUNT = 16;
+constexpr size_t XSIM_CALL_STAT_XSIM_COUNT = 32;
 constexpr size_t XSIM_CALL_STAT_S2C_SLOT = XSIM_CALL_STAT_XSIM_BASE + XSIM_CALL_STAT_XSIM_COUNT;
 constexpr size_t XSIM_CALL_STAT_PUSH_REPLY_SLOT = XSIM_CALL_STAT_S2C_SLOT + 1;
 constexpr size_t XSIM_CALL_STAT_OTHER_SLOT = XSIM_CALL_STAT_PUSH_REPLY_SLOT + 1;
@@ -289,6 +294,15 @@ const char* callStatName(uint32_t raw) {
 	}
 	if (raw == XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY) {
 		return "XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY";
+	}
+	if (raw == XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA) {
+		return "XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA";
+	}
+	if (raw == XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA) {
+		return "XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA";
+	}
+	if (raw == XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS) {
+		return "XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS";
 	}
 	if (raw == dserver_callnum_invalid) {
 		return "other";
@@ -991,8 +1005,29 @@ struct xsim_map_named_reply_t {
 	int32_t pad0;
 };
 
+struct xsim_copy_arena_slot_ref_t {
+	uint64_t arena_id;
+	uint32_t slot_idx;
+	uint32_t reserved;
+};
+
+struct xsim_map_named_releases_hdr_t {
+	uint32_t release_count;
+	uint32_t reserved;
+};
+
+struct xsim_map_named_arena_reply_t {
+	xsim_map_named_reply_t base;
+	uint64_t arena_id;
+	uint32_t slot_idx;
+	uint32_t arena_flags;
+};
+
+static_assert(sizeof(xsim_copy_arena_slot_ref_t) == 16, "unexpected xsim_copy_arena_slot_ref_t size");
+static_assert(sizeof(xsim_map_named_releases_hdr_t) == 8, "unexpected xsim_map_named_releases_hdr_t size");
 static_assert(sizeof(xsim_map_named_req_t) == 80, "unexpected xsim_map_named_req_t size");
 static_assert(sizeof(xsim_map_named_reply_t) == 48, "unexpected xsim_map_named_reply_t size");
+static_assert(sizeof(xsim_map_named_arena_reply_t) == 64, "unexpected xsim_map_named_arena_reply_t size");
 
 void sendMapNamedReply(
 	const DarlingServer::Address& replyAddr,
@@ -1018,6 +1053,37 @@ void sendMapNamedReply(
 	DarlingServer::Server::sharedInstance().sendRawReplyWithFd(replyAddr, &payload, sizeof(payload), sendFd);
 }
 
+void sendMapNamedArenaReply(
+	const DarlingServer::Address& replyAddr,
+	int32_t code,
+	uint64_t fileOffset,
+	uint64_t mapSize,
+	uint64_t withinPage,
+	int32_t linuxProt,
+	int32_t effectiveMax,
+	int sendFd,
+	uint64_t arenaId,
+	uint32_t slotIdx
+) {
+	xsim_map_named_arena_reply_t payload{
+		{
+			XSIM_DSERVER_CALLNUM_MAP_NAMED,
+			code,
+			fileOffset,
+			mapSize,
+			withinPage,
+			linuxProt,
+			effectiveMax,
+			(sendFd >= 0) ? 0 : -1,
+			0,
+		},
+		arenaId,
+		slotIdx,
+		0,
+	};
+	DarlingServer::Server::sharedInstance().sendRawReplyWithFd(replyAddr, &payload, sizeof(payload), sendFd);
+}
+
 class XsimMapNamedCall final : public DarlingServer::Call {
 public:
 	XsimMapNamedCall(
@@ -1025,17 +1091,22 @@ public:
 		DarlingServer::Address replyAddr,
 		dserver_rpc_callhdr_t* callHeader,
 		std::shared_ptr<DarlingServer::Process> process,
-		xsim_map_named_req_t req
+		xsim_map_named_req_t req,
+		std::vector<std::pair<uint64_t, uint32_t>> releases
 	)
 		: Call(std::move(thread), replyAddr, callHeader)
 		, _process(std::move(process))
-		, _req(req) {}
+		, _req(req)
+		, _releases(std::move(releases)) {}
 
 	Number number() const override {
 		return static_cast<Number>(XSIM_DSERVER_CALLNUM_MAP_NAMED);
 	}
 
 	void processCall() override {
+		if (!_releases.empty()) {
+			_process->releaseCopyArenaHolds(_releases.data(), _releases.size());
+		}
 		int32_t code = 46; /* KERN_NOT_SUPPORTED */
 		int sendFd = -1;
 		int fdOwned = 0;
@@ -1045,6 +1116,9 @@ public:
 		uint64_t withinPage = 0;
 		int linuxProt = 0;
 		int effectiveMax = 0;
+		uint64_t arenaId = 0;
+		uint32_t arenaSlot = 0;
+		const bool arenaOk = (_req.flags & XSIM_MAP_NAMED_FLAG_ARENA_OK) != 0;
 		dtape_task_t* task = _process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
 		if (task) {
 			code = dtape_task_map_named_fast(
@@ -1067,8 +1141,18 @@ public:
 				&linuxProt,
 				&effectiveMax,
 				&fdOwned,
-				&deferredPort);
+				&deferredPort,
+				&arenaId,
+				&arenaSlot);
 			dtape_task_release(task);
+		}
+		if (code == 0 && arenaId != 0) {
+			if (!_process->recordCopyArenaHold(arenaId, arenaSlot)) {
+				dtape_copy_arena_slot_release_by_id(arenaId, arenaSlot);
+				arenaId = 0;
+				arenaSlot = 0;
+				code = 46;
+			}
 		}
 		if (code != 0) {
 			if (fdOwned && sendFd >= 0) {
@@ -1078,35 +1162,86 @@ public:
 			sendFd = -1;
 			fdOwned = 0;
 			deferredPort = nullptr;
+			arenaId = 0;
+			arenaSlot = 0;
 		}
 		std::shared_ptr<DarlingServer::Call> selfKeepAlive;
 		if (auto th = _thread.lock()) {
 			selfKeepAlive = th->deactivateCallRaw(this);
 		}
-		sendMapNamedReply(_replyAddress, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax, sendFd);
+		if (arenaOk) {
+			sendMapNamedArenaReply(
+				_replyAddress, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax,
+				sendFd, arenaId, arenaSlot);
+		} else {
+			sendMapNamedReply(_replyAddress, code, fileOffset, mapSize, withinPage, linuxProt, effectiveMax, sendFd);
+		}
 		if (fdOwned && sendFd >= 0) {
 			::close(sendFd);
 		}
 		dtape_finish_map_named_fast(deferredPort);
 	}
 
+	std::vector<std::pair<uint64_t, uint32_t>> takeReleases() {
+		return std::move(_releases);
+	}
+
 private:
 	std::shared_ptr<DarlingServer::Process> _process;
 	xsim_map_named_req_t _req;
+	std::vector<std::pair<uint64_t, uint32_t>> _releases;
 };
 
 std::shared_ptr<DarlingServer::Call> handleMapNamedCall(DarlingServer::Message&& requestMessage) {
 	DarlingServer::Address replyAddr = requestMessage.address();
-	if (requestMessage.data().size() != sizeof(xsim_map_named_req_t) ||
+	if (requestMessage.data().size() < sizeof(xsim_map_named_req_t) ||
 	    requestMessage.descriptorCount() != 0) {
 		sendMapNamedReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0, 0, 0, 0, 0, -1);
 		return nullptr;
 	}
 	xsim_map_named_req_t req{};
 	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	const bool arenaOk = (req.flags & XSIM_MAP_NAMED_FLAG_ARENA_OK) != 0;
+	std::vector<std::pair<uint64_t, uint32_t>> releases;
+	if (requestMessage.data().size() != sizeof(xsim_map_named_req_t)) {
+		if (requestMessage.data().size() < sizeof(xsim_map_named_req_t) + sizeof(xsim_map_named_releases_hdr_t)) {
+			if (arenaOk) {
+				sendMapNamedArenaReply(replyAddr, 4, 0, 0, 0, 0, 0, -1, 0, 0);
+			} else {
+				sendMapNamedReply(replyAddr, 4, 0, 0, 0, 0, 0, -1);
+			}
+			return nullptr;
+		}
+		xsim_map_named_releases_hdr_t relHdr{};
+		std::memcpy(&relHdr, requestMessage.data().data() + sizeof(xsim_map_named_req_t), sizeof(relHdr));
+		const size_t expectedSize = sizeof(xsim_map_named_req_t) + sizeof(xsim_map_named_releases_hdr_t) +
+		                            static_cast<size_t>(relHdr.release_count) * sizeof(xsim_copy_arena_slot_ref_t);
+		if (relHdr.release_count > XSIM_MAX_PIGGYBACK_RELEASES ||
+		    requestMessage.data().size() != expectedSize) {
+			if (arenaOk) {
+				sendMapNamedArenaReply(replyAddr, 4, 0, 0, 0, 0, 0, -1, 0, 0);
+			} else {
+				sendMapNamedReply(replyAddr, 4, 0, 0, 0, 0, 0, -1);
+			}
+			return nullptr;
+		}
+		if (relHdr.release_count > 0) {
+			releases.reserve(relHdr.release_count);
+			const uint8_t* ptr = requestMessage.data().data() + sizeof(xsim_map_named_req_t) + sizeof(xsim_map_named_releases_hdr_t);
+			for (uint32_t i = 0; i < relHdr.release_count; ++i) {
+				xsim_copy_arena_slot_ref_t slotRef{};
+				std::memcpy(&slotRef, ptr + i * sizeof(xsim_copy_arena_slot_ref_t), sizeof(slotRef));
+				releases.emplace_back(slotRef.arena_id, slotRef.slot_idx);
+			}
+		}
+	}
 	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
 	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
-		sendMapNamedReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0, 0, 0, 0, 0, -1);
+		if (arenaOk) {
+			sendMapNamedArenaReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0, 0, 0, 0, 0, -1, 0, 0);
+		} else {
+			sendMapNamedReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0, 0, 0, 0, 0, -1);
+		}
 		return nullptr;
 	}
 	std::shared_ptr<DarlingServer::Process> process = *found;
@@ -1118,12 +1253,31 @@ std::shared_ptr<DarlingServer::Call> handleMapNamedCall(DarlingServer::Message&&
 	};
 	auto tFound = DarlingServer::threadRegistry().lookupEntryByNSID(req.tid);
 	if (tFound && *tFound && (*tFound)->process() == process) {
-		auto call = std::make_shared<XsimMapNamedCall>(*tFound, replyAddr, &hdr, process, req);
+		auto call = std::make_shared<XsimMapNamedCall>(*tFound, replyAddr, &hdr, process, req, std::move(releases));
 		if ((*tFound)->trySetInlineCall(call)) {
 			return call;
 		}
+		releases.clear();
+		auto fallback = std::make_shared<XsimMapNamedCall>(
+			std::shared_ptr<DarlingServer::Thread>(), replyAddr, &hdr, process, req, std::move(call->takeReleases()));
+		DarlingServer::Thread::kernelAsync([process, fallback]() {
+			const bool statsOn = DarlingServer::Call::callStatsEnabled();
+			const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
+			fallback->processCall();
+			if (statsOn) {
+				DarlingServer::Call::recordCallExecStats(
+					XSIM_DSERVER_CALLNUM_MAP_NAMED,
+					xsimCallStatNowNs() - t0,
+					/*isInline=*/false,
+					/*isKernel=*/false,
+					/*isResume=*/false,
+					process->id(),
+					process->nsid());
+			}
+		});
+		return nullptr;
 	}
-	auto fallback = std::make_shared<XsimMapNamedCall>(std::shared_ptr<DarlingServer::Thread>(), replyAddr, &hdr, process, req);
+	auto fallback = std::make_shared<XsimMapNamedCall>(std::shared_ptr<DarlingServer::Thread>(), replyAddr, &hdr, process, req, std::move(releases));
 	DarlingServer::Thread::kernelAsync([process, fallback]() {
 		const bool statsOn = DarlingServer::Call::callStatsEnabled();
 		const uint64_t t0 = statsOn ? xsimCallStatNowNs() : 0;
@@ -1153,6 +1307,13 @@ struct xsim_make_named_copy_req_t {
 	uint64_t data_offset;
 };
 
+struct xsim_make_named_copy_arena_req_t {
+	xsim_make_named_copy_req_t base;
+	uint64_t arena_id;
+	uint32_t slot_idx;
+	uint32_t reserved;
+};
+
 struct xsim_make_named_copy_reply_t {
 	uint32_t number;
 	int32_t code;
@@ -1161,6 +1322,7 @@ struct xsim_make_named_copy_reply_t {
 };
 
 static_assert(sizeof(xsim_make_named_copy_req_t) == 40, "unexpected xsim_make_named_copy_req_t size");
+static_assert(sizeof(xsim_make_named_copy_arena_req_t) == 56, "unexpected xsim_make_named_copy_arena_req_t size");
 static_assert(sizeof(xsim_make_named_copy_reply_t) == 16, "unexpected xsim_make_named_copy_reply_t size");
 
 void sendMakeNamedCopyReply(
@@ -1185,12 +1347,18 @@ public:
 		dserver_rpc_callhdr_t* callHeader,
 		std::shared_ptr<DarlingServer::Process> process,
 		xsim_make_named_copy_req_t req,
-		int fd
+		int fd,
+		bool isArena = false,
+		uint64_t arenaId = 0,
+		uint32_t slotIdx = 0
 	)
 		: Call(std::move(thread), replyAddr, callHeader)
 		, _process(std::move(process))
 		, _req(req)
-		, _fd(fd) {}
+		, _fd(fd)
+		, _isArena(isArena)
+		, _arenaId(arenaId)
+		, _slotIdx(slotIdx) {}
 
 	~XsimMakeNamedCopyCall() override {
 		if (_fd >= 0) {
@@ -1214,13 +1382,24 @@ public:
 		uint32_t portName = 0;
 		dtape_task_t* task = _process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
 		if (task) {
-			code = dtape_task_make_named_copy_fast(
-				task,
-				fd,
-				_req.map_size,
-				_req.data_offset,
-				_req.protections,
-				&portName);
+			if (_isArena) {
+				code = dtape_task_make_named_copy_arena(
+					task,
+					_arenaId,
+					_slotIdx,
+					_req.map_size,
+					_req.data_offset,
+					_req.protections,
+					&portName);
+			} else {
+				code = dtape_task_make_named_copy_fast(
+					task,
+					fd,
+					_req.map_size,
+					_req.data_offset,
+					_req.protections,
+					&portName);
+			}
 			dtape_task_release(task);
 		} else if (fd >= 0) {
 			::close(fd);
@@ -1239,29 +1418,51 @@ private:
 	std::shared_ptr<DarlingServer::Process> _process;
 	xsim_make_named_copy_req_t _req;
 	int _fd = -1;
+	bool _isArena = false;
+	uint64_t _arenaId = 0;
+	uint32_t _slotIdx = 0;
 };
 
 std::shared_ptr<DarlingServer::Call> handleMakeNamedCopyCall(DarlingServer::Message&& requestMessage) {
 	DarlingServer::Address replyAddr = requestMessage.address();
-	if (requestMessage.data().size() != sizeof(xsim_make_named_copy_req_t) ||
-	    requestMessage.descriptorCount() != 1) {
-		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
-		return nullptr;
-	}
+	const size_t msgSize = requestMessage.data().size();
+	const size_t descCount = requestMessage.descriptorCount();
+	bool isArena = false;
 	xsim_make_named_copy_req_t req{};
-	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
-	if (req.fd_index != 0) {
+	uint64_t arenaId = 0;
+	uint32_t slotIdx = 0;
+	int fd = -1;
+
+	if (msgSize == sizeof(xsim_make_named_copy_req_t) && descCount == 1) {
+		std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+		if (req.fd_index != 0) {
+			sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+			return nullptr;
+		}
+		fd = requestMessage.extractDescriptorAtIndex(0);
+		if (fd < 0) {
+			sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+			return nullptr;
+		}
+	} else if (msgSize == sizeof(xsim_make_named_copy_arena_req_t) && descCount == 0) {
+		xsim_make_named_copy_arena_req_t areq{};
+		std::memcpy(&areq, requestMessage.data().data(), sizeof(areq));
+		if (areq.base.fd_index != -1 || areq.arena_id == 0) {
+			sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
+			return nullptr;
+		}
+		isArena = true;
+		req = areq.base;
+		arenaId = areq.arena_id;
+		slotIdx = areq.slot_idx;
+	} else {
 		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
 		return nullptr;
 	}
-	int fd = requestMessage.extractDescriptorAtIndex(0);
-	if (fd < 0) {
-		sendMakeNamedCopyReply(replyAddr, 4 /* KERN_INVALID_ARGUMENT */, 0);
-		return nullptr;
-	}
+
 	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
 	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
-		::close(fd);
+		if (fd >= 0) ::close(fd);
 		sendMakeNamedCopyReply(replyAddr, 46 /* KERN_NOT_SUPPORTED */, 0);
 		return nullptr;
 	}
@@ -1279,7 +1480,10 @@ std::shared_ptr<DarlingServer::Call> handleMakeNamedCopyCall(DarlingServer::Mess
 		&hdr,
 		process,
 		req,
-		fd);
+		fd,
+		isArena,
+		arenaId,
+		slotIdx);
 	if (tFound && *tFound && (*tFound)->process() == process && (*tFound)->trySetInlineCall(call)) {
 		return call;
 	}
@@ -1298,6 +1502,372 @@ std::shared_ptr<DarlingServer::Call> handleMakeNamedCopyCall(DarlingServer::Mess
 				process->id(),
 				process->nsid());
 		}
+	});
+	return nullptr;
+}
+
+struct xsim_register_copy_arena_req_t {
+	uint32_t number;
+	int32_t pid;
+	int32_t tid;
+	uint32_t architecture;
+	int32_t fd_index;
+	uint32_t reserved;
+	uint64_t arena_bytes;
+};
+
+struct xsim_register_copy_arena_reply_t {
+	uint32_t number;
+	int32_t code;
+	int32_t status_fd_index;
+	uint32_t reserved;
+	uint64_t arena_id;
+};
+
+static_assert(sizeof(xsim_register_copy_arena_req_t) == 32, "unexpected xsim_register_copy_arena_req_t size");
+static_assert(sizeof(xsim_register_copy_arena_reply_t) == 24, "unexpected xsim_register_copy_arena_reply_t size");
+
+void sendRegisterCopyArenaReply(const DarlingServer::Address& replyAddr, int32_t code, uint64_t arenaId, int statusFd) {
+	xsim_register_copy_arena_reply_t payload{
+		XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA,
+		code,
+		(statusFd >= 0) ? 0 : -1,
+		0,
+		arenaId,
+	};
+	DarlingServer::Server::sharedInstance().sendRawReplyWithFd(replyAddr, &payload, sizeof(payload), statusFd);
+}
+
+class XsimRegisterCopyArenaCall final : public DarlingServer::Call {
+public:
+	XsimRegisterCopyArenaCall(
+		std::shared_ptr<DarlingServer::Thread> thread,
+		DarlingServer::Address replyAddr,
+		dserver_rpc_callhdr_t* callHeader,
+		std::shared_ptr<DarlingServer::Process> process,
+		xsim_register_copy_arena_req_t req,
+		int fd
+	)
+		: Call(std::move(thread), replyAddr, callHeader)
+		, _process(std::move(process))
+		, _req(req)
+		, _fd(fd) {}
+
+	~XsimRegisterCopyArenaCall() override {
+		if (_fd >= 0) {
+			::close(_fd);
+			_fd = -1;
+		}
+	}
+
+	Number number() const override {
+		return static_cast<Number>(XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA);
+	}
+
+	void clearThread() {
+		_thread.reset();
+	}
+
+	void processCall() override {
+		int fd = _fd;
+		_fd = -1;
+		int32_t code = -ESRCH;
+		uint64_t arenaId = 0;
+		int statusFd = -1;
+		dtape_task_t* task = _process->lookupTask(/*retain=*/true, /*waitForExec=*/false);
+		if (task) {
+			code = dtape_copy_arena_register(task, fd, _req.arena_bytes, &arenaId, &statusFd);
+			dtape_task_release(task);
+		} else if (fd >= 0) {
+			::close(fd);
+		}
+		if (code != 0) {
+			if (statusFd >= 0) {
+				::close(statusFd);
+				statusFd = -1;
+			}
+			arenaId = 0;
+		}
+		std::shared_ptr<DarlingServer::Call> selfKeepAlive;
+		if (auto th = _thread.lock()) {
+			selfKeepAlive = th->deactivateCallRaw(this);
+		}
+		sendRegisterCopyArenaReply(_replyAddress, code, arenaId, statusFd);
+		if (statusFd >= 0) {
+			::close(statusFd);
+		}
+	}
+
+private:
+	std::shared_ptr<DarlingServer::Process> _process;
+	xsim_register_copy_arena_req_t _req;
+	int _fd = -1;
+};
+
+std::shared_ptr<DarlingServer::Call> handleRegisterCopyArenaCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_register_copy_arena_req_t) ||
+	    requestMessage.descriptorCount() != 1) {
+		sendRegisterCopyArenaReply(replyAddr, -EINVAL, 0, -1);
+		return nullptr;
+	}
+	xsim_register_copy_arena_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	if (req.fd_index != 0) {
+		sendRegisterCopyArenaReply(replyAddr, -EINVAL, 0, -1);
+		return nullptr;
+	}
+	int fd = requestMessage.extractDescriptorAtIndex(0);
+	if (fd < 0) {
+		sendRegisterCopyArenaReply(replyAddr, -EBADF, 0, -1);
+		return nullptr;
+	}
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
+		::close(fd);
+		sendRegisterCopyArenaReply(replyAddr, -ESRCH, 0, -1);
+		return nullptr;
+	}
+	std::shared_ptr<DarlingServer::Process> process = *found;
+	dserver_rpc_callhdr_t hdr{
+		static_cast<dserver_callnum_t>(req.number),
+		req.pid,
+		req.tid,
+		static_cast<dserver_rpc_architecture_t>(req.architecture),
+	};
+	auto tFound = DarlingServer::threadRegistry().lookupEntryByNSID(req.tid);
+	auto call = std::make_shared<XsimRegisterCopyArenaCall>(
+		(tFound && *tFound && (*tFound)->process() == process) ? *tFound : nullptr,
+		replyAddr, &hdr, process, req, fd);
+	if (tFound && *tFound && (*tFound)->process() == process && (*tFound)->trySetInlineCall(call)) {
+		return call;
+	}
+	call->clearThread();
+	DarlingServer::Thread::kernelAsync([call]() {
+		call->processCall();
+	});
+	return nullptr;
+}
+
+struct xsim_open_copy_arena_req_t {
+	uint32_t number;
+	int32_t pid;
+	int32_t tid;
+	uint32_t architecture;
+	uint64_t arena_id;
+};
+
+struct xsim_open_copy_arena_reply_t {
+	uint32_t number;
+	int32_t code;
+	int32_t fd_index;
+	uint32_t reserved;
+	uint64_t arena_bytes;
+};
+
+static_assert(sizeof(xsim_open_copy_arena_req_t) == 24, "unexpected xsim_open_copy_arena_req_t size");
+static_assert(sizeof(xsim_open_copy_arena_reply_t) == 24, "unexpected xsim_open_copy_arena_reply_t size");
+
+void sendOpenCopyArenaReply(const DarlingServer::Address& replyAddr, int32_t code, int fd, uint64_t arenaBytes) {
+	xsim_open_copy_arena_reply_t payload{
+		XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA,
+		code,
+		(fd >= 0) ? 0 : -1,
+		0,
+		arenaBytes,
+	};
+	DarlingServer::Server::sharedInstance().sendRawReplyWithFd(replyAddr, &payload, sizeof(payload), fd);
+}
+
+class XsimOpenCopyArenaCall final : public DarlingServer::Call {
+public:
+	XsimOpenCopyArenaCall(
+		std::shared_ptr<DarlingServer::Thread> thread,
+		DarlingServer::Address replyAddr,
+		dserver_rpc_callhdr_t* callHeader,
+		xsim_open_copy_arena_req_t req
+	)
+		: Call(std::move(thread), replyAddr, callHeader)
+		, _req(req) {}
+
+	Number number() const override {
+		return static_cast<Number>(XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA);
+	}
+
+	void processCall() override {
+		int roFd = -1;
+		uint64_t arenaBytes = 0;
+		int32_t code = dtape_copy_arena_open_ro(_req.arena_id, &roFd, &arenaBytes);
+		if (code != 0) {
+			if (roFd >= 0) {
+				::close(roFd);
+				roFd = -1;
+			}
+			arenaBytes = 0;
+		}
+		std::shared_ptr<DarlingServer::Call> selfKeepAlive;
+		if (auto th = _thread.lock()) {
+			selfKeepAlive = th->deactivateCallRaw(this);
+		}
+		sendOpenCopyArenaReply(_replyAddress, code, roFd, arenaBytes);
+		if (roFd >= 0) {
+			::close(roFd);
+		}
+	}
+
+private:
+	xsim_open_copy_arena_req_t _req;
+};
+
+std::shared_ptr<DarlingServer::Call> handleOpenCopyArenaCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() != sizeof(xsim_open_copy_arena_req_t) ||
+	    requestMessage.descriptorCount() != 0) {
+		sendOpenCopyArenaReply(replyAddr, -EINVAL, -1, 0);
+		return nullptr;
+	}
+	xsim_open_copy_arena_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
+		sendOpenCopyArenaReply(replyAddr, -ESRCH, -1, 0);
+		return nullptr;
+	}
+	std::shared_ptr<DarlingServer::Process> process = *found;
+	dserver_rpc_callhdr_t hdr{
+		static_cast<dserver_callnum_t>(req.number),
+		req.pid,
+		req.tid,
+		static_cast<dserver_rpc_architecture_t>(req.architecture),
+	};
+	auto tFound = DarlingServer::threadRegistry().lookupEntryByNSID(req.tid);
+	if (tFound && *tFound && (*tFound)->process() == process) {
+		auto call = std::make_shared<XsimOpenCopyArenaCall>(*tFound, replyAddr, &hdr, req);
+		if ((*tFound)->trySetInlineCall(call)) {
+			return call;
+		}
+	}
+	auto fallback = std::make_shared<XsimOpenCopyArenaCall>(std::shared_ptr<DarlingServer::Thread>(), replyAddr, &hdr, req);
+	DarlingServer::Thread::kernelAsync([fallback]() {
+		fallback->processCall();
+	});
+	return nullptr;
+}
+
+struct xsim_release_copy_slots_req_t {
+	uint32_t number;
+	int32_t pid;
+	int32_t tid;
+	uint32_t architecture;
+	uint32_t count;
+	uint32_t reserved;
+};
+
+struct xsim_release_copy_slots_reply_t {
+	uint32_t number;
+	int32_t code;
+};
+
+static_assert(sizeof(xsim_release_copy_slots_req_t) == 24, "unexpected xsim_release_copy_slots_req_t size");
+static_assert(sizeof(xsim_release_copy_slots_reply_t) == 8, "unexpected xsim_release_copy_slots_reply_t size");
+
+void sendReleaseCopySlotsReply(const DarlingServer::Address& replyAddr, int32_t code) {
+	xsim_release_copy_slots_reply_t payload{
+		XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS,
+		code,
+	};
+	DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &payload, sizeof(payload));
+}
+
+class XsimReleaseCopySlotsCall final : public DarlingServer::Call {
+public:
+	XsimReleaseCopySlotsCall(
+		std::shared_ptr<DarlingServer::Thread> thread,
+		DarlingServer::Address replyAddr,
+		dserver_rpc_callhdr_t* callHeader,
+		std::shared_ptr<DarlingServer::Process> process,
+		std::vector<std::pair<uint64_t, uint32_t>> slots
+	)
+		: Call(std::move(thread), replyAddr, callHeader)
+		, _process(std::move(process))
+		, _slots(std::move(slots)) {}
+
+	Number number() const override {
+		return static_cast<Number>(XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS);
+	}
+
+	void processCall() override {
+		if (!_slots.empty()) {
+			_process->releaseCopyArenaHolds(_slots.data(), _slots.size());
+		}
+		std::shared_ptr<DarlingServer::Call> selfKeepAlive;
+		if (auto th = _thread.lock()) {
+			selfKeepAlive = th->deactivateCallRaw(this);
+		}
+		sendReleaseCopySlotsReply(_replyAddress, 0);
+	}
+
+	std::vector<std::pair<uint64_t, uint32_t>> takeSlots() {
+		return std::move(_slots);
+	}
+
+private:
+	std::shared_ptr<DarlingServer::Process> _process;
+	std::vector<std::pair<uint64_t, uint32_t>> _slots;
+};
+
+std::shared_ptr<DarlingServer::Call> handleReleaseCopySlotsCall(DarlingServer::Message&& requestMessage) {
+	DarlingServer::Address replyAddr = requestMessage.address();
+	if (requestMessage.data().size() < sizeof(xsim_release_copy_slots_req_t) ||
+	    requestMessage.descriptorCount() != 0) {
+		sendReleaseCopySlotsReply(replyAddr, -EINVAL);
+		return nullptr;
+	}
+	xsim_release_copy_slots_req_t req{};
+	std::memcpy(&req, requestMessage.data().data(), sizeof(req));
+	const size_t expectedSize = sizeof(xsim_release_copy_slots_req_t) +
+	                            static_cast<size_t>(req.count) * sizeof(xsim_copy_arena_slot_ref_t);
+	if (req.count > XSIM_MAX_PIGGYBACK_RELEASES || requestMessage.data().size() != expectedSize) {
+		sendReleaseCopySlotsReply(replyAddr, -EINVAL);
+		return nullptr;
+	}
+	auto found = DarlingServer::processRegistry().lookupEntryByID(requestMessage.pid());
+	if (!found || !(*found) || (*found)->nsid() != req.pid || (*found)->isDead()) {
+		sendReleaseCopySlotsReply(replyAddr, -ESRCH);
+		return nullptr;
+	}
+	std::shared_ptr<DarlingServer::Process> process = *found;
+	std::vector<std::pair<uint64_t, uint32_t>> slots;
+	slots.reserve(req.count);
+	const uint8_t* ptr = requestMessage.data().data() + sizeof(xsim_release_copy_slots_req_t);
+	for (uint32_t i = 0; i < req.count; ++i) {
+		xsim_copy_arena_slot_ref_t slotRef{};
+		std::memcpy(&slotRef, ptr + i * sizeof(xsim_copy_arena_slot_ref_t), sizeof(slotRef));
+		slots.emplace_back(slotRef.arena_id, slotRef.slot_idx);
+	}
+	dserver_rpc_callhdr_t hdr{
+		static_cast<dserver_callnum_t>(req.number),
+		req.pid,
+		req.tid,
+		static_cast<dserver_rpc_architecture_t>(req.architecture),
+	};
+	auto tFound = DarlingServer::threadRegistry().lookupEntryByNSID(req.tid);
+	if (tFound && *tFound && (*tFound)->process() == process) {
+		auto call = std::make_shared<XsimReleaseCopySlotsCall>(*tFound, replyAddr, &hdr, process, std::move(slots));
+		if ((*tFound)->trySetInlineCall(call)) {
+			return call;
+		}
+		auto fallback = std::make_shared<XsimReleaseCopySlotsCall>(
+			std::shared_ptr<DarlingServer::Thread>(), replyAddr, &hdr, process, std::move(call->takeSlots()));
+		DarlingServer::Thread::kernelAsync([fallback]() {
+			fallback->processCall();
+		});
+		return nullptr;
+	}
+	auto fallback = std::make_shared<XsimReleaseCopySlotsCall>(
+		std::shared_ptr<DarlingServer::Thread>(), replyAddr, &hdr, process, std::move(slots));
+	DarlingServer::Thread::kernelAsync([fallback]() {
+		fallback->processCall();
 	});
 	return nullptr;
 }
@@ -1606,6 +2176,15 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if (header->number == XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY) {
 		return handleMakeNamedCopyCall(std::move(requestMessage));
 	}
+	if (header->number == XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA) {
+		return handleRegisterCopyArenaCall(std::move(requestMessage));
+	}
+	if (header->number == XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA) {
+		return handleOpenCopyArenaCall(std::move(requestMessage));
+	}
+	if (header->number == XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS) {
+		return handleReleaseCopySlotsCall(std::move(requestMessage));
+	}
 	std::shared_ptr<Call> result = nullptr;
 	std::shared_ptr<Process> process = nullptr;
 	std::shared_ptr<Thread> thread = nullptr;
@@ -1820,6 +2399,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if (header->number == dserver_callnum_s2c) {
 		// this is an S2C reply
 
+		dtape_semaphore_t* replySema = nullptr;
 		{
 			std::unique_lock lock(thread->_rwlock);
 
@@ -1828,9 +2408,12 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			}
 
 			thread->_s2cReply = std::move(requestMessage);
+			replySema = thread->_s2cReplySempahore;
 		}
 
-		dtape_semaphore_up(thread->_s2cReplySempahore);
+		if (replySema) {
+			dtape_semaphore_up(replySema);
+		}
 
 		return nullptr;
 	} else if (header->number == dserver_callnum_push_reply) {
@@ -1977,6 +2560,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
     }
     if (header->number == dserver_callnum_semaphore_wait) {
         result->_semaphoreWaitName = reinterpret_cast<const dserver_rpc_call_semaphore_wait_t*>(header)->body.wait_name;
+    } else if (header->number == dserver_callnum_checkout) {
+        result->_nonExecCheckout = reinterpret_cast<const dserver_rpc_call_checkout_t*>(header)->body.exec_listener_pipe < 0;
     }
 	if (thread) {
 		thread->setPendingCall(result);
@@ -2950,8 +3535,13 @@ void DarlingServer::Call::S2CPerform::processCall() {
 	int code = 0;
 
 	if (auto thread = _thread.lock()) {
-		dtape_semaphore_up(thread->_s2cInterruptEnterSemaphore);
-		dtape_semaphore_down_simple(thread->_s2cInterruptExitSemaphore);
+		thread->_ensureS2CSemaphores();
+		if (thread->_s2cInterruptEnterSemaphore && thread->_s2cInterruptExitSemaphore) {
+			dtape_semaphore_up(thread->_s2cInterruptEnterSemaphore);
+			dtape_semaphore_down_simple(thread->_s2cInterruptExitSemaphore);
+		} else {
+			code = -ESRCH;
+		}
 	} else {
 		code = -ESRCH;
 	}

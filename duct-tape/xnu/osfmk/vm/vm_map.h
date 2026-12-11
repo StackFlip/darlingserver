@@ -203,11 +203,15 @@ struct vm_named_entry {
 	 * -1 for entries without a Darling backing descriptor. */
 	int                     dtape_purgable_state; /* initial state; controls unsupported */
 	int                     dtape_backing_fd;
+	int                     dtape_ro_fd;
 	uint64_t                dtape_backing_offset;   /* byte offset of this entry within that file */
 	uint32_t                dtape_backing_dev_major;
 	uint32_t                dtape_backing_dev_minor;
 	uint64_t                dtape_backing_inode;
 	uint8_t                 dtape_ro_sealed;
+	uint8_t                 dtape_owns_backing_fd;
+	void*                   dtape_copy_arena;
+	uint32_t                dtape_copy_arena_slot;
 #endif /* __DARLING__ */
 #if VM_NAMED_ENTRY_LIST
 	queue_chain_t           named_entry_list;

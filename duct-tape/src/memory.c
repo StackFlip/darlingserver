@@ -1,5 +1,6 @@
 #include <darlingserver/duct-tape/stubs.h>
 #include <darlingserver/duct-tape/memory.h>
+#include <darlingserver/duct-tape/locks.h>
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
 #include <darlingserver/duct-tape/thread.h>
@@ -626,6 +627,318 @@ static int dtape_reopen_descriptor_readonly(int fd) {
 	return open(path, DTAPE_O_RDONLY | DTAPE_O_CLOEXEC);
 };
 
+static int dtape_named_entry_cached_ro_fd(vm_named_entry_t entry) {
+	if (!entry || entry->dtape_backing_fd < 0) {
+		return -1;
+	}
+	int ro_fd = __atomic_load_n(&entry->dtape_ro_fd, __ATOMIC_ACQUIRE);
+	if (ro_fd >= 0) {
+		return ro_fd;
+	}
+	if (!(entry->protection & VM_PROT_WRITE) || entry->dtape_ro_sealed) {
+		return entry->dtape_backing_fd;
+	}
+	named_entry_lock(entry);
+	ro_fd = entry->dtape_ro_fd;
+	if (ro_fd < 0) {
+		ro_fd = dtape_reopen_descriptor_readonly(entry->dtape_backing_fd);
+		if (ro_fd >= 0) {
+			__atomic_store_n(&entry->dtape_ro_fd, ro_fd, __ATOMIC_RELEASE);
+		}
+	}
+	named_entry_unlock(entry);
+	return ro_fd;
+}
+
+#define XSIM_COPY_ARENA_SLOT_SIZE 65536u
+#define XSIM_COPY_ARENA_SLOTS 512u
+#define XSIM_COPY_ARENA_STATUS_WORDS (XSIM_COPY_ARENA_SLOTS / 64u)
+#define XSIM_COPY_ARENA_BYTES ((uint64_t)XSIM_COPY_ARENA_SLOT_SIZE * (uint64_t)XSIM_COPY_ARENA_SLOTS)
+
+typedef struct dtape_copy_arena {
+	struct dtape_copy_arena* next;
+	uint64_t arena_id;
+	int ro_fd;
+	int status_fd;
+	uint64_t* status_bits;
+	dtape_task_t* owner_task;
+	bool owner_alive;
+	uint32_t arena_refs;
+	uint32_t slot_refs[XSIM_COPY_ARENA_SLOTS];
+} dtape_copy_arena_t;
+
+static volatile int dtape_copy_arena_lock_word = 0;
+static dtape_copy_arena_t* dtape_copy_arenas_head = NULL;
+static uint64_t dtape_copy_arena_next_id = 1;
+
+static inline void dtape_copy_arena_lock(void) {
+	while (__atomic_test_and_set(&dtape_copy_arena_lock_word, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+		__builtin_ia32_pause();
+#endif
+	}
+}
+
+static inline void dtape_copy_arena_unlock(void) {
+	__atomic_clear(&dtape_copy_arena_lock_word, __ATOMIC_RELEASE);
+}
+
+static dtape_copy_arena_t* dtape_copy_arena_find_locked(uint64_t arena_id) {
+	if (arena_id == 0) {
+		return NULL;
+	}
+	for (dtape_copy_arena_t* a = dtape_copy_arenas_head; a; a = a->next) {
+		if (a->arena_id == arena_id) {
+			return a;
+		}
+	}
+	return NULL;
+}
+
+static void dtape_copy_arena_unlink_locked(dtape_copy_arena_t* target) {
+	dtape_copy_arena_t** cur = &dtape_copy_arenas_head;
+	while (*cur) {
+		if (*cur == target) {
+			*cur = target->next;
+			target->next = NULL;
+			return;
+		}
+		cur = &(*cur)->next;
+	}
+}
+
+static void dtape_copy_arena_destroy_unlocked(dtape_copy_arena_t* arena) {
+	if (!arena) {
+		return;
+	}
+	if (arena->status_bits && arena->status_bits != MAP_FAILED) {
+		munmap(arena->status_bits, 4096);
+	}
+	if (arena->status_fd >= 0) {
+		close(arena->status_fd);
+	}
+	if (arena->ro_fd >= 0) {
+		close(arena->ro_fd);
+	}
+	free(arena);
+}
+
+static void dtape_copy_arena_release_ref(dtape_copy_arena_t* arena) {
+	if (!arena) {
+		return;
+	}
+	dtape_copy_arena_t* to_free = NULL;
+	dtape_copy_arena_lock();
+	if (arena->arena_refs > 0) {
+		arena->arena_refs--;
+	}
+	if (arena->arena_refs == 0 && !arena->owner_alive) {
+		dtape_copy_arena_unlink_locked(arena);
+		to_free = arena;
+	}
+	dtape_copy_arena_unlock();
+	if (to_free) {
+		dtape_copy_arena_destroy_unlocked(to_free);
+	}
+}
+
+static void dtape_copy_arena_slot_release_ptr(dtape_copy_arena_t* arena, uint32_t slot_idx) {
+	if (!arena || slot_idx >= XSIM_COPY_ARENA_SLOTS) {
+		return;
+	}
+	dtape_copy_arena_t* to_free = NULL;
+	dtape_copy_arena_lock();
+	if (arena->slot_refs[slot_idx] > 0) {
+		arena->slot_refs[slot_idx]--;
+		if (arena->slot_refs[slot_idx] == 0 && arena->status_bits) {
+			__atomic_fetch_and(
+				&arena->status_bits[slot_idx >> 6],
+				~(1ULL << (slot_idx & 63u)),
+				__ATOMIC_RELEASE);
+		}
+		if (arena->arena_refs > 0) {
+			arena->arena_refs--;
+		}
+		if (arena->arena_refs == 0 && !arena->owner_alive) {
+			dtape_copy_arena_unlink_locked(arena);
+			to_free = arena;
+		}
+	}
+	dtape_copy_arena_unlock();
+	if (to_free) {
+		dtape_copy_arena_destroy_unlocked(to_free);
+	}
+}
+
+void dtape_copy_arena_slot_release_by_id(uint64_t arena_id, uint32_t slot_idx) {
+	if (arena_id == 0 || slot_idx >= XSIM_COPY_ARENA_SLOTS) {
+		return;
+	}
+	dtape_copy_arena_t* to_free = NULL;
+	dtape_copy_arena_lock();
+	dtape_copy_arena_t* arena = dtape_copy_arena_find_locked(arena_id);
+	if (arena && arena->slot_refs[slot_idx] > 0) {
+		arena->slot_refs[slot_idx]--;
+		if (arena->slot_refs[slot_idx] == 0 && arena->status_bits) {
+			__atomic_fetch_and(
+				&arena->status_bits[slot_idx >> 6],
+				~(1ULL << (slot_idx & 63u)),
+				__ATOMIC_RELEASE);
+		}
+		if (arena->arena_refs > 0) {
+			arena->arena_refs--;
+		}
+		if (arena->arena_refs == 0 && !arena->owner_alive) {
+			dtape_copy_arena_unlink_locked(arena);
+			to_free = arena;
+		}
+	}
+	dtape_copy_arena_unlock();
+	if (to_free) {
+		dtape_copy_arena_destroy_unlocked(to_free);
+	}
+}
+
+void dtape_copy_arena_release_owner(dtape_task_t* owner_task) {
+	if (!owner_task) {
+		return;
+	}
+	dtape_copy_arena_t* free_list = NULL;
+	dtape_copy_arena_lock();
+	dtape_copy_arena_t** cur = &dtape_copy_arenas_head;
+	while (*cur) {
+		dtape_copy_arena_t* a = *cur;
+		if (a->owner_alive && a->owner_task == owner_task) {
+			a->owner_alive = false;
+			a->owner_task = NULL;
+			if (a->arena_refs > 0) {
+				a->arena_refs--;
+			}
+			if (a->arena_refs == 0) {
+				*cur = a->next;
+				a->next = free_list;
+				free_list = a;
+				continue;
+			}
+		}
+		cur = &(*cur)->next;
+	}
+	dtape_copy_arena_unlock();
+	while (free_list) {
+		dtape_copy_arena_t* next = free_list->next;
+		free_list->next = NULL;
+		dtape_copy_arena_destroy_unlocked(free_list);
+		free_list = next;
+	}
+}
+
+int dtape_copy_arena_register(
+	dtape_task_t* owner_task,
+	int backing_fd,
+	uint64_t size,
+	uint64_t* out_arena_id,
+	int* out_status_fd)
+{
+	if (out_arena_id) *out_arena_id = 0;
+	if (out_status_fd) *out_status_fd = -1;
+	if (!owner_task || !owner_task->xnu_task.active || backing_fd < 0 ||
+	    size != XSIM_COPY_ARENA_BYTES || !out_arena_id || !out_status_fd) {
+		if (backing_fd >= 0) close(backing_fd);
+		return -22; /* -EINVAL */
+	}
+
+	int ro_fd = dtape_reopen_descriptor_readonly(backing_fd);
+	close(backing_fd);
+	if (ro_fd < 0) {
+		return -5;
+	}
+
+	int status_fd = memfd_create("xsim-copy-arena-status", MFD_CLOEXEC);
+	if (status_fd < 0) {
+		close(ro_fd);
+		return -12;
+	}
+	if (ftruncate(status_fd, 4096) != 0) {
+		close(status_fd);
+		close(ro_fd);
+		return -5;
+	}
+	void* bits_map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, status_fd, 0);
+	if (bits_map == MAP_FAILED) {
+		close(status_fd);
+		close(ro_fd);
+		return -12;
+	}
+	memset(bits_map, 0, 4096);
+	int status_ro_fd = dtape_reopen_descriptor_readonly(status_fd);
+	close(status_fd);
+	if (status_ro_fd < 0) {
+		munmap(bits_map, 4096);
+		close(ro_fd);
+		return -5;
+	}
+
+	dtape_copy_arena_t* arena = calloc(1, sizeof(*arena));
+	if (!arena) {
+		close(status_ro_fd);
+		munmap(bits_map, 4096);
+		close(ro_fd);
+		return -12;
+	}
+	arena->ro_fd = ro_fd;
+	arena->status_fd = -1;
+	arena->status_bits = (uint64_t*)bits_map;
+	arena->owner_task = owner_task;
+	arena->owner_alive = true;
+	arena->arena_refs = 1; /* owner ref */
+
+	dtape_copy_arena_release_owner(owner_task);
+
+	dtape_copy_arena_lock();
+	arena->arena_id = dtape_copy_arena_next_id++;
+	if (dtape_copy_arena_next_id == 0) {
+		dtape_copy_arena_next_id = 1;
+	}
+	arena->next = dtape_copy_arenas_head;
+	dtape_copy_arenas_head = arena;
+	*out_arena_id = arena->arena_id;
+	dtape_copy_arena_unlock();
+
+	*out_status_fd = status_ro_fd;
+	return 0;
+}
+
+int dtape_copy_arena_open_ro(
+	uint64_t arena_id,
+	int* out_ro_fd,
+	uint64_t* out_size)
+{
+	if (out_ro_fd) *out_ro_fd = -1;
+	if (out_size) *out_size = 0;
+	if (arena_id == 0 || !out_ro_fd || !out_size) {
+		return -22;
+	}
+	int borrowed_ro_fd = -1;
+	dtape_copy_arena_lock();
+	dtape_copy_arena_t* arena = dtape_copy_arena_find_locked(arena_id);
+	if (arena && arena->ro_fd >= 0) {
+		borrowed_ro_fd = arena->ro_fd;
+		arena->arena_refs++;
+	}
+	dtape_copy_arena_unlock();
+	if (!arena || borrowed_ro_fd < 0) {
+		return -2; /* -ENOENT */
+	}
+	int dup_fd = fcntl(borrowed_ro_fd, DTAPE_F_DUPFD_CLOEXEC, 0);
+	dtape_copy_arena_release_ref(arena);
+	if (dup_fd < 0) {
+		return -5;
+	}
+	*out_ro_fd = dup_fd;
+	*out_size = XSIM_COPY_ARENA_BYTES;
+	return 0;
+}
+
 /* Must be called with named_vm_lock held on map. */
 static void dtape_backing_cache_prune(vm_map_t map) {
 	if (!map || map == kernel_map || map->backing_cache_count == 0) {
@@ -1019,12 +1332,13 @@ static int dtape_linux_protection(vm_prot_t protection) {
 #include "named-create.h"
 #include "memory-entry-share.h"
 
-static kern_return_t dtape_alloc_named_entry_port(
+static kern_return_t dtape_alloc_named_entry_port_ex(
 	boolean_t make_copy,
 	uint64_t data_offset,
 	vm_prot_t protections,
 	uint64_t map_size,
 	int fd,
+	bool owns_fd,
 	uint64_t backing_offset,
 	uint32_t backing_maj,
 	uint32_t backing_min,
@@ -1033,7 +1347,7 @@ static kern_return_t dtape_alloc_named_entry_port(
 ) {
 	vm_named_entry_t entry = kalloc(sizeof(*entry));
 	if (!entry) {
-		close(fd);
+		if (owns_fd && fd >= 0) close(fd);
 		return KERN_RESOURCE_SHORTAGE;
 	}
 	memset(entry, 0, sizeof(*entry));
@@ -1050,6 +1364,8 @@ static kern_return_t dtape_alloc_named_entry_port(
 	entry->ref_count = 1;
 	entry->dtape_purgable_state = VM_PURGABLE_DENY;
 	entry->dtape_backing_fd = fd;
+	entry->dtape_ro_fd = -1;
+	entry->dtape_owns_backing_fd = (owns_fd && fd >= 0) ? 1 : 0;
 	entry->dtape_backing_offset = backing_offset;
 	entry->dtape_backing_dev_major = backing_maj;
 	entry->dtape_backing_dev_minor = backing_min;
@@ -1060,11 +1376,28 @@ static kern_return_t dtape_alloc_named_entry_port(
 	if (!IP_VALID(handle)) {
 		named_entry_lock_destroy(entry);
 		kfree(entry, sizeof(*entry));
-		close(fd);
+		if (owns_fd && fd >= 0) close(fd);
 		return KERN_RESOURCE_SHORTAGE;
 	}
 	*out_handle = handle;
 	return KERN_SUCCESS;
+}
+
+static kern_return_t dtape_alloc_named_entry_port(
+	boolean_t make_copy,
+	uint64_t data_offset,
+	vm_prot_t protections,
+	uint64_t map_size,
+	int fd,
+	uint64_t backing_offset,
+	uint32_t backing_maj,
+	uint32_t backing_min,
+	uint64_t backing_ino,
+	ipc_port_t* out_handle
+) {
+	return dtape_alloc_named_entry_port_ex(
+		make_copy, data_offset, protections, map_size, fd, true,
+		backing_offset, backing_maj, backing_min, backing_ino, out_handle);
 }
 
 static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, memory_object_size_t* size, memory_object_offset_t offset, vm_prot_t permission, ipc_port_t* object_handle, ipc_port_t parent_entry) {
@@ -1411,6 +1744,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 #define XSIM_MAP_NAMED_FLAG_FD_ONLY 0x80000000U
 #define XSIM_MAP_NAMED_FLAG_FD_ONLY_RO 0x40000000U
 #define XSIM_MAP_NAMED_FLAG_DEALLOC_PORT 0x20000000U
+#define XSIM_MAP_NAMED_FLAG_ARENA_OK 0x10000000U
 
 static inline uint64_t dtape_cached_page_size(void) {
 	static uint64_t cached = 0;
@@ -1484,6 +1818,77 @@ int dtape_task_make_named_copy_fast(
 	return KERN_SUCCESS;
 }
 
+int dtape_task_make_named_copy_arena(
+	dtape_task_t* task,
+	uint64_t arena_id,
+	uint32_t slot_idx,
+	uint64_t map_size,
+	uint64_t data_offset,
+	uint32_t protections,
+	uint32_t* out_port_name)
+{
+	if (!task || !out_port_name || arena_id == 0 || slot_idx >= XSIM_COPY_ARENA_SLOTS) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	*out_port_name = MACH_PORT_NULL;
+
+	vm_map_t target_map = task->xnu_task.map;
+	if (!task->xnu_task.active || target_map == VM_MAP_NULL || target_map == kernel_map) {
+		return KERN_INVALID_TASK;
+	}
+
+	uint64_t page_size = dtape_cached_page_size();
+	if (map_size == 0 || map_size > XSIM_COPY_ARENA_SLOT_SIZE ||
+	    (map_size & (page_size - 1)) != 0 ||
+	    data_offset >= page_size || data_offset >= map_size ||
+	    (protections & ~VM_PROT_ALL) != 0 || protections == VM_PROT_NONE ||
+	    (protections & VM_PROT_WRITE) != 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	dtape_copy_arena_lock();
+	dtape_copy_arena_t* arena = dtape_copy_arena_find_locked(arena_id);
+	if (!arena || !arena->owner_alive || arena->owner_task != task ||
+	    arena->ro_fd < 0 || arena->slot_refs[slot_idx] != 0) {
+		dtape_copy_arena_unlock();
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	int ro_fd = arena->ro_fd;
+	arena->slot_refs[slot_idx] = 1;
+	arena->arena_refs++;
+	if (arena->status_bits) {
+		__atomic_fetch_or(
+			&arena->status_bits[slot_idx >> 6],
+			(1ULL << (slot_idx & 63u)),
+			__ATOMIC_RELEASE);
+	}
+	dtape_copy_arena_unlock();
+
+	ipc_port_t handle = IPC_PORT_NULL;
+	kern_return_t alloc_kr = dtape_alloc_named_entry_port_ex(
+		TRUE, data_offset, (vm_prot_t)protections, map_size,
+		ro_fd, false, (uint64_t)slot_idx * (uint64_t)XSIM_COPY_ARENA_SLOT_SIZE,
+		0, 0, 0, &handle);
+	if (alloc_kr != KERN_SUCCESS) {
+		dtape_copy_arena_slot_release_ptr(arena, slot_idx);
+		return alloc_kr;
+	}
+	vm_named_entry_t entry = (vm_named_entry_t)ip_get_kobject(handle);
+	if (entry) {
+		entry->dtape_ro_sealed = 1;
+		entry->dtape_copy_arena = arena;
+		entry->dtape_copy_arena_slot = slot_idx;
+	}
+
+	mach_port_name_t port_name = ipc_port_copyout_send(handle, task->xnu_task.itk_space);
+	if (!MACH_PORT_VALID(port_name)) {
+		return KERN_RESOURCE_SHORTAGE;
+	}
+
+	*out_port_name = port_name;
+	return KERN_SUCCESS;
+}
+
 int dtape_task_map_named_fast(
 	dtape_task_t* task,
 	uint32_t port_name,
@@ -1504,8 +1909,12 @@ int dtape_task_map_named_fast(
 	int* out_linux_prot,
 	int* out_effective_max,
 	int* out_fd_owned,
-	void** out_deferred_port)
+	void** out_deferred_port,
+	uint64_t* out_arena_id,
+	uint32_t* out_arena_slot)
 {
+	if (out_arena_id) *out_arena_id = 0;
+	if (out_arena_slot) *out_arena_slot = 0;
 	if (!task || !out_fd || !out_file_offset || !out_map_size || !out_within_page || !out_linux_prot || !out_effective_max || !out_fd_owned || !out_deferred_port) {
 		return KERN_INVALID_ARGUMENT;
 	}
@@ -1615,6 +2024,29 @@ int dtape_task_map_named_fast(
 		}
 		int backing_fd = fd_entry->dtape_backing_fd;
 		uint64_t file_offset = fd_entry->dtape_backing_offset + page_offset;
+		dtape_copy_arena_t* copy_arena = (dtape_copy_arena_t*)fd_entry->dtape_copy_arena;
+		uint32_t copy_arena_slot = fd_entry->dtape_copy_arena_slot;
+		uint64_t copy_arena_id = 0;
+		const bool arena_ok = ((uint32_t)flags & XSIM_MAP_NAMED_FLAG_ARENA_OK) != 0 &&
+		                      out_arena_id != NULL && out_arena_slot != NULL;
+		if (arena_ok && copy_arena != NULL && copy_arena_slot < XSIM_COPY_ARENA_SLOTS) {
+			dtape_copy_arena_lock();
+			if (copy_arena->slot_refs[copy_arena_slot] > 0) {
+				copy_arena->slot_refs[copy_arena_slot]++;
+				copy_arena->arena_refs++;
+				copy_arena_id = copy_arena->arena_id;
+			}
+			dtape_copy_arena_unlock();
+		}
+		if (copy_arena_id == 0 && (fd_entry->protection & VM_PROT_WRITE) && !fd_entry->dtape_ro_sealed) {
+			int cached_ro = dtape_named_entry_cached_ro_fd(fd_entry);
+			if (cached_ro < 0) {
+				ip_unlock(candidate);
+				is_write_unlock(space);
+				return KERN_NOT_SUPPORTED;
+			}
+			backing_fd = cached_ro;
+		}
 		ip_unlock(candidate);
 
 		ipc_object_t fd_object = IO_NULL;
@@ -1650,11 +2082,23 @@ int dtape_task_map_named_fast(
 			if (ckr == KERN_SUCCESS && IP_VALID((ipc_port_t)fd_object)) {
 				ipc_port_release_send((ipc_port_t)fd_object);
 			}
+			if (copy_arena_id != 0) {
+				dtape_copy_arena_slot_release_ptr(copy_arena, copy_arena_slot);
+			}
 			return KERN_NOT_SUPPORTED;
 		}
-		*out_fd = backing_fd;
-		*out_fd_owned = 0;
-		*out_deferred_port = (ipc_port_t)fd_object;
+		if (copy_arena_id != 0) {
+			ipc_port_release_send((ipc_port_t)fd_object);
+			*out_arena_id = copy_arena_id;
+			*out_arena_slot = copy_arena_slot;
+			*out_fd = -1;
+			*out_fd_owned = 0;
+			*out_deferred_port = NULL;
+		} else {
+			*out_fd = backing_fd;
+			*out_fd_owned = 0;
+			*out_deferred_port = (ipc_port_t)fd_object;
+		}
 		*out_file_offset = file_offset;
 		*out_map_size = map_size;
 		*out_within_page = within_page;
@@ -1770,19 +2214,30 @@ int dtape_task_map_named_fast(
 	}
 	if (!(max_protection & VM_PROT_WRITE) && !entry->dtape_ro_sealed &&
 	    ((entry->protection & VM_PROT_WRITE) || (entry->is_copy && copy))) {
-		temporary = dtape_reopen_descriptor_readonly(fd);
 		if (private_fd >= 0) {
+			temporary = dtape_reopen_descriptor_readonly(private_fd);
 			close(private_fd);
 			private_fd = -1;
+			if (temporary < 0) {
+				if (tracking) free(tracking);
+				dtape_named_vm_unlock(target_map);
+				ipc_port_release_send(port);
+				return KERN_RESOURCE_SHORTAGE;
+			}
+			send_fd = temporary;
+			fd_owned = 1;
+		} else {
+			int cached_ro = dtape_named_entry_cached_ro_fd(entry);
+			if (cached_ro < 0) {
+				if (tracking) free(tracking);
+				dtape_named_vm_unlock(target_map);
+				ipc_port_release_send(port);
+				return KERN_RESOURCE_SHORTAGE;
+			}
+			send_fd = cached_ro;
+			fd_owned = 0;
+			deferred_port = port;
 		}
-		if (temporary < 0) {
-			if (tracking) free(tracking);
-			dtape_named_vm_unlock(target_map);
-			ipc_port_release_send(port);
-			return KERN_RESOURCE_SHORTAGE;
-		}
-		send_fd = temporary;
-		fd_owned = 1;
 	} else if (private_fd >= 0) {
 		send_fd = private_fd;
 		fd_owned = 1;
@@ -2583,14 +3038,28 @@ mach_destroy_memory_entry(
 		}
 
 #ifdef __DARLING__
+		dtape_copy_arena_t* copy_arena = (dtape_copy_arena_t*)named_entry->dtape_copy_arena;
+		uint32_t copy_arena_slot = named_entry->dtape_copy_arena_slot;
+		named_entry->dtape_copy_arena = NULL;
+		if (named_entry->dtape_ro_fd >= 0) {
+			close(named_entry->dtape_ro_fd);
+			named_entry->dtape_ro_fd = -1;
+		}
 		if (named_entry->dtape_backing_fd >= 0) {
-			close(named_entry->dtape_backing_fd);
+			if (named_entry->dtape_owns_backing_fd) {
+				close(named_entry->dtape_backing_fd);
+			}
 			named_entry->dtape_backing_fd = -1;
 		}
 #endif // __DARLING__
 
 		named_entry_unlock(named_entry);
 		named_entry_lock_destroy(named_entry);
+#ifdef __DARLING__
+		if (copy_arena) {
+			dtape_copy_arena_slot_release_ptr(copy_arena, copy_arena_slot);
+		}
+#endif
 
 #if VM_NAMED_ENTRY_LIST
 		lck_mtx_lock_spin(&vm_named_entry_list_lock_data);

@@ -138,6 +138,7 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
 DarlingServer::Process::~Process() {
 	clearRegisteredBackings();
 	clearNamedMappings();
+	releaseAllCopyArenaResources(nullptr, true);
 	{
 		std::lock_guard<std::mutex> fdLock(_procFdLock);
 		_mapsFd.reset();
@@ -1118,14 +1119,22 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
   }
 
 		// destroy the main thread's old S2C semaphores
-		dtape_semaphore_destroy(mainThread->_s2cPerformSempahore);
-		mainThread->_s2cPerformSempahore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cReplySempahore);
-		mainThread->_s2cReplySempahore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cInterruptEnterSemaphore);
-		mainThread->_s2cInterruptEnterSemaphore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cInterruptExitSemaphore);
-		mainThread->_s2cInterruptExitSemaphore = nullptr;
+		if (mainThread->_s2cPerformSempahore) {
+			dtape_semaphore_destroy(mainThread->_s2cPerformSempahore);
+			mainThread->_s2cPerformSempahore = nullptr;
+		}
+		if (mainThread->_s2cReplySempahore) {
+			dtape_semaphore_destroy(mainThread->_s2cReplySempahore);
+			mainThread->_s2cReplySempahore = nullptr;
+		}
+		if (mainThread->_s2cInterruptEnterSemaphore) {
+			dtape_semaphore_destroy(mainThread->_s2cInterruptEnterSemaphore);
+			mainThread->_s2cInterruptEnterSemaphore = nullptr;
+		}
+		if (mainThread->_s2cInterruptExitSemaphore) {
+			dtape_semaphore_destroy(mainThread->_s2cInterruptExitSemaphore);
+			mainThread->_s2cInterruptExitSemaphore = nullptr;
+		}
 
 		// destroy the fork-wait semaphore
 		dtape_semaphore_destroy(_dtapeForkWaitSemaphore);
@@ -1135,16 +1144,11 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 		dtape_thread_release(oldThread);
 
 		// release the old task
+		releaseAllCopyArenaResources(oldTask, false);
 		dtape_task_release(oldTask);
 
 		// create a new fork-wait semaphore for the new task
 		_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-
-		// create new S2C semaphores for the main thread
-		mainThread->_s2cPerformSempahore = dtape_semaphore_create(_dtapeTask, 1);
-		mainThread->_s2cReplySempahore = dtape_semaphore_create(_dtapeTask, 0);
-		mainThread->_s2cInterruptEnterSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-		mainThread->_s2cInterruptExitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
 	} else {
 		// fork case
 
@@ -2120,6 +2124,69 @@ int DarlingServer::Process::untrackNamedMappingVerified(uint64_t address, uint64
 void DarlingServer::Process::clearNamedMappings() {
 	std::lock_guard<std::mutex> lock(_namedMappingsLock);
 	_namedMappings.clear();
+}
+
+bool DarlingServer::Process::recordCopyArenaHold(uint64_t arenaId, uint32_t slotIdx) {
+	if (arenaId == 0) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(_copyArenaHoldsMutex);
+	if (_copyArenaRetired) {
+		return false;
+	}
+	auto& count = _heldCopyArenaSlots[CopyArenaSlotKey{arenaId, slotIdx}];
+	count++;
+	return true;
+}
+
+void DarlingServer::Process::releaseCopyArenaHolds(const std::pair<uint64_t, uint32_t>* items, size_t count) {
+	if (!items || count == 0) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint32_t>> toRelease;
+	toRelease.reserve(count);
+	{
+		std::lock_guard<std::mutex> lock(_copyArenaHoldsMutex);
+		for (size_t i = 0; i < count; ++i) {
+			CopyArenaSlotKey key{items[i].first, items[i].second};
+			auto it = _heldCopyArenaSlots.find(key);
+			if (it != _heldCopyArenaSlots.end() && it->second > 0) {
+				toRelease.push_back(items[i]);
+				if (it->second == 1) {
+					_heldCopyArenaSlots.erase(it);
+				} else {
+					it->second--;
+				}
+			}
+		}
+	}
+	for (const auto& item : toRelease) {
+		dtape_copy_arena_slot_release_by_id(item.first, item.second);
+	}
+}
+
+void DarlingServer::Process::releaseAllCopyArenaResources(dtape_task_t* ownerTask, bool retire) {
+	std::unordered_map<CopyArenaSlotKey, uint32_t, CopyArenaSlotKeyHash> dropped;
+	{
+		std::lock_guard<std::mutex> lock(_copyArenaHoldsMutex);
+		if (retire) {
+			_copyArenaRetired = true;
+		}
+		dropped.swap(_heldCopyArenaSlots);
+	}
+	for (const auto& [key, count] : dropped) {
+		for (uint32_t i = 0; i < count; ++i) {
+			dtape_copy_arena_slot_release_by_id(key.arenaId, key.slotIdx);
+		}
+	}
+	if (ownerTask) {
+		dtape_copy_arena_release_owner(ownerTask);
+	}
+}
+
+bool DarlingServer::Process::hasPendingReplacement() const {
+	std::shared_lock lock(_rwlock);
+	return _pendingReplacement;
 };
 
 DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
@@ -2495,6 +2562,7 @@ void DarlingServer::Process::notifyDead() {
 
 	clearRegisteredBackings();
 	clearNamedMappings();
+	releaseAllCopyArenaResources(nullptr, true);
 	{
 		std::lock_guard<std::mutex> fdLock(_procFdLock);
 		_mapsFd.reset();
@@ -2550,6 +2618,7 @@ void DarlingServer::Process::notifyDead() {
    }
   }
 		// IPC/task locks need a duct-taped kernel microthread context.
+		self->releaseAllCopyArenaResources(task, true);
 		dtape_task_dying(task);
 		dtape_task_release(task);
 	});

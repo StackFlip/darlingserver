@@ -73,12 +73,15 @@ namespace DarlingServer {
 
 
 	class Kqchan::MachPort: public Kqchan, public std::enable_shared_from_this<MachPort> {
+	public:
+		struct MachPortState;
+
 	private:
 		uint32_t _port;
 		uint64_t _receiveBuffer;
 		uint64_t _receiveBufferSize;
 		uint64_t _savedFilterFlags;
-		dtape_kqchan_mach_port_t* _dtapeKqchan = nullptr;
+		std::shared_ptr<MachPortState> _state;
 
 		void _modify(uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags, pid_t nstid);
 		void _read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid);
@@ -94,6 +97,10 @@ namespace DarlingServer {
 		 */
 		void _checkForEventsAsync();
 		std::function<void()> _checkForEventsAsyncFactory();
+
+		static void _scheduleDrain(const std::shared_ptr<MachPortState>& state);
+		static void _drainInline(const std::shared_ptr<MachPortState>& state);
+		static void _finishOpAndContinue(const std::shared_ptr<MachPortState>& state);
 
 	protected:
 		virtual uintptr_t _idForProcess() const;
