@@ -64,6 +64,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 		return NULL;
 	}
 
+	memset(thread, 0, sizeof(*thread));
 	libsimple_lock_init(&thread->wait_publication_lock);
 	thread->context = context;
  thread->dataless_policy = 0;
@@ -535,9 +536,16 @@ void dtape_thread_release(dtape_thread_t* thread) {
 	thread_deallocate(&thread->xnu_thread);
 };
 
-void dtape_thread_sigexc_enter(dtape_thread_t* thread) {
+void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent) {
 	thread_lock(&thread->xnu_thread);
-	dtape_thread_interrupt_wait_locked(&thread->xnu_thread);
+	// Do not overwrite a completed receive or semaphore handoff. Defer
+	// an application signal to the next interruptible wait of this call.
+	if (thread->wakeup_pending) {
+		thread->interrupt_deferred = !transparent;
+	} else {
+		thread->wait_restart = transparent && thread->xnu_thread.wait_result == THREAD_WAITING;
+		dtape_thread_interrupt_wait_locked(&thread->xnu_thread);
+	}
 	thread_unlock(&thread->xnu_thread);
 };
 
@@ -550,6 +558,9 @@ void dtape_thread_sigexc_enter2(dtape_thread_t* thread) {
 	memset(new_user_state, 0, sizeof(*new_user_state));
 
 	thread_lock(&thread->xnu_thread);
+	// the interrupted call is done; waits in the signal handler's own calls are not interrupted
+	thread->interrupt_deferred = false;
+	thread->wait_restart = false;
 	LIST_INSERT_HEAD(&thread->user_states, new_user_state, link);
 	thread_unlock(&thread->xnu_thread);
 };
@@ -654,6 +665,7 @@ wait_result_t thread_block_parameter(thread_continue_t continuation, void* param
 	}
 
 	wait_result_t wait_result = thread->xnu_thread.wait_result;
+	thread->wakeup_pending = false;
 	thread_unlock(&thread->xnu_thread);
 
 	if (continuation) {
@@ -673,6 +685,7 @@ wait_result_t thread_block(thread_continue_t continuation) {
 boolean_t thread_unblock(thread_t xthread, wait_result_t wresult) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	thread->xnu_thread.wait_result = wresult;
+	thread->wakeup_pending = true;
 
 	/* Preserve the pinned XNU thread_unblock wait lifecycle under the
 	 * caller's thread lock. A successful wake must cancel its finite
@@ -698,13 +711,39 @@ kern_return_t thread_go(thread_t thread, wait_result_t wresult, waitq_options_t 
 };
 
 wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interruptible_orig) {
-	dtape_stub_safe();
+	// the abort handling is adapted from XNU's thread_mark_wait_locked() in osfmk/kern/sched_prim.c
 	dtape_thread_cancel_wait_timer_locked(thread);
-	__atomic_store_n(&thread->state, TH_WAIT, __ATOMIC_RELEASE);
-	thread->wait_result = THREAD_WAITING;
-	thread->block_hint = thread->pending_block_hint;
+	wait_interrupt_t interruptible = interruptible_orig & TH_OPT_INTMASK;
+	boolean_t at_safe_point = (interruptible == THREAD_ABORTSAFE);
+
+	// a new wait begins; any earlier wakeup has been consumed
+	dtape_thread_t* dthread = dtape_thread_for_xnu_thread(thread);
+	dthread->wakeup_pending = false;
+
+	// a call that a signal arrived for after it had been woken up (see dtape_thread_sigexc_enter()) must not block again
+	if (dthread->interrupt_deferred && interruptible != THREAD_UNINT) {
+		dthread->interrupt_deferred = false;
+		thread->pending_block_hint = kThreadWaitNone;
+		return thread->wait_result = THREAD_INTERRUPTED;
+	}
+
+	if (interruptible == THREAD_UNINT ||
+	    !(thread->sched_flags & TH_SFLAG_ABORT) ||
+	    (!at_safe_point && (thread->sched_flags & TH_SFLAG_ABORTSAFELY))) {
+		// TH_UNINT keeps clear_wait_internal(THREAD_INTERRUPTED) (e.g. from thread_abort()) from ending the wait
+		__atomic_store_n(&thread->state, (interruptible == THREAD_UNINT) ? (TH_WAIT | TH_UNINT) : TH_WAIT, __ATOMIC_RELEASE);
+		thread->at_safe_point = at_safe_point;
+		thread->wait_result = THREAD_WAITING;
+		thread->block_hint = thread->pending_block_hint;
+		thread->pending_block_hint = kThreadWaitNone;
+		return THREAD_WAITING;
+	}
+
+	if (thread->sched_flags & TH_SFLAG_ABORTSAFELY) {
+		thread->sched_flags &= ~TH_SFLAG_ABORTED_MASK;
+	}
 	thread->pending_block_hint = kThreadWaitNone;
-	return THREAD_WAITING;
+	return thread->wait_result = THREAD_INTERRUPTED;
 };
 
 kern_return_t thread_terminate(thread_t xthread) {
@@ -1433,17 +1472,66 @@ kern_return_t act_set_state_from_user(thread_t thread, int flavor, thread_state_
 };
 
 kern_return_t thread_abort(thread_t thread) {
-	dtape_stub_unsafe();
+	// adapted from XNU's thread_abort() and act_abort() in osfmk/kern/thread_act.c.
+	// like thread_abort_safely(), this only interrupts waits inside darlingserver; a wait the thread makes
+	// itself (e.g. a sleep, which is a Linux nanosleep in libsystem_kernel) continues.
+	kern_return_t result = KERN_SUCCESS;
+
+	if (thread == THREAD_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	thread_lock(thread);
+	if (!thread->active) {
+		result = KERN_TERMINATED;
+	} else {
+		// an abort that is already pending becomes a full one
+		thread->sched_flags |= TH_SFLAG_ABORT;
+		thread->sched_flags &= ~TH_SFLAG_ABORTSAFELY;
+		// AST_APC makes waits that retry after an interruption give up instead (e.g. the wait for an
+		// exception handler's reply in mach_msg_rpc_from_kernel()). thread_abort_safely() doesn't set it,
+		// so a promoted safe abort needs it too.
+		thread_ast_set(thread, AST_APC);
+		clear_wait_internal(thread, THREAD_INTERRUPTED);
+	}
+	thread_unlock(thread);
+
+	return result;
 };
 
 kern_return_t thread_abort_safely(thread_t thread) {
-	// TODO: actually do something?
-	//       in the LKM, we used to call `kick_process` here
-	//       (which would presumably interrupt any syscalls).
-	//       to replicate that, we'd probably have to use another
-	//       real-time signal with SA_RESTART off.
-	dtape_stub();
+	// this only interrupts waits inside darlingserver;
+	// in the LKM, we used to call `kick_process` here
+	// (which would presumably interrupt any syscalls).
+	// to replicate that, we'd probably have to use another
+	// real-time signal with SA_RESTART off.
+	//
+	// the rest is adapted from XNU's thread_abort_safely() in osfmk/kern/thread_act.c
+	thread_lock(thread);
+	if (!thread->at_safe_point || clear_wait_internal(thread, THREAD_INTERRUPTED) != KERN_SUCCESS) {
+		if (!(thread->sched_flags & TH_SFLAG_ABORT)) {
+			thread->sched_flags |= TH_SFLAG_ABORTED_MASK;
+		}
+	}
+	thread_unlock(thread);
 	return KERN_SUCCESS;
+};
+
+void dtape_thread_returning_to_user(dtape_thread_t* thread) {
+	thread_t xthread = &thread->xnu_thread;
+
+	// in XNU, an abort that did not interrupt a wait only lasts until the thread returns to user space,
+	// where thread_apc_ast() clears it. our threads "return to user space" when a call replies.
+	// (an abort set while the thread was already in user space instead lasts until its next call replies;
+	// that covers the window between libsystem_kernel's TSD check and the call that starts the wait.)
+	if (!(xthread->sched_flags & TH_SFLAG_ABORTED_MASK)) {
+		return;
+	}
+
+	thread_lock(xthread);
+	xthread->sched_flags &= ~TH_SFLAG_ABORTED_MASK;
+	thread_ast_clear(xthread, AST_APC);
+	thread_unlock(xthread);
 };
 
 kern_return_t thread_convert_thread_state(thread_t thread, int direction, thread_state_flavor_t flavor, thread_state_t in_state, mach_msg_type_number_t in_state_count, thread_state_t out_state, mach_msg_type_number_t* out_state_count) {

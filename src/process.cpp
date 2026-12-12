@@ -411,7 +411,11 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 #ifdef XSIM_MAIN_VERDICT_HEADER
 #include XSIM_MAIN_VERDICT_HEADER
 #else
-namespace Xsim { inline const ApprovedMainVerdict approvedStartupMain{}; inline const ApplePlatformProof approvedStartupPlatformProof{}; }
+namespace Xsim {
+    // Without generated verdicts neither image can match a signed load.
+    inline const ApprovedMainVerdict approvedStartupMain{}, approvedLsdLoadMain{};
+    inline const ApplePlatformProof approvedStartupPlatformProof{};
+}
 #endif
 #ifndef XSIM_STARTUP_LOADER_SHA256
 #define XSIM_STARTUP_LOADER_SHA256 ""

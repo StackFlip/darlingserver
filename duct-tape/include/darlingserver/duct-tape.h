@@ -149,7 +149,8 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread);
 void dtape_thread_retain(dtape_thread_t* thread);
 void dtape_thread_release(dtape_thread_t* thread);
-void dtape_thread_sigexc_enter(dtape_thread_t* thread);
+void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent);
+void dtape_thread_returning_to_user(dtape_thread_t* thread);
 void dtape_thread_sigexc_exit(dtape_thread_t* thread);
 void dtape_thread_sigexc_enter2(dtape_thread_t* thread);
 void dtape_thread_dying(dtape_thread_t* thread);
@@ -166,6 +167,10 @@ void dtape_task_exec_credentials(dtape_task_t* task, const struct xsim_credentia
 int xsim_thread_credential_groups(dtape_task_t* task, dtape_thread_t* thread, uint32_t groups[16], uint32_t* count);
 int xsim_thread_credential_setgroups(dtape_task_t* task, dtape_thread_t* thread, uint32_t count, const uint32_t* groups, uint32_t gmuid, uint32_t origin);
 int xsim_credential_subject_capture(dtape_task_t* task, dtape_thread_t* thread, struct xsim_credential_subject* out);
+bool dtape_sq_attach(dtape_task_t* task, void* s_map, void* q_map);
+int dtape_thread_pthread_canceled(dtape_thread_t* thread, int action);
+bool dtape_thread_pthread_testcancel(dtape_thread_t* thread);
+bool dtape_thread_pthread_markcancel(dtape_thread_t* thread, bool* interrupt);
 void dtape_task_retain(dtape_task_t* task);
 void dtape_task_release(dtape_task_t* task);
 void dtape_task_dying(dtape_task_t* task);

@@ -6,6 +6,9 @@
 #include <kern/host.h>
 #include <kern/machine.h>
 
+#include <darlingserver/duct-tape/processor.h>
+#include <darlingserver/duct-tape/task.h>
+
 processor_t processor_array[MAX_SCHED_CPUS] = {0};
 struct processor_set pset0;
 
@@ -26,6 +29,116 @@ processor_t master_processor;
 // Linux functions
 int get_nprocs(void);
 int get_nprocs_conf(void);
+
+// Linux file access
+int open(const char* path, int flags, ...);
+long read(int fd, void* buffer, unsigned long count);
+int close(int fd);
+#define LINUX_O_RDONLY 0
+#define LINUX_O_CLOEXEC 02000000
+
+// reads an unsigned decimal number, skipping the blanks in front of it; returns NULL if there is none
+static const char* parse_stat_number(const char* ptr, const char* end, uint64_t* value) {
+	*value = 0;
+	while (ptr < end && *ptr == ' ') {
+		++ptr;
+	}
+	if (ptr >= end || *ptr < '0' || *ptr > '9') {
+		return NULL;
+	}
+	while (ptr < end && *ptr >= '0' && *ptr <= '9') {
+		*value = (*value * 10) + (*ptr - '0');
+		++ptr;
+	}
+	return ptr;
+};
+
+// interprets a "cpu" line of /proc/stat of Linux: its fields are, in USER_HZ (1/100 s) units, the time spent in
+// user mode (which includes guest time), niced user mode, kernel mode, idle, waiting for I/O, interrupt handlers,
+// soft interrupt handlers and stolen by a hypervisor. there is no I/O wait or steal state on macOS: that time is
+// time the CPU was not running anything for this system, which is idle.
+static bool parse_cpu_stat_line(const char* ptr, const char* end, uint32_t ticks[4]) {
+	uint64_t field[8] = {0};
+
+	for (size_t i = 0; i < 8; ++i) {
+		ptr = parse_stat_number(ptr, end, &field[i]);
+		if (!ptr) {
+			// the later fields are missing on old kernels
+			if (i < 4) {
+				return false;
+			}
+			break;
+		}
+	}
+
+	ticks[CPU_STATE_USER] = (uint32_t)field[0];
+	ticks[CPU_STATE_NICE] = (uint32_t)field[1];
+	ticks[CPU_STATE_SYSTEM] = (uint32_t)(field[2] + field[5] + field[6]);
+	ticks[CPU_STATE_IDLE] = (uint32_t)(field[3] + field[4] + field[7]);
+	return true;
+};
+
+bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4]) {
+	char buffer[4096];
+	size_t used = 0;
+	bool found = false;
+	bool eof = false;
+	int fd = open("/proc/stat", LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+
+	if (fd < 0) {
+		return false;
+	}
+
+	while (!found && (!eof || used > 0)) {
+		char* newline = NULL;
+
+		for (size_t i = 0; i < used; ++i) {
+			if (buffer[i] == '\n') {
+				newline = &buffer[i];
+				break;
+			}
+		}
+
+		if (!newline && !eof && used < sizeof(buffer)) {
+			long result = read(fd, buffer + used, sizeof(buffer) - used);
+			if (result <= 0) {
+				eof = true;
+			} else {
+				used += result;
+			}
+			continue;
+		}
+
+		size_t length = newline ? (size_t)(newline - buffer) : used;
+
+		if (length > 3 && buffer[0] == 'c' && buffer[1] == 'p' && buffer[2] == 'u') {
+			const char* ptr = buffer + 3;
+			const char* end = buffer + length;
+			bool matches = false;
+
+			if (cpu < 0) {
+				matches = *ptr == ' ';
+			} else if (*ptr >= '0' && *ptr <= '9') {
+				uint64_t number;
+				ptr = parse_stat_number(ptr, end, &number);
+				matches = ptr && number == (uint64_t)cpu;
+			}
+
+			if (matches) {
+				found = parse_cpu_stat_line(ptr, end, ticks);
+				break;
+			}
+		}
+
+		// drop the line (or, if it did not fit in the buffer, what we have of it)
+		size_t consumed = newline ? length + 1 : used;
+		memmove(buffer, buffer + consumed, used - consumed);
+		used -= consumed;
+	}
+
+	close(fd);
+	return found;
+};
 
 void dtape_processor_init(void) {
 	simple_lock_init(&processor_list_lock, 0);
@@ -67,15 +180,31 @@ kern_return_t processor_assign(processor_t processor, processor_set_t new_pset, 
 };
 
 kern_return_t processor_control(processor_t processor, processor_info_t info, mach_msg_type_number_t count) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU: cpu_control(), which no x86 platform implements.
+	if (processor == PROCESSOR_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	return KERN_FAILURE;
 };
 
 kern_return_t processor_exit_from_user(processor_t processor) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// Linux CPUs are not taken offline from a container (XNU: !ml_cpu_can_exit()).
+	if (processor == PROCESSOR_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t processor_get_assignment(processor_t processor, processor_set_t* pset) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU: every online processor is in pset0.
+	if (processor == PROCESSOR_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	*pset = &pset0;
+	return KERN_SUCCESS;
 };
 
 kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, host_t* host, processor_info_t raw_info, mach_msg_type_number_t* count) {
@@ -122,12 +251,16 @@ kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, h
 				return KERN_FAILURE;
 			}
 
-			dtape_stub_safe("PROCESSOR_CPU_LOAD_INFO");
+			uint32_t ticks[4];
 
-			info->cpu_ticks[CPU_STATE_USER] = 0;
-			info->cpu_ticks[CPU_STATE_SYSTEM] = 0;
-			info->cpu_ticks[CPU_STATE_IDLE] = 0;
-			info->cpu_ticks[CPU_STATE_NICE] = 0;
+			if (!dtape_cpu_load_ticks(processor->cpu_id, ticks)) {
+				return KERN_FAILURE;
+			}
+
+			info->cpu_ticks[CPU_STATE_USER] = ticks[CPU_STATE_USER];
+			info->cpu_ticks[CPU_STATE_SYSTEM] = ticks[CPU_STATE_SYSTEM];
+			info->cpu_ticks[CPU_STATE_IDLE] = ticks[CPU_STATE_IDLE];
+			info->cpu_ticks[CPU_STATE_NICE] = ticks[CPU_STATE_NICE];
 
 			*count = PROCESSOR_CPU_LOAD_INFO_COUNT;
 			*host = &realhost;
@@ -141,31 +274,45 @@ kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, h
 };
 
 kern_return_t processor_set_create(host_t host, processor_set_t* new_set, processor_set_t* new_name) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU: there is only pset0.
+	return KERN_FAILURE;
 };
 
 kern_return_t processor_set_destroy(processor_set_t pset) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU: pset0 is never destroyed.
+	return KERN_FAILURE;
 };
 
 kern_return_t processor_set_max_priority(processor_set_t pset, int max_priority, boolean_t change_threads) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU: obsolete.
+	return KERN_INVALID_ARGUMENT;
 };
 
 kern_return_t processor_set_policy_control(processor_set_t pset, int flavor, processor_set_info_t policy_info, mach_msg_type_number_t count, boolean_t change) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU: obsolete.
+	return KERN_INVALID_ARGUMENT;
 };
 
 kern_return_t processor_set_policy_disable(processor_set_t pset, int policy, boolean_t change_threads) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU: obsolete.
+	return KERN_INVALID_ARGUMENT;
 };
 
 kern_return_t processor_set_policy_enable(processor_set_t pset, int policy) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU: obsolete.
+	return KERN_INVALID_ARGUMENT;
 };
 
 kern_return_t processor_set_stack_usage(processor_set_t pset, unsigned int* totalp, vm_size_t* spacep, vm_size_t* residentp, vm_size_t* maxusagep, vm_offset_t* maxstackp) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU without MACH_DEBUG.
+	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t processor_set_statistics(processor_set_t pset, int flavor, processor_set_info_t raw_info, mach_msg_type_number_t* count) {
@@ -200,19 +347,26 @@ kern_return_t processor_set_statistics(processor_set_t pset, int flavor, process
 };
 
 kern_return_t processor_set_tasks(processor_set_t pset, task_array_t* task_list, mach_msg_type_number_t* count) {
-	dtape_stub_unsafe();
+	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t processor_set_tasks_with_flavor(processor_set_t pset, mach_task_flavor_t flavor, task_array_t* task_list, mach_msg_type_number_t* count) {
-	dtape_stub_unsafe();
+	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t processor_set_threads(processor_set_t pset, thread_array_t* thread_list, mach_msg_type_number_t* count) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// XNU release kernels answer this one KERN_FAILURE (DEVELOPMENT/DEBUG only).
+	return KERN_FAILURE;
 };
 
 kern_return_t processor_start_from_user(processor_t processor) {
-	dtape_stub_unsafe();
+	// guest-reachable through MIG.
+	// Linux CPUs are not brought online from a container.
+	if (processor == PROCESSOR_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	return KERN_NOT_SUPPORTED;
 };
 
 // <copied from="xnu://7195.141.2/osfmk/kern/processor.c" modified>

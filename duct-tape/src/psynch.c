@@ -1,12 +1,13 @@
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/duct-tape/stubs.h>
-#include <darlingserver/duct-tape/log.h>
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/thread.h>
+#include <darlingserver/duct-tape/memory.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
 
 #include <sys/proc.h>
 #include <sys/pthread_shims.h>
+#include <mach/thread_act.h>
 
 lck_grp_attr_t* pthread_lck_grp_attr = LCK_GRP_ATTR_NULL;
 lck_grp_t* pthread_lck_grp = LCK_GRP_NULL;
@@ -78,7 +79,7 @@ void dtape_psynch_init(void) {
 // therefore, we can actually give it any context we like for those pointers. we just use our duct-taped task and thread structures.
 
 struct proc* current_proc(void) {
-	return (void*)dtape_task_for_xnu_task(current_task());
+	return dtape_task_for_xnu_task(current_task())->bsd_proc;
 };
 
 struct uthread* current_uthread(void) {
@@ -86,8 +87,7 @@ struct uthread* current_uthread(void) {
 };
 
 int proc_pid(proc_t proc) {
-	dtape_task_t* task = (void*)proc;
-	return task->saved_pid;
+	return proc->p_pid;
 };
 
 __attribute__((noreturn))
@@ -119,7 +119,7 @@ __attribute__((noreturn))
 static void
 _sleep_continue( __unused void *parameter, wait_result_t wresult)
 {
-	dtape_task_t* p = (void*)current_proc();
+	dtape_task_t* p = dtape_task_for_proc(current_proc());
 	thread_t self  = current_thread();
 	dtape_thread_t* ut;
 	int sig, catch;
@@ -162,7 +162,9 @@ _sleep_continue( __unused void *parameter, wait_result_t wresult)
 					error = EINTR;
 				}
 #else
-				dtape_stub_unsafe("_sleep_continue SHOULDissignal");
+				// signal delivery is not modelled: report the interruption like any other
+				dtape_stub("_sleep_continue SHOULDissignal");
+				error = EINTR;
 #endif
 #if 0
 			} else if ((ut->uu_flag & (UT_CANCELDISABLE | UT_CANCEL | UT_CANCELED)) == UT_CANCEL) {
@@ -239,7 +241,7 @@ _sleep(
 
 	ut = get_bsdthread_info(self);
 
-	p = (dtape_task_t*)current_proc();
+	p = dtape_task_for_proc(current_proc());
 
 	if (pri & PCATCH) {
 		catch = THREAD_ABORTSAFE;
@@ -299,7 +301,9 @@ _sleep(
 					goto out;
 				}
 #else
-				dtape_stub_unsafe("_sleep:SHOULDissignal");
+				// signal delivery is not modelled: report the interruption like any other
+				dtape_stub("_sleep:SHOULDissignal");
+				error = EINTR;
 #endif
 			}
 			if (thread_should_abort(self)) {
@@ -372,7 +376,9 @@ block:
 					error = EINTR;
 				}
 #else
-				dtape_stub_unsafe("THREAD_INTERRUPTED SHOULDissignal");
+				// signal delivery is not modelled: report the interruption like any other
+				dtape_stub("THREAD_INTERRUPTED SHOULDissignal");
+				error = EINTR;
 #endif
 #if 0
 			} else if ((ut->uu_flag & (UT_CANCELDISABLE | UT_CANCEL | UT_CANCELED)) == UT_CANCEL) {
@@ -518,18 +524,60 @@ static vm_map_t shim_current_map(void) {
 	return dtape_thread_for_xnu_thread(current_thread())->xnu_thread.map;
 };
 
+//
+// Identifies the memory behind an address for process-shared mutexes, condition variables and read-write locks:
+// two addresses get the same object ID and offset exactly when they are the same byte of the same shared memory,
+// in this process or in any other that maps it (e.g. across fork). Memory that is not shared is identified by
+// the task and the address, so a process-shared primitive still works within one process.
+//
+// Only the object ID and offset of VM_PAGE_INFO_BASIC are filled in.
+//
+static kern_return_t shim_vm_map_page_info(vm_map_t map, vm_map_offset_t offset, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
+	vm_page_info_basic_t basic = (vm_page_info_basic_t)info;
+	dtape_memory_region_info_t region;
+	uint64_t object_id;
+	uint64_t object_offset;
+
+	if (flavor != VM_PAGE_INFO_BASIC || !count || (*count != VM_PAGE_INFO_BASIC_COUNT && *count != VM_PAGE_INFO_BASIC_COUNT - 1)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, offset, &region) || region.start_address > offset) {
+		return KERN_INVALID_ADDRESS;
+	}
+
+	if (region.shared && region.inode != 0) {
+		// the same file or shared memory object has the same device and inode in every process
+		object_id = ((uint64_t)region.dev_major << 52) ^ ((uint64_t)region.dev_minor << 32) ^ region.inode;
+		object_offset = region.map_offset + (offset - region.start_address);
+	} else {
+		object_id = (uint64_t)(uintptr_t)map->dtape_task;
+		object_offset = offset;
+	}
+
+	// the set bit keeps the two kinds of object IDs apart; a multiplication spreads them over the hash buckets
+	object_id = (object_id * 0x9e3779b97f4a7c15ULL) >> 1;
+	if (!(region.shared && region.inode != 0)) {
+		object_id |= 1ULL << 63;
+	}
+
+	memset(basic, 0, sizeof(*basic));
+	basic->ref_count = 1;
+	basic->object_id = object_id;
+	basic->offset = object_offset;
+	return KERN_SUCCESS;
+};
+
 static uint32_t shim_get_task_threadmax(void) {
 	return CONFIG_THREAD_MAX;
 };
 
 static void* shim_proc_get_pthhash(struct proc* proc) {
-	dtape_task_t* task = (void*)proc;
-	return task->p_pthhash;
+	return proc->p_pthhash;
 };
 
 static void shim_proc_set_pthhash(struct proc* proc, void* ptr) {
-	dtape_task_t* task = (void*)proc;
-	task->p_pthhash = ptr;
+	proc->p_pthhash = ptr;
 };
 
 //
@@ -619,19 +667,52 @@ static kern_return_t shim_psynch_wait_wakeup(uintptr_t kwq, struct ksyn_waitq_el
 // </adapted>
 //
 
+//
+// <adapted from="xnu://7195.141.2/bsd/kern/kern_sig.c">
+//
+
 static void shim___pthread_testcancel(int presyscall) {
-	dtape_log_debug("stub: shim___pthread_testcancel");
+	thread_t self = current_thread();
+	dtape_thread_t* uthread = get_bsdthread_info(self);
+	bool cancel;
+
+	// uu_flag is also updated by markcancel on the canceller's thread
+	thread_lock(self);
+	uthread->uu_flag &= ~UT_NOTCANCELPT;
+	cancel = (uthread->uu_flag & (UT_CANCELDISABLE | UT_CANCEL | UT_CANCELED)) == UT_CANCEL;
+	thread_unlock(self);
+
+	if (cancel) {
+		if (presyscall != 0) {
+			unix_syscall_return(EINTR);
+			/* NOTREACHED */
+		} else {
+			thread_abort_safely(self);
+		}
+	}
 };
+
+//
+// </adapted>
+//
 
 static void* shim_uthread_get_uukwe(struct uthread* uthread) {
 	dtape_thread_t* thread = (void*)uthread;
 	return &thread->kwe;
 };
 
+//
+// <adapted from="xnu://7195.141.2/bsd/pthread/pthread_shims.c">
+//
+
 static int shim_uthread_is_cancelled(struct uthread* uthread) {
-	dtape_log_debug("stub: shim_uthread_is_cancelled");
-	return 0;
+	dtape_thread_t* thread = (void*)uthread;
+	return (thread->uu_flag & (UT_CANCELDISABLE | UT_CANCEL | UT_CANCELED)) == UT_CANCEL;
 };
+
+//
+// </adapted>
+//
 
 void shim_uthread_set_returnval(struct uthread* uthread, int retval) {
 	dtape_hooks->current_thread_set_bsd_retval(retval);
@@ -656,16 +737,17 @@ static const struct pthread_callbacks_s pthread_kern_real = {
 	.uthread_get_uukwe           = shim_uthread_get_uukwe,
 	.uthread_is_cancelled        = shim_uthread_is_cancelled,
 	.uthread_set_returnval       = shim_uthread_set_returnval,
+	.vm_map_page_info            = shim_vm_map_page_info,
 };
 
 pthread_callbacks_t pthread_kern = &pthread_kern_real;
 
 void dtape_psynch_task_init(dtape_task_t* task) {
-	_pth_proc_hashinit((void*)task);
+	_pth_proc_hashinit(task->bsd_proc);
 };
 
 void dtape_psynch_task_destroy(dtape_task_t* task) {
-	_pth_proc_hashdelete((void*)task);
+	_pth_proc_hashdelete(task->bsd_proc);
 };
 
 void dtape_psynch_thread_init(dtape_thread_t* thread) {
@@ -677,3 +759,80 @@ extern void dtape_psynch_thread_dying(thread_t thread, void* kwe);
 void dtape_psynch_thread_destroy(dtape_thread_t* thread) {
 	dtape_psynch_thread_dying(&thread->xnu_thread, &thread->kwe);
 };
+
+//
+// <adapted from="xnu://7195.141.2/bsd/kern/kern_sig.c">
+//
+
+// uu_flag is updated both by the thread itself and by markcancel on the canceller's thread,
+// so all of these hold the thread lock while they update it.
+// `interrupt` is set if the thread is to be interrupted at a cancellation point (xnu's thread_abort_safely()).
+// thread_abort_safely() here only reaches waits inside darlingserver; the caller has to reach a wait
+// in the thread itself (e.g. a ulock wait).
+bool dtape_thread_pthread_markcancel(dtape_thread_t* uth, bool* interrupt) {
+	bool abort = false;
+	bool marked;
+
+	thread_lock(&uth->xnu_thread);
+	if ((uth->uu_flag & (UT_VFORK | UT_CANCEL | UT_CANCELED)) == 0) {
+		uth->uu_flag |= (UT_CANCEL | UT_NO_SIGMASK);
+		if (((uth->uu_flag & UT_NOTCANCELPT) == 0)
+		    && ((uth->uu_flag & UT_CANCELDISABLE) == 0)) {
+			abort = true;
+		}
+	}
+
+	// also true if it was already marked, e.g. before it told us where its TSD is
+	marked = (uth->uu_flag & UT_CANCEL) != 0;
+	thread_unlock(&uth->xnu_thread);
+
+	// this takes the thread lock itself
+	if (abort) {
+		thread_abort_safely(&uth->xnu_thread);
+	}
+
+	*interrupt = abort;
+	return marked;
+};
+
+// the check that __pthread_testcancel() does on syscall entry
+bool dtape_thread_pthread_testcancel(dtape_thread_t* uth) {
+	bool cancel;
+
+	thread_lock(&uth->xnu_thread);
+	uth->uu_flag &= ~UT_NOTCANCELPT;
+	cancel = (uth->uu_flag & (UT_CANCELDISABLE | UT_CANCEL | UT_CANCELED)) == UT_CANCEL;
+	thread_unlock(&uth->xnu_thread);
+
+	return cancel;
+};
+
+int dtape_thread_pthread_canceled(dtape_thread_t* uth, int action) {
+	int result = 0;
+
+	thread_lock(&uth->xnu_thread);
+	switch (action) {
+	case 1:
+		uth->uu_flag &= ~UT_CANCELDISABLE;
+		break;
+	case 2:
+		uth->uu_flag |= UT_CANCELDISABLE;
+		break;
+	case 0:
+	default:
+		if ((uth->uu_flag & (UT_CANCELDISABLE | UT_CANCEL | UT_CANCELED)) == UT_CANCEL) {
+			uth->uu_flag &= ~UT_CANCEL;
+			uth->uu_flag |= (UT_CANCELED | UT_NO_SIGMASK);
+		} else {
+			result = EINVAL;
+		}
+		break;
+	}
+	thread_unlock(&uth->xnu_thread);
+
+	return result;
+};
+
+//
+// </adapted>
+//

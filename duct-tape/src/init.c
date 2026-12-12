@@ -30,6 +30,7 @@ extern zone_t semaphore_zone;
 extern zone_t task_id_token_zone;
 
 void ipc_table_init(void);
+void ipc_init_early(void);
 void ipc_init(void);
 void mig_init(void);
 void host_notify_init(void);
@@ -92,6 +93,9 @@ void dtape_init(const dtape_hooks_t* hooks) {
 
 	dtape_log_debug("dtape_iokit_power_init");
 	dtape_iokit_power_init();
+
+	// Kernel task ports must be created in the kernel IPC space.
+	ipc_init_early();
 
 	dtape_log_debug("dtape_task_init");
 	dtape_task_init();

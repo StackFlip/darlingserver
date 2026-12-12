@@ -72,6 +72,7 @@
 
 
 #include <darlingserver/duct-tape/thread.h>
+#include <darlingserver/duct-tape/mach_sq.h>
 #include <mach/mach_types.h>
 #include <mach/boolean.h>
 #include <mach/kern_return.h>
@@ -1396,6 +1397,65 @@ ipc_kmsg_free(
 }
 
 
+#ifdef __DARLING__
+mach_msg_return_t
+dtape_kmsg_copyin_auxiliary(
+	ipc_kmsg_t kmsg,
+	mach_vm_address_t address,
+	mach_msg_size_t size)
+{
+	if (size == 0) {
+		return MACH_MSG_SUCCESS;
+	}
+	if (address == 0 || address > (mach_vm_address_t)-1 - size) {
+		return MACH_SEND_INVALID_DATA;
+	}
+	if (size < sizeof(darling_mach_msg_aux_header_t)) {
+		return MACH_SEND_AUX_TOO_SMALL;
+	}
+	if (size > DARLING_MACH_MSG_AUX_LIMIT) {
+		return MACH_SEND_AUX_TOO_LARGE;
+	}
+
+	darling_mach_msg_aux_header_t *auxiliary = kheap_alloc(KHEAP_DATA_BUFFERS, size, Z_WAITOK);
+	if (auxiliary == NULL) {
+		return MACH_SEND_NO_BUFFER;
+	}
+	if (size > sizeof(*auxiliary) &&
+	    copyinmsg(address + sizeof(*auxiliary), (char *)(auxiliary + 1), size - sizeof(*auxiliary))) {
+		kheap_free(KHEAP_DATA_BUFFERS, auxiliary, size);
+		return MACH_SEND_INVALID_DATA;
+	}
+	*auxiliary = (darling_mach_msg_aux_header_t){ .size = size };
+	/* Both transports use the same owned allocation and xsim_mach_aux_free. */
+	extern uint64_t xsim_aux_allocations;
+	__atomic_fetch_add(&xsim_aux_allocations, 1, __ATOMIC_RELAXED);
+	kmsg->ikm_aux_data = auxiliary;
+	kmsg->ikm_aux_size = size;
+	return MACH_MSG_SUCCESS;
+}
+
+mach_msg_return_t
+dtape_kmsg_copyout_auxiliary(
+	ipc_kmsg_t kmsg,
+	mach_vm_address_t address,
+	mach_msg_size_t capacity)
+{
+	darling_mach_msg_aux_header_t empty = {0};
+	const void *value = &empty;
+	mach_msg_size_t size = sizeof(empty);
+	if (kmsg != IKM_NULL && kmsg->ikm_aux_size != 0) {
+		value = kmsg->ikm_aux_data;
+		size = kmsg->ikm_aux_size;
+	}
+	if (size > capacity) {
+		return MACH_RCV_TOO_LARGE;
+	}
+	return copyoutmsg(value, address, size) ? MACH_RCV_INVALID_DATA : MACH_MSG_SUCCESS;
+}
+#endif
+
+
 /*
  *	Routine:	ipc_kmsg_enqueue
  *	Purpose:
@@ -2088,6 +2148,87 @@ ipc_kmsg_get(
 	return MACH_MSG_SUCCESS;
 }
 
+#ifdef __DARLING__
+/*
+ *	Routine:	dtape_kmsg_from_shared
+ *	Purpose:
+ *		Makes the kmsg of a simple message a task queued in its shared
+ *		region (see duct-tape/mach_sq.h): the result is what ipc_kmsg_get()
+ *		and ipc_kmsg_copyin() would have made of it, with the tokens the
+ *		sender had when it sent it. `msg` is a private copy of the user
+ *		message (mach_msg_legacy_header_t and body); it is validated here.
+ *		The destination right is a COPY_SEND or (`made_send`) MAKE_SEND
+ *		of `port`; the make-send count of the latter is accounted for by
+ *		the caller.
+ *	Conditions:
+ *		The port and its mqueue locked; the port is active.
+ *	Returns:
+ *		IKM_NULL if the message is not one the task may queue itself.
+ */
+ipc_kmsg_t
+dtape_kmsg_from_shared(
+	ipc_port_t              port,
+	mach_port_name_t        name,
+	const void              *msg,
+	mach_msg_size_t         size,
+	boolean_t               made_send,
+	const security_token_t  *sec_token,
+	const audit_token_t     *audit_token)
+{
+	mach_msg_legacy_header_t header;
+	mach_msg_max_trailer_t *trailer;
+	mach_msg_bits_t expected;
+	mach_msg_size_t ksize;
+	ipc_kmsg_t kmsg;
+
+	if (size < sizeof(header) || (size & 3) || size > ipc_kmsg_max_body_space) {
+		return IKM_NULL;
+	}
+	memcpy(&header, msg, sizeof(header));
+
+	expected = MACH_MSGH_BITS(made_send ? MACH_MSG_TYPE_MAKE_SEND : MACH_MSG_TYPE_COPY_SEND, 0);
+	if (header.msgh_bits != expected ||
+	    header.msgh_size != size ||
+	    header.msgh_remote_port != name ||
+	    header.msgh_local_port != MACH_PORT_NULL ||
+	    header.msgh_voucher_port != MACH_PORT_NULL) {
+		return IKM_NULL;
+	}
+
+	ksize = size;
+#if defined(__LP64__)
+	ksize += LEGACY_HEADER_SIZE_DELTA;
+#endif
+	kmsg = ipc_kmsg_alloc(ksize + MAX_TRAILER_SIZE);
+	if (kmsg == IKM_NULL) {
+		return IKM_NULL;
+	}
+
+	kmsg->ikm_header->msgh_size = ksize;
+	kmsg->ikm_header->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND, 0);
+	kmsg->ikm_header->msgh_remote_port = port;
+	kmsg->ikm_header->msgh_local_port = IP_NULL;
+	kmsg->ikm_header->msgh_voucher_port = MACH_PORT_NULL;
+	kmsg->ikm_header->msgh_id = header.msgh_id;
+	memcpy(kmsg->ikm_header + 1, (const char *)msg + sizeof(header), size - sizeof(header));
+
+	trailer = (mach_msg_max_trailer_t *)((vm_offset_t)kmsg->ikm_header + ksize);
+	bzero(trailer, sizeof(*trailer));
+	trailer->msgh_sender = *sec_token;
+	trailer->msgh_audit = *audit_token;
+	trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
+	trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
+	trailer->msgh_labels.sender = 0;
+
+	/* the destination right the message carries, as ipc_object_copyin() of it gives */
+	port->ip_srights++;
+	ip_reference(port);
+
+	ikm_sign(kmsg);
+	return kmsg;
+}
+#endif /* __DARLING__ */
+
 /*
  *	Routine:	ipc_kmsg_get_from_kernel
  *	Purpose:
@@ -2358,10 +2499,16 @@ retry:
 
 		ipc_special_reply_port_msg_sent(port);
 
-		ip_unlock(port);
+#ifdef __DARLING__
+		/* a port whose queue is in its receiver's shared region */
+		if (!dtape_sq_mqueue_send(port, kmsg, option, send_timeout, &error))
+#endif /* __DARLING__ */
+		{
+			ip_unlock(port);
 
-		error = ipc_mqueue_send(&port->ip_messages, kmsg, option,
-		    send_timeout);
+			error = ipc_mqueue_send(&port->ip_messages, kmsg, option,
+			    send_timeout);
+		}
 	}
 
 #if IMPORTANCE_INHERITANCE
@@ -2453,14 +2600,16 @@ retry:
  *		MACH_RCV_INVALID_DATA	Couldn't copy to user message.
  */
 
-mach_msg_return_t
-ipc_kmsg_put(
+static mach_msg_return_t
+ipc_kmsg_put_internal(
 	ipc_kmsg_t              kmsg,
 	mach_msg_option_t       option,
 	mach_vm_address_t       rcv_addr,
 	mach_msg_size_t         rcv_size,
 	mach_msg_size_t         trailer_size,
-	mach_msg_size_t         *sizep)
+	mach_msg_size_t         *sizep,
+	mach_vm_address_t       auxiliary,
+	mach_msg_size_t         auxiliary_capacity)
 {
 	mach_msg_size_t size = kmsg->ikm_header->msgh_size + trailer_size;
 	mach_msg_return_t mr;
@@ -2527,8 +2676,12 @@ ipc_kmsg_put(
 		mr = MACH_RCV_INVALID_DATA;
 		size = 0;
 	} else {
-		mr = xsim_mach_aux_copyout(kmsg, rcv_addr, size);
-		if (mr == MACH_MSG_SUCCESS) size += xsim_mach_aux_linear_size(kmsg);
+		if (auxiliary != 0) {
+			mr = dtape_kmsg_copyout_auxiliary(kmsg, auxiliary, auxiliary_capacity);
+		} else {
+			mr = xsim_mach_aux_copyout(kmsg, rcv_addr, size);
+			if (mr == MACH_MSG_SUCCESS) size += xsim_mach_aux_linear_size(kmsg);
+		}
 	}
 
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_LINK) | DBG_FUNC_NONE,
@@ -2545,6 +2698,24 @@ ipc_kmsg_put(
 	}
 	return mr;
 }
+
+mach_msg_return_t
+ipc_kmsg_put(ipc_kmsg_t kmsg, mach_msg_option_t option, mach_vm_address_t rcv_addr,
+	mach_msg_size_t rcv_size, mach_msg_size_t trailer_size, mach_msg_size_t *sizep)
+{
+	return ipc_kmsg_put_internal(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep, 0, 0);
+}
+
+#ifdef __DARLING__
+mach_msg_return_t
+dtape_kmsg_put_with_auxiliary(ipc_kmsg_t kmsg, mach_msg_option_t option, mach_vm_address_t rcv_addr,
+	mach_msg_size_t rcv_size, mach_msg_size_t trailer_size, mach_msg_size_t *sizep,
+	mach_vm_address_t auxiliary, mach_msg_size_t auxiliary_capacity)
+{
+	return ipc_kmsg_put_internal(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep,
+		auxiliary, auxiliary_capacity);
+}
+#endif
 
 /*
  *	Routine:	ipc_kmsg_put_to_kernel
@@ -3483,6 +3654,25 @@ ipc_kmsg_copyin_ool_descriptor(
 			return NULL;
 		}
 		dsc->address = (void *)*copy;
+#ifdef __DARLING__
+		/*
+		 * The region takes round_page(length) bytes of the copy space,
+		 * and the memset above touched all of them, but vm_map_copyin()
+		 * removes only the range rounded to the map's page size, which
+		 * is the host's. Where the host's page is smaller than ours
+		 * (4 KiB against 16 KiB on arm64), the rest of the slot stayed
+		 * mapped, and resident, for the life of the server.
+		 */
+		{
+			vm_map_offset_t copied_end = vm_map_round_page(*paddr + length,
+			    VM_MAP_PAGE_MASK(ipc_kernel_copy_map));
+			vm_map_offset_t slot_end = *paddr + round_page(length);
+			if (slot_end > copied_end) {
+				(void) vm_deallocate(ipc_kernel_copy_map, (vm_offset_t)copied_end,
+				    (vm_size_t)(slot_end - copied_end));
+			}
+		}
+#endif /* __DARLING__ */
 		*paddr += round_page(length);
 		*space_needed -= round_page(length);
 	} else {
@@ -3847,20 +4037,12 @@ ipc_kmsg_copyin_body(
 				goto clean_message;
 			}
 
-#ifdef __DARLING__
 			/*
-			 * xsim: duct-tape leaves kalloc_max_prerounded at 0, so
-			 * msg_ool_size_small is 0 and an empty physical copy reached the
-			 * overflow test below, which is true for round_page(0), and the
-			 * send failed with MACH_MSG_VM_KERNEL. XNU accounts space only
-			 * for sizes above its nonzero msg_ool_size_small and copies an
-			 * empty descriptor in as a NULL address (xnu-12377.1.9
-			 * osfmk/ipc/ipc_kmsg.c:2293-2302, 2324; ipc_init.c:123).
+			 * Darling's small-copy threshold is zero. An empty region
+			 * needs no kernel memory (ipc_kmsg_copyin_ool_descriptor
+			 * sends it as NULL) and must not trip the overflow check.
 			 */
 			if (size != 0 && (size >= MSG_OOL_SIZE_SMALL) &&
-#else
-			if ((size >= MSG_OOL_SIZE_SMALL) &&
-#endif
 			    (daddr->out_of_line.copy == MACH_MSG_PHYSICAL_COPY) &&
 			    !(daddr->out_of_line.deallocate)) {
 				/*

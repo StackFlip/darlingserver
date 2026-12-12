@@ -127,6 +127,18 @@ add_compile_definitions(
 	__DARWIN_BYTE_ORDER=__DARWIN_LITTLE_ENDIAN
 )
 
+# On Android (Bionic libc) and platforms lacking bcmp(), map it to memcmp
+# which has identical equality semantics (returns zero iff memory regions match).
+if (ANDROID OR DSERVER_BIONIC)
+	add_compile_definitions(bcmp=memcmp)
+else()
+	include(CheckSymbolExists)
+	check_symbol_exists(bcmp "strings.h" HAVE_BCMP)
+	if (NOT HAVE_BCMP)
+		add_compile_definitions(bcmp=memcmp)
+	endif()
+endif()
+
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
 	add_compile_definitions(__arm64__ APPLE_ARM64_ARCH_FAMILY VMAPPLE ARM64_BOARD_CONFIG_VMAPPLE __ARM_VMSA__=8 __ARM64_PMAP_SUBPAGE_L1__)
 endif()
@@ -204,19 +216,7 @@ mig(xnu/osfmk/mach/thread_act.defs)
 mig(xnu/osfmk/mach/upl.defs)
 mig(xnu/osfmk/mach/vm_map.defs)
 mig(xnu/osfmk/mach/vm32_map.defs)
-mig(xnu/osfmk/mach/exc.defs)
-mig(xnu/osfmk/mach/mach_exc.defs)
 mig(xnu/osfmk/mach/notify.defs)
-mig(xnu/osfmk/mach/vm_map.defs)
-mig(xnu/osfmk/mach/memory_object_default.defs)
-mig(xnu/osfmk/mach/memory_object_control.defs)
-mig(xnu/osfmk/mach/memory_object.defs)
-mig(xnu/osfmk/mach/upl.defs)
-mig(xnu/osfmk/mach/mach_notify.defs)
-mig(xnu/osfmk/mach/vm32_map.defs)
-mig(xnu/osfmk/mach/host_notify_reply.defs)
-mig(xnu/osfmk/mach/mach_voucher_attr_control.defs)
-mig(xnu/osfmk/mach/mach_voucher.defs)
 mig(xnu/osfmk/mach/mach_eventlink.defs)
 
 add_custom_target(kernel_mig_generate
@@ -272,6 +272,10 @@ add_library(darlingserver_duct_tape STATIC
 	src/kqchan.c
 	src/semaphore.c
 	src/psynch.c
+	src/eventlink.c
+	src/csr.c
+	src/mach_sq.c
+	../sq/mach-sq.c
 	src/condvar.c
 	src/debug.c
 	src/fileport.c

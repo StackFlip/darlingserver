@@ -19,7 +19,8 @@ struct dtape_task {
 	uint32_t saved_pid;
 	dserver_rpc_architecture_t architecture;
 	bool has_sigexc;
-	void* p_pthhash;
+	struct proc* bsd_proc;
+	struct dtape_sq_region* sq_region;
 	uint64_t dyld_info_addr;
 	uint64_t dyld_info_length;
 	dtape_mutex_t dyld_info_lock;
@@ -45,6 +46,7 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 	return (dtape_task_t*)((char*)xnu_task - offsetof(dtape_task_t, xnu_task));
 };
 
+dtape_task_t* dtape_task_for_proc(struct proc* proc);
 void dtape_task_init(void);
 void dtape_task_sync_credentials(dtape_task_t* task);
 void dtape_task_credential_state_init(dtape_task_t* task);

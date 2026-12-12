@@ -23,11 +23,31 @@
 #include <kern/thread.h>
 #include <darlingserver/duct-tape/thread.h>
 
+#include <darlingserver/duct-tape/mach_sq.h>
+#include <sys/proc_internal.h>
+#include <kern/clock.h>
+#include <sys/persona.h>
 #include <stdlib.h>
 
 #ifndef TASK_APPTYPE_APP_NONUI
 #define TASK_APPTYPE_APP_NONUI TASK_APPTYPE_APP_TAL
 #endif
+
+struct dtape_proc {
+	struct proc proc;
+	dtape_task_t* task;
+};
+
+static struct dtape_proc* dtape_proc_for_proc(struct proc* proc) {
+	return (struct dtape_proc*)((char*)proc - offsetof(struct dtape_proc, proc));
+};
+
+dtape_task_t* dtape_task_for_proc(struct proc* proc) {
+	if (!proc) {
+		return NULL;
+	}
+	return dtape_proc_for_proc(proc)->task;
+};
 
 task_t kernel_task = NULL;
 
@@ -91,6 +111,49 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	memset(&task->credentials, 0, sizeof(task->credentials));
 	dtape_task_credential_state_init(task);
 	memset(&task->xnu_task, 0, sizeof(task->xnu_task));
+	task->sq_region = NULL;
+	struct dtape_proc* dproc = malloc(sizeof(struct dtape_proc));
+	if (!dproc) {
+		free(task);
+		return NULL;
+	}
+	memset(dproc, 0, sizeof(*dproc));
+	dproc->task = task;
+	task->bsd_proc = &dproc->proc;
+	task->bsd_proc->p_pid = nsid;
+	task->bsd_proc->p_pgrpid = nsid;
+	task->bsd_proc->p_uniqueid = task->p_ident.eid;
+	task->bsd_proc->p_csflags = 0;
+
+	if (parent_task && parent_task->bsd_proc && parent_task->bsd_proc->p_pid == nsid) {
+		// exec replaces the task of the same process; like XNU, the BSD identity survives exec
+		struct proc* old = parent_task->bsd_proc;
+		task->bsd_proc->p_ppid = old->p_ppid;
+		task->bsd_proc->p_pgrpid = old->p_pgrpid;
+		task->bsd_proc->p_uniqueid = old->p_uniqueid;
+		task->bsd_proc->p_puniqueid = old->p_puniqueid;
+	} else if (parent_task && parent_task->bsd_proc) {
+		task->bsd_proc->p_ppid = parent_task->bsd_proc->p_pid;
+		task->bsd_proc->p_puniqueid = parent_task->bsd_proc->p_uniqueid;
+		task->bsd_proc->p_pgrpid = parent_task->bsd_proc->p_pgrpid;
+	}
+
+	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
+		task->bsd_proc->p_flag |= P_LP64;
+	}
+
+	if (parent_task && parent_task->bsd_proc && parent_task->bsd_proc->p_pid == nsid) {
+		task->bsd_proc->p_start = parent_task->bsd_proc->p_start;
+	} else {
+		clock_sec_t start_sec;
+		clock_usec_t start_usec;
+		clock_get_system_microtime(&start_sec, &start_usec);
+		task->bsd_proc->p_start.tv_sec = start_sec;
+		task->bsd_proc->p_start.tv_usec = start_usec;
+	}
+
+	task->xnu_task.bsd_info = task->bsd_proc;
+
  task->exec_nano = task->pending_nano = 0;
  task->pending_apptype = task->pending_role = 0;
  task->spawn_metadata_pending = false;
@@ -207,6 +270,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 			generation = __atomic_add_fetch(&dtape_next_pidversion, 1, __ATOMIC_RELAXED);
 		} while (generation == 0 || generation == previous);
 		task->xnu_task.audit_token.val[7] = generation;
+		task->bsd_proc->p_idversion = generation;
 		/* No Darwin audit-session backend. These are the exact
 		 * AU_DEFAUDITID/AU_DEFAUDITSID values in pinned bsm/audit.h.
 		 * The full header has an unsupported circular ucred dependency. */
@@ -238,6 +302,43 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	return task;
 };
 
+void proc_getexecutableuuid(proc_t proc, unsigned char* uuid, unsigned long size) {
+	if (size < sizeof(proc->p_uuid)) {
+		return;
+	}
+
+	// Reuse the registered process's mapped UUID, including after SETEXEC.
+	extern int xsim_registered_executable_uuid(void*, int32_t, uint8_t[16]);
+	dtape_task_t* task = dtape_task_for_proc(proc);
+	if (xsim_registered_executable_uuid(task->context, task->saved_pid, uuid) != 0) {
+		memset(uuid, 0, sizeof(proc->p_uuid));
+	}
+}
+
+int proc_pidversion(proc_t proc) {
+	return proc->p_idversion;
+}
+
+uint64_t proc_uniqueid(proc_t proc) {
+	return proc->p_uniqueid;
+}
+
+uint32_t proc_persona_id(proc_t proc) {
+	return persona_id_from_proc(proc);
+}
+
+uint32_t proc_getuid(proc_t proc) {
+	struct xsim_credentials credentials;
+	if (dtape_task_credential_snapshot(dtape_task_for_proc(proc), &credentials)) return UINT32_MAX;
+	return credentials.uid[XSIM_REAL_ID];
+}
+
+uint32_t proc_getgid(proc_t proc) {
+	struct xsim_credentials credentials;
+	if (dtape_task_credential_snapshot(dtape_task_for_proc(proc), &credentials)) return UINT32_MAX;
+	return credentials.gid[XSIM_REAL_ID];
+}
+
 void dtape_task_destroy(dtape_task_t* task) {
 	dtape_log_debug("%d: task being destroyed", task->saved_pid);
 
@@ -255,6 +356,7 @@ void dtape_task_destroy(dtape_task_t* task) {
 	semaphore_destroy_all(&task->xnu_task);
 
 	ipc_space_terminate(task->xnu_task.itk_space);
+	dtape_sq_task_destroy(task);
 
 	ipc_task_terminate(&task->xnu_task);
 
@@ -264,6 +366,7 @@ void dtape_task_destroy(dtape_task_t* task) {
 
 	lck_mtx_destroy(&task->xnu_task.lock, LCK_GRP_NULL);
 
+	free(dtape_proc_for_proc(task->bsd_proc));
 	dtape_hooks->task_context_dispose(task->context);
 
 	free(task);
@@ -279,6 +382,7 @@ void dtape_task_sync_credentials(dtape_task_t* task) {
 	task->xnu_task.sec_token.val[0] = task->credentials.uid[XSIM_EFFECTIVE_ID];
 	task->xnu_task.sec_token.val[1] = task->credentials.gid[XSIM_EFFECTIVE_ID];
 	task->credential_state.version++;
+	dtape_sq_task_tokens_changed_locked(task);
 }
 
 int dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
@@ -1391,21 +1495,22 @@ void task_wait_locked(task_t task, boolean_t until_not_runnable) {
 // for task_ident.c
 //
 
-void* proc_find_ident(struct proc_ident const *i) {
-	return dtape_hooks->task_lookup_eternal(i->eid, true);
+proc_t proc_find_ident(struct proc_ident const *i) {
+	dtape_task_t* task = dtape_hooks->task_lookup_eternal(i->eid, true);
+	return task ? task->bsd_proc : NULL;
 };
 
-int proc_rele(void* p) {
-	dtape_task_release(p);
+int proc_rele(proc_t p) {
+	dtape_task_release(dtape_task_for_proc(p));
 	return 0;
 };
 
-task_t proc_task(void* p) {
-	return &((dtape_task_t*)p)->xnu_task;
+task_t proc_task(proc_t p) {
+	return &dtape_task_for_proc(p)->xnu_task;
 };
 
-struct proc_ident proc_ident(void* p) {
-	return ((dtape_task_t*)p)->p_ident;
+struct proc_ident proc_ident(proc_t p) {
+	return dtape_task_for_proc(p)->p_ident;
 };
 
 //

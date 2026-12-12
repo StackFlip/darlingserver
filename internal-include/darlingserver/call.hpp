@@ -66,6 +66,7 @@ namespace DarlingServer {
 
 	protected:
 		std::weak_ptr<Thread> _thread;
+		std::shared_ptr<dtape_task> retainCallingTask() const;
         std::weak_ptr<Process> _filesystemCaller;
         bool _filesystemShape = false;
         std::weak_ptr<Process> _authenticatedProcess;
@@ -73,6 +74,7 @@ namespace DarlingServer {
         bool _requestShapeValid = false;
         uint32_t _semaphoreWaitName = 0;
         bool _nonExecCheckout = false;
+		bool _transparentInterrupt = false;
 		Address _replyAddress;
 		dserver_rpc_callhdr_t _header;
         const std::chrono::steady_clock::time_point _diagnosticCreated = std::chrono::steady_clock::now();

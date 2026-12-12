@@ -22,6 +22,8 @@
 #include <darlingserver/call.hpp>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
+#include <sys/mman.h>
+#include <darlingserver/mach-sq.h>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/frame-trace.hpp>
@@ -2517,6 +2519,16 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	#undef CALL_CASE
+	// XSim's header-only interrupt_enter cannot request a transparent restart.
+	// Accept the upstream body only when explicitly supplied with this call.
+	if (header->number == dserver_callnum_interrupt_enter) {
+		struct ExtendedInterruptEnter {
+			dserver_rpc_callhdr_t header;
+			uint8_t transparent;
+		};
+		result->_transparentInterrupt = requestMessage.data().size() == sizeof(ExtendedInterruptEnter) &&
+		    requestMessage.data()[offsetof(ExtendedInterruptEnter, transparent)] == 1;
+	}
 	if (header->number == dserver_callnum_mach_msg_overwrite &&
 	    requestMessage.data().size() >= sizeof(dserver_rpc_call_mach_msg_overwrite_t) + sizeof(XsimMachInlineReqMeta)) {
 		XsimMachInlineReqMeta meta{};
@@ -3349,7 +3361,7 @@ void DarlingServer::Call::TaskIs64Bit::processCall() {
 };
 
 void DarlingServer::Call::InterruptEnter::processCall() {
-	Thread::_handleInterruptEnterForCurrentThread();
+	Thread::_handleInterruptEnterForCurrentThread(_transparentInterrupt);
 
 	_sendReply(0);
 };
@@ -3939,6 +3951,118 @@ void DarlingServer::Call::Watchports::processCall() {
  } else code = -22;
  _sendReply(code, value);
 }
+
+// Hold the task across descriptor transfer even if the process exits or execs.
+std::shared_ptr<dtape_task> DarlingServer::Call::retainCallingTask() const {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process || process->nsid() != _header.pid) {
+		return {};
+	}
+	std::shared_lock lock(process->_rwlock);
+	if (process->_dead || process->_pendingReplacement || !process->_dtapeTask) {
+		return {};
+	}
+	dtape_task_retain(process->_dtapeTask);
+	return {process->_dtapeTask, dtape_task_release};
+}
+
+// Upstream's split RPCs use Linux errno. The XSim fileport RPC below returns
+// Darwin errno and also copies the name to the caller's output address.
+void DarlingServer::Call::FileportMakeport::processCall() {
+	auto task = retainCallingTask();
+	uint32_t name = 0;
+	int code = !task ? -ESRCH : _body.fd < 0 ? -EBADF : dtape_fileport_makeport(task.get(), &_body.fd, &name);
+	_sendReply(code == -35 ? -EAGAIN : code, name);
+}
+
+void DarlingServer::Call::FileportMakefd::processCall() {
+	auto task = retainCallingTask();
+	int fd = -1;
+	int code = task ? dtape_fileport_makefd(task.get(), _body.port_name, &fd) : -ESRCH;
+	_sendReply(code == -23 || code == -12 ? -EMFILE : code, fd);
+}
+
+// one object of a shared message queue region: a sealed memfd the server keeps mapped read-write
+static int makeSharedQueueObject(const char* name, size_t size, unsigned int seals, void** mapping) {
+	int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0) {
+		return -errno;
+	}
+	if (ftruncate(fd, size) < 0) {
+		int code = -errno;
+		close(fd);
+		return code;
+	}
+	void* map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) {
+		int code = -errno;
+		close(fd);
+		return code;
+	}
+	// the server's mapping exists before F_SEAL_FUTURE_WRITE, so it stays writable while the task's can't be
+	if (fcntl(fd, F_ADD_SEALS, seals) < 0) {
+		int code = -errno;
+		munmap(map, size);
+		close(fd);
+		return code;
+	}
+	*mapping = map;
+	return fd;
+};
+
+void DarlingServer::Call::MachSqAttach::processCall() {
+	int code = 0;
+	int sFD = -1;
+	int qFD = -1;
+	void* sMap = nullptr;
+	void* qMap = nullptr;
+
+	auto task = retainCallingTask();
+	if (!task) {
+		_sendReply(-ESRCH, -1, -1);
+		return;
+	}
+
+	// S is the server's (the task maps it read-only); Q is shared. neither can change size
+	sFD = makeSharedQueueObject("darling-mach-sq-s", DSQ_S_SIZE,
+		F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL, &sMap);
+	if (sFD < 0) {
+		code = sFD;
+		sFD = -1;
+	} else {
+		qFD = makeSharedQueueObject("darling-mach-sq-q", DSQ_Q_SIZE,
+			F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL, &qMap);
+		if (qFD < 0) {
+			code = qFD;
+			qFD = -1;
+		}
+	}
+
+	if (code == 0 && !dtape_sq_attach(task.get(), sMap, qMap)) {
+		code = -EEXIST;
+	}
+
+	if (code != 0) {
+		if (sMap) {
+			munmap(sMap, DSQ_S_SIZE);
+		}
+		if (qMap) {
+			munmap(qMap, DSQ_Q_SIZE);
+		}
+		if (sFD >= 0) {
+			close(sFD);
+			sFD = -1;
+		}
+		if (qFD >= 0) {
+			close(qFD);
+			qFD = -1;
+		}
+	}
+
+	// the reply takes ownership of the descriptors; the task maps them and closes them
+	_sendReply(code, sFD, qFD);
+};
 
 void DarlingServer::Call::Fileport::processCall() {
  int code = -22;

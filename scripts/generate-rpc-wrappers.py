@@ -682,6 +682,62 @@ calls = [
   ('name', 'uint32_t'), ('expire_time', 'uint64_t'),
   ('mk_leeway', 'uint64_t'), ('mk_timer_flags', 'uint64_t'),
  ], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX),
+
+	# New upstream calls keep their snapshot numbers without shifting existing clients.
+	('fileport_makeport', [
+		('fd', '@fd'),
+	], [
+		('port_name', 'uint32_t'),
+	]),
+
+	('fileport_makefd', [
+		('port_name', 'uint32_t'),
+	], [
+		('fd', '@fd'),
+	]),
+
+	('mach_sq_attach', [], [
+		('s_object', '@fd'),
+		('q_object', '@fd'),
+	]),
+
+	('mach_msg_sq_receive', [
+		('msg', 'void*', 'uint64_t'),
+		('option', 'int32_t'),
+		('rcv_size', 'uint32_t'),
+		('rcv_name', 'uint32_t'),
+		('timeout', 'uint32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	('host_create_mach_voucher', [
+		('host', 'uint32_t'),
+		('recipes', 'unsigned char*', 'uint64_t'),
+		('recipes_size', 'int32_t'),
+		('voucher', 'uint32_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('mach_voucher_extract_attr_recipe', [
+		('voucher_name', 'uint32_t'),
+		('key', 'uint32_t'),
+		('recipe', 'unsigned char*', 'uint64_t'),
+		('recipe_size', 'uint32_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('mach_msg_overwrite_aux', [
+		('msg', 'void*', 'uint64_t'),
+		('option', 'int32_t'),
+		('send_size', 'uint32_t'),
+		('rcv_size', 'uint32_t'),
+		('rcv_name', 'uint32_t'),
+		('timeout', 'uint32_t'),
+		('priority', 'uint32_t'),
+		('rcv_msg', 'void*', 'uint64_t'),
+		('send_auxiliary', 'void*', 'uint64_t'),
+		('send_auxiliary_size', 'uint32_t'),
+		('rcv_auxiliary', 'void*', 'uint64_t'),
+		('rcv_auxiliary_size', 'uint32_t'),
+		('rcv_vector', 'bool'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
@@ -801,6 +857,15 @@ XSIM_CALL_IDS = {
     'filesystem_identity': 0x58530008,
     'mk_timer_arm_leeway': 0x58530009,
 }
+UPSTREAM_CALL_IDS = {
+    'fileport_makeport': 90,
+    'fileport_makefd': 91,
+    'mach_sq_attach': 116,
+    'mach_msg_sq_receive': 117,
+    'host_create_mach_voucher': 126,
+    'mach_voucher_extract_attr_recipe': 127,
+    'mach_msg_overwrite_aux': 128,
+}
 assert len(set(XSIM_CALL_IDS.values())) == len(XSIM_CALL_IDS)
 assert all(0 < value < 0x80000000 for value in XSIM_CALL_IDS.values())
 
@@ -810,6 +875,7 @@ public_header.write("\tdserver_callnum_s2c = 0x52cca11,\n")
 public_header.write("\tdserver_callnum_push_reply = 0xbadca11,\n")
 public_header.write("\tdserver_callnum_invalid = 0,\n")
 idx = 1
+assigned_ids = set()
 for call in calls:
 	call_name = call[0]
 	call_parameters = call[1]
@@ -821,9 +887,13 @@ for call in calls:
 	if (flags & UNMANAGED_CALL) != 0:
 		debug_flag = "DSERVER_CALL_UNMANAGED_FLAG | "
 
-	public_header.write("\tdserver_callnum_" + call_name + " = " + debug_flag + str(XSIM_CALL_IDS.get(call_name, idx)) + "U,\n")
+	call_id = XSIM_CALL_IDS.get(call_name, UPSTREAM_CALL_IDS.get(call_name, idx))
+	if call_id in assigned_ids or 0x5853000a <= call_id <= 0x58530012:
+		raise ValueError("Conflicting RPC number for " + call_name)
+	assigned_ids.add(call_id)
+	public_header.write("\tdserver_callnum_" + call_name + " = " + debug_flag + str(call_id) + "U,\n")
 
-	if call_name not in XSIM_CALL_IDS:
+	if call_name not in XSIM_CALL_IDS and call_name not in UPSTREAM_CALL_IDS:
 		idx += 1
 public_header.write("};\n")
 
@@ -1408,18 +1478,19 @@ for call in calls:
 
 	if len(call_parameters) > 0:
 		library_source.write("\t\t.body = {\n")
-		fd_index = 0
 		for param in call_parameters:
 			param_name = param[0]
 			val = param_name
 
 			if is_fd(param):
-				val = "(" + param_name + " < 0) ? -1 : " + str(fd_index)
-				fd_index += 1
+				val = "-1"
 
 			# On recent versions of clang, the compiler will throw out an error if there is
-			# a mismatch with certain integer types. 
-			if len(param) > 2: 
+			# a mismatch with certain integer types.
+			if len(param) > 2:
+				# a pointer goes through uintptr_t: converted directly, GCC sign-extends a 32-bit one
+				if param[1].strip().endswith('*'):
+					val = "(uintptr_t)" + val
 				val = "(" + param[2] + ")" + val
 
 			library_source.write("\t\t\t." + param_name + " = " + val + ",\n")
@@ -1457,6 +1528,7 @@ for call in calls:
 				continue
 
 			library_source.write("\tif (" + param_name + " >= 0) {\n")
+			library_source.write("\t\tcall.body." + param_name + " = valid_fd_count;\n")
 			library_source.write("\t\tfds[valid_fd_count++] = " + param_name + ";\n")
 			library_source.write("\t}\n")
 
@@ -1539,6 +1611,8 @@ for call in calls:
 	library_source.write("\t}\n\n")
 
 	library_source.write("retry_receive:\n")
+	# Darling: a pushed unknown reply's recvmsg shrank msg_controllen; restore it before receiving again
+	library_source.write("\treplymsg.msg_controllen = sizeof(controlbuf);\n")
 	library_source.write("\tlong_status = dserver_rpc_hooks_receive_message(server_socket, &replymsg);\n\n")
 
 	library_source.write("\tif (long_status == dserver_rpc_hooks_get_interrupt_status()) {\n")
@@ -1592,6 +1666,12 @@ for call in calls:
 			library_source.write("\t\t++valid_fd_count;\n")
 			library_source.write("\t}\n")
 
+		# the indices come from the reply body, so they must be checked against the descriptors that were received
+		bad_index_condition = " || ".join("reply_msg.reply.body." + param[0] + " >= valid_fd_count" for param in reply_parameters if is_fd(param))
+		fd_fields = ["reply_msg.reply.body." + param[0] for param in reply_parameters if is_fd(param)]
+		for index, field in enumerate(fd_fields):
+			for other in fd_fields[:index]:
+				bad_index_condition += f" || ({field} >= 0 && {field} == {other})"
 		library_source.write(textwrap.indent(textwrap.dedent("""\
 			if (valid_fd_count > 0) {
 				dserver_rpc_hooks_cmsghdr_t* reply_cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(&replymsg);
@@ -1599,6 +1679,12 @@ for call in calls:
 					return dserver_rpc_hooks_get_bad_message_status();
 				}
 				dserver_rpc_hooks_memcpy(fds, DSERVER_RPC_HOOKS_CMSG_DATA(reply_cmsg), sizeof(int) * valid_fd_count);
+				if (""" + bad_index_condition + """) {
+					for (int fd_index = 0; fd_index < valid_fd_count; ++fd_index) {
+						dserver_rpc_hooks_close_fd(fds[fd_index]);
+					}
+					return dserver_rpc_hooks_get_bad_message_status();
+				}
 			}
 			"""), '\t'))
 

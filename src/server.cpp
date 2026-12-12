@@ -38,6 +38,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 
 #include <darlingserver/logging.hpp>
 
@@ -490,7 +492,12 @@ struct DTapeHooks {
 	};
 
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
-		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		// a dead process has no regions; getNextRegion()'s ESRCH must not be thrown through the duct-tape's C code
+		try {
+			return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		} catch (...) {
+			return 0;
+		}
 	};
 
 	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
@@ -547,6 +554,16 @@ struct DTapeHooks {
 		static_cast<DarlingServer::Process*>(task_context)->_clearPortSet(port_set);
 	};
 #endif
+
+	static void dtape_hook_sq_futex_wake(void* address, int count) {
+		// the region is a shared memfd mapping, so the wake is a shared (not private) futex operation
+		syscall(SYS_futex, address, FUTEX_WAKE, count, nullptr, nullptr, 0);
+	};
+
+	static void dtape_hook_sq_region_release(void* s_map, size_t s_size, void* q_map, size_t q_size) {
+		munmap(s_map, s_size);
+		munmap(q_map, q_size);
+	};
 
 	static constexpr dtape_hooks_t dtape_hooks = {
 		.current_task = dtape_hook_current_task,
@@ -606,6 +623,8 @@ struct DTapeHooks {
         .task_named_add = dtape_hook_task_named_add,
         .task_named_remove_covered = dtape_hook_task_named_remove_covered,
         .task_named_check_protect = dtape_hook_task_named_check_protect,
+		.sq_futex_wake = dtape_hook_sq_futex_wake,
+		.sq_region_release = dtape_hook_sq_region_release,
 
 #if DSERVER_EXTENDED_DEBUG
 		.task_register_name = dtape_hook_task_register_name,

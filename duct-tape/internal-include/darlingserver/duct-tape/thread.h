@@ -57,7 +57,32 @@ struct dtape_thread {
 	dtape_thread_user_state_t default_state;
 	bool processing_signal;
 
+	// Active Mach message vector receive. A vector with only the message
+	// buffer still validates that the queued message has no auxiliary data.
+	struct {
+		bool enabled;
+		uint64_t address;
+		uint32_t capacity;
+		uint32_t required;
+	} receive_auxiliary;
+	// set for a receive the task waits for itself when the port's shared queue is empty (mach_msg_sq_receive);
+	// dtape_sq_mqueue_receive() then sets `sq_local_wait_result` instead of leaving the mode
+	bool sq_local_wait;
+	bool sq_local_wait_result;
+
 	bool waiting_suspended;
+	// set (with the thread locked) when thread_unblock() ends a wait, cleared once the woken thread has picked up its
+	// wait result. while it is set, the wait has already been completed (e.g. a receive has been handed its message)
+	// and must not be turned into an interruption; see dtape_thread_sigexc_enter()
+	bool wakeup_pending;
+	// set when a signal arrived while `wakeup_pending` was set: the woken call runs on, but the next interruptible wait
+	// it starts before it returns is interrupted at once. cleared then, or once the interrupted call is done
+	// (dtape_thread_sigexc_enter2())
+	bool interrupt_deferred;
+	// set when an interrupt of Darling's own machinery (a thread suspension, a server-to-client call) ended the
+	// thread's wait: XNU would not have ended it, so a semaphore wait asks the client to wait again
+	// (DSERVER_RPC_RESTART; see semaphore_wait_continue()). cleared then, or once the interrupted call is done
+	bool wait_restart;
 	dtape_mutex_t suspension_mutex;
 	dtape_condvar_t suspension_condvar;
 
@@ -70,6 +95,7 @@ struct dtape_thread {
 	caddr_t uu_wchan;
 	int (*uu_continuation)(int);
 	const char* uu_wmesg;
+	int uu_flag;
 
 	struct thread xnu_thread;
 
@@ -90,6 +116,15 @@ static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
 	}
 	return (dtape_thread_t*)((char*)xnu_thread - offsetof(dtape_thread_t, xnu_thread));
 };
+
+static inline bool dtape_receive_auxiliary_too_large(dtape_thread_t* thread, mach_msg_size_t size)
+{
+	if (thread == NULL || !thread->receive_auxiliary.enabled) {
+		return false;
+	}
+	thread->receive_auxiliary.required = size;
+	return size > thread->receive_auxiliary.capacity;
+}
 
 __attribute__((always_inline))
 static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {

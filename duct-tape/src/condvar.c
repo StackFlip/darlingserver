@@ -49,7 +49,8 @@ void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
 	// this also drops the queue lock.
 	dtape_hooks->thread_suspend(thread->context, NULL, NULL, &condvar->queue_lock);
 
-	// unlink cleanly if resumed spuriously before dtape_condvar_signal removed us
+	// An interrupt may resume us before signal removes this stack-local link.
+	// Unlink under the same lock before the waiter goes out of scope.
 	libsimple_lock_lock(&condvar->queue_lock);
 	if (waiter.queued) {
 		TAILQ_REMOVE(&condvar->queue_head, &waiter, link);

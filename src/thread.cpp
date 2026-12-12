@@ -1676,6 +1676,9 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 
 	{
 		std::unique_lock lock(_rwlock);
+		if (_interrupts.empty()) {
+			throw std::system_error(EINVAL, std::generic_category());
+		}
 		_interrupts.top().signal = 0;
 		_processingSignal = true;
 	}
@@ -2164,6 +2167,9 @@ void DarlingServer::Thread::logToStream(Log::Stream& stream) const {
 };
 
 void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Message&& reply) {
+	if (expectedCall && _dtapeThread) {
+		dtape_thread_returning_to_user(_dtapeThread);
+	}
 	std::unique_lock lock(_rwlock);
 
 	if (expectedCall) {
@@ -2188,6 +2194,9 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 };
 
 void DarlingServer::Thread::pushCallReplyRaw(std::shared_ptr<Call> expectedCall, const Address& address, const void* data, size_t size) {
+	if (expectedCall && _dtapeThread) {
+		dtape_thread_returning_to_user(_dtapeThread);
+	}
 	std::unique_lock lock(_rwlock);
 
 	if (expectedCall) {
@@ -2398,7 +2407,7 @@ void DarlingServer::Thread::_scheduleRelease() {
 
 static thread_local std::function<void()> interruptedContinuation = nullptr;
 
-void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
+void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transparent) {
 	// FIXME: this currently does not work properly if the thread was suspended waiting for a lock
 
 	{
@@ -2420,7 +2429,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
 		currentThreadVar->_interruptedContinuation = nullptr;
 	}
 
-	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread);
+	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread, transparent);
 
 #ifdef __x86_64__
 	auto& saveThread = xsimCurrentThreadVar();
