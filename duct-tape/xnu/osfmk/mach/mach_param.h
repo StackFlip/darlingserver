@@ -71,7 +71,7 @@
 #define TASK_PORT_REGISTER_MAX  3
 
 /* Number of watchport for task */
-#define TASK_MAX_WATCHPORT_COUNT 32
+#define TASK_MAX_WATCHPORT_COUNT 128
 
 /* Number of different task port flavor */
 #define TASK_SELF_PORT_COUNT 4
