@@ -24,6 +24,7 @@
 #include <darlingserver/call.hpp>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/exit_status.hpp>
+#include <darlingserver/frame-trace.hpp>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <sys/uio.h>
@@ -2518,6 +2519,12 @@ void DarlingServer::Process::notifyDead() {
 		}
 		hasWaitStatus = exitStat.valid &&
 			Xsim::linuxProcExitStatusToBsdWaitStatus(exitStat.state, exitStat.exitCode, bsdWaitStatus);
+		if (Xsim::frameTraceEnabled() && _executablePath.find(".appex/") != std::string::npos) {
+			processLog.error() << "XSIM_APPEX_DYING pid=" << _pid << "(" << _nspid << ") birth=" << _watchBirthSequence
+				<< " state=" << exitStat.state << " exit_code=" << exitStat.exitCode
+				<< " bsd_signal=" << (hasWaitStatus ? (bsdWaitStatus & 0x7f) : -1)
+				<< " path=" << _executablePath << processLog.endLog;
+		}
 		_dead = true;
         _productionAppleMain = false;
         _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();

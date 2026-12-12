@@ -11,6 +11,7 @@
 #define XSIM_SANDBOX_CALL12_HPP
 #include "xsim-credentials.h"
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -163,33 +164,49 @@ struct OperatingCredential {
     uint32_t groups[64]; unsigned groupCount;
     uint32_t dacOverride;              /* CAP_DAC_OVERRIDE present in CapEff */
 };
+inline bool parseGroups(const char* cursor, const char* end, OperatingCredential& out) {
+    while(cursor!=end) {
+        if(*cursor==' ' || *cursor=='\t') { ++cursor; continue; }
+        if(out.groupCount>=sizeof(out.groups)/sizeof(out.groups[0])) return false;
+        auto parsed=std::from_chars(cursor,end,out.groups[out.groupCount],10);
+        if(parsed.ec!=std::errc{}) return false;
+        cursor=parsed.ptr;
+        if(cursor!=end && *cursor!=' ' && *cursor!='\t') return false;
+        ++out.groupCount;
+    }
+    return true;
+}
 inline int captureOperating(long pid, long tid, OperatingCredential& out) {
     out=OperatingCredential{};
     char path[96];
     snprintf(path,sizeof(path),"/proc/%ld/task/%ld/status",pid,tid);
     FILE* file=fopen(path,"re");
     if(!file) return -45;
-    char line[512];
-    bool uidSeen=false,gidSeen=false,capSeen=false;
-    while(fgets(line,sizeof(line),file)) {
+    // Even a valid list of 64 decimal GIDs can exceed 512 bytes. Parse
+    // one complete line and require its terminator before accepting it.
+    char* line=nullptr;
+    size_t capacity=0;
+    ssize_t length;
+    bool uidSeen=false,gidSeen=false,capSeen=false,groupsSeen=false;
+    while((length=getline(&line,&capacity,file))>0) {
         if(sscanf(line,"Uid:%u%u%u%u",&out.uid[0],&out.uid[1],&out.uid[2],&out.uid[3])==4) uidSeen=true;
         else if(sscanf(line,"Gid:%u%u%u%u",&out.gid[0],&out.gid[1],&out.gid[2],&out.gid[3])==4) gidSeen=true;
         else if(!strncmp(line,"CapEff:",7)) {
             unsigned long long caps=0;
             if(sscanf(line+7,"%llx",&caps)==1) {out.dacOverride=(caps>>1)&1;capSeen=true;}
         } else if(!strncmp(line,"Groups:",7)) {
-            char* cursor=line+7;
-            while(out.groupCount<sizeof(out.groups)/sizeof(out.groups[0])) {
-                char* end=nullptr;
-                unsigned long value=strtoul(cursor,&end,10);
-                if(end==cursor) break;
-                out.groups[out.groupCount++]=uint32_t(value);
-                cursor=end;
+            if(groupsSeen || line[length-1]!='\n' || !parseGroups(line+7,line+length-1,out)) {
+                free(line);
+                fclose(file);
+                return -45;
             }
+            groupsSeen=true;
         }
     }
+    bool complete=feof(file) && !ferror(file);
+    free(line);
     fclose(file);
-    if(!uidSeen||!gidSeen||!capSeen) return -45;
+    if(!complete||!uidSeen||!gidSeen||!capSeen||!groupsSeen) return -45;
     return 0;
 }
 inline bool sameOperating(const OperatingCredential& a, const OperatingCredential& b) {

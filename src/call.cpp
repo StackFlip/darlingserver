@@ -24,6 +24,7 @@
 #include <sys/uio.h>
 
 #include <darlingserver/logging.hpp>
+#include <darlingserver/frame-trace.hpp>
 #include <filesystem-identity.hpp>
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/config.hpp>
@@ -3236,6 +3237,10 @@ static void logFatalSignalForensics(
 	    bsdSignal != 8 && bsdSignal != 10 && bsdSignal != 11) {
 		return;
 	}
+	const bool trace = Xsim::frameTraceEnabled();
+	if (!trace && !callLog.isEnabled(DarlingServer::Log::Type::Warning)) {
+		return;
+	}
 	try {
 		auto process = thread->process();
 		if (!process) {
@@ -3284,7 +3289,7 @@ static void logFatalSignalForensics(
 		std::ostringstream msg;
 		msg << "XSIM_FATAL_SIGNAL pid=" << process->id() << "(" << process->nsid() << ")"
 		    << " tid=" << thread->id() << "(" << thread->nsid() << ")"
-		    << " bsd=" << bsdSignal
+		    << " phase=entry bsd=" << bsdSignal
 		    << " linux=" << linuxSignal
 		    << " code=" << sigCode
 		    << " addr=0x" << std::hex << static_cast<uint64_t>(signalAddress)
@@ -3300,7 +3305,7 @@ static void logFatalSignalForensics(
 		    << " map=" << mapDesc
 		    << " fault_maps=" << describeFaultNeighbours(process->id(), static_cast<uint64_t>(signalAddress))
 		    << " bt=" << (backtrace.str().empty() ? "unavailable" : backtrace.str());
-		callLog.warning() << msg.str() << callLog.endLog;
+		(trace ? callLog.error() : callLog.warning()) << msg.str() << callLog.endLog;
 	} catch (...) {
 	}
 }
@@ -3310,21 +3315,17 @@ void DarlingServer::Call::Sigprocess::processCall() {
 	int newBSDSignal = 0;
 
 	if (auto thread = _thread.lock()) {
+		// processSignal can replace the saved registers or consume the signal.
+		// Record the incoming fault once, before either can happen.
+		logFatalSignalForensics(
+			thread, _body.bsd_signal_number, _body.linux_signal_number,
+			_body.code, _body.signal_address, _body.thread_state
+		);
 		try {
 			thread->processSignal(_body.bsd_signal_number, _body.linux_signal_number, _body.sender_pid, _body.code, _body.signal_address, _body.thread_state, _body.float_state);
 			newBSDSignal = thread->pendingSignal();
 		} catch (std::system_error e) {
 			code = -e.code().value();
-		}
-		if (code == 0 && newBSDSignal != 0) {
-			logFatalSignalForensics(
-				thread,
-				_body.bsd_signal_number,
-				_body.linux_signal_number,
-				_body.code,
-				_body.signal_address,
-				_body.thread_state
-			);
 		}
 	} else {
 		code = -ESRCH;
@@ -3612,6 +3613,10 @@ void DarlingServer::Call::SetExecutablePath::processCall() {
 				code = -code;
 			} else {
 				process->setExecutablePath(tmpstr.c_str());
+				if (Xsim::frameTraceEnabled()) {
+					callLog.error() << "XSIM_EXECUTABLE_PATH pid=" << process->id() << "(" << process->nsid()
+						<< ") birth=" << process->_watchBirthSequence << " path=" << tmpstr.c_str() << callLog.endLog;
+				}
 			}
 		} else {
 			code = -ESRCH;

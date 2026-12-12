@@ -18,6 +18,7 @@
 #include <sstream>
 #include <chrono>
 #include "darlingserver/sandbox-subject-trace.hpp"
+#include "darlingserver/warning-rate.hpp"
 #include "darlingserver/sandbox-call12.hpp"
 extern "C" int xsim_startup_audit(void*,uint32_t*,uint32_t*);
 namespace {
@@ -173,7 +174,7 @@ void DarlingServer::Call::Sandbox::processCall() {
     return outputShape(at,size) && process->_readOrWriteMemory(true,at,const_cast<void*>(bytes),size,nullptr,true);
    };
    int result=-14;std::string klass,path;uint64_t flags=0,targetPid=0,targetVersion=0;
-   int authorityBit=-1;Seen seen;
+   int authorityBit=-1;Seen seen;Refusal refusal;
    if(_body.request==5) {
     IssueWire w{};
     if(read(_body.address,&w,sizeof(w))) {
@@ -230,7 +231,7 @@ void DarlingServer::Call::Sandbox::processCall() {
      bool authority=process->_catalogMain.current(process->_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation)!=nullptr;
      authorityBit=authority;
      if(!result)result=Service::get().issue(owner,target,targeted,klass,normalized,flags,now(),authority,
-       [&](const std::string& token){return !publish || copy(w.output,token.c_str(),token.size()+1);});
+       [&](const std::string& token){return !publish || copy(w.output,token.c_str(),token.size()+1);},&refusal);
     }
    } else if(_body.request==6) {
     ConsumeWire w{};std::string token;
@@ -241,7 +242,7 @@ void DarlingServer::Call::Sandbox::processCall() {
       token.resize(w.length);
       if(!read(w.token,token.data(),token.size()))result=-14;
       else if(token.back()!=0 || token.find('\0')!=token.size()-1)result=-22;
-      else {token.pop_back();result=Service::get().consume(owner,token,now(),[&](uint64_t handle){return !publish || copy(w.output,&handle,8);},&seen);
+      else {token.pop_back();result=Service::get().consume(owner,token,now(),[&](uint64_t handle){return !publish || copy(w.output,&handle,8);},&seen,&refusal);
        klass=seen.klass;path=seen.path;}
      }
     }
@@ -259,7 +260,20 @@ void DarlingServer::Call::Sandbox::processCall() {
       <<" target="<<targetPid<<":"<<targetVersion<<" predicted="<<result<<" publish="<<publish
       <<" authority="<<authorityBit<<" handle="<<seen.handle<<tokenLog.endLog;
    };
-   if(result!=0 || authorityBit==0) logToken(tokenLog.warning());
+   if(result==-12 && refusal.reason) {
+    // Keep quota storms bounded and separate from ordinary token warnings.
+    // A service refusal needs no guest strings or token bytes.
+    static XsimWarningRate issueRate,consumeRate;
+    const bool issue=_body.request==5;
+    unsigned bucket=!strcmp(refusal.reason,"quota_total") ? 0 :
+                    !strncmp(refusal.reason,"quota_",6) ? 1 : 2;
+    uint64_t count=(issue?issueRate:consumeRate).count(process,bucket);
+    if(XsimWarningRate::emit(count))
+     tokenLog.error()<<"XSIM_TOKEN call="<<_body.request<<" pid="<<process->nsid()<<" birth="<<owner.birth
+       <<" generation="<<owner.generation<<" predicted="<<result<<" publish="<<publish
+       <<" reason="<<refusal.reason<<(issue?" issuer_count=":" owner_count=")<<refusal.count
+       <<" total_count="<<refusal.total<<" occurrences="<<count<<tokenLog.endLog;
+   } else if(result!=0 || authorityBit==0) logToken(tokenLog.warning());
    else logToken(tokenLog.debug());
    send(publish?result:-78,0);return;
   }
