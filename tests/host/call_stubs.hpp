@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <functional>
@@ -25,11 +26,36 @@
 #include <vector>
 
 #define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U
-enum : uint32_t { dserver_callnum_checkin = 1, dserver_callnum_dummy = 2, dserver_callnum_sigprocess = 4, dserver_callnum_s2c = 0xdead, dserver_callnum_push_reply = 0xbadca11, dserver_callnum_dbg = 0x80000003U };
+enum : uint32_t {
+	dserver_callnum_checkin = 1,
+	dserver_callnum_dummy = 2,
+	dserver_callnum_sigprocess = 4,
+	dserver_callnum_interrupt_enter = 5,
+	dserver_callnum_mach_msg_overwrite = 6,
+	dserver_callnum_semaphore_wait = 7,
+	dserver_callnum_checkout = 8,
+	dserver_callnum_main_image_commit = 9,
+	dserver_callnum_csops_status = 10,
+	dserver_callnum_filesystem_identity = 11,
+	dserver_callnum_s2c = 0xdead,
+	dserver_callnum_push_reply = 0xbadca11,
+	dserver_callnum_dbg = 0x80000003U
+};
 #define DSERVER_VALID_CALLNUM_CASES case dserver_callnum_checkin: case dserver_callnum_dummy: case dserver_callnum_sigprocess: case dserver_callnum_dbg:
 #define DSERVER_CONSTRUCT_CASES CALL_CASE(dummy, DummyCall) CALL_CASE(sigprocess, SigprocessCall) CALL_CASE(dbg, DbgCall)
 
+constexpr uint32_t XSIM_DSERVER_CALLNUM_ADDFILESIGS = 0x5853000AU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID = 0x5853000BU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_REGISTER_BACKING_FD = 0x5853000CU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_UNTRACK_NAMED = 0x5853000DU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_MAP_NAMED = 0x5853000EU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY = 0x5853000FU;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA = 0x58530010U;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA = 0x58530011U;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS = 0x58530012U;
+
 typedef struct { uint32_t number; pid_t pid; pid_t tid; uint32_t architecture; } dserver_rpc_callhdr_t;
+typedef struct { uint32_t number; int32_t code; } dserver_rpc_replyhdr_t;
 typedef struct { dserver_rpc_callhdr_t header; struct { int lifetime_listener_pipe; uint64_t stack_hint; bool is_fork; int parent_pid; } body; } dserver_rpc_call_checkin_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dummy_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dbg_t;
@@ -44,9 +70,18 @@ typedef struct { dserver_rpc_callhdr_t header; struct {
 	bool has_exception_state;
 } body; } dserver_rpc_call_sigprocess_t;
 typedef struct { dserver_rpc_callhdr_t header; uint64_t reply; uint64_t reply_size; } dserver_rpc_call_push_reply_t;
+typedef struct { dserver_rpc_callhdr_t header; struct { int fd; uint64_t expected_epoch; } body; } dserver_rpc_call_filesystem_identity_t;
+typedef struct { dserver_rpc_replyhdr_t header; struct { uint64_t epoch; uint32_t low; uint32_t high; } body; } dserver_rpc_reply_filesystem_identity_t;
+typedef struct { dserver_rpc_callhdr_t header; struct { int image; uint64_t offset; uint64_t size; uint64_t header; } body; } dserver_rpc_call_main_image_commit_t;
+typedef struct { dserver_rpc_callhdr_t header; struct { pid_t pid; uint32_t operation; uint64_t output; uint64_t usersize; uint64_t audit; bool with_audit; } body; } dserver_rpc_call_csops_status_t;
+typedef struct { dserver_rpc_callhdr_t header; struct { uint64_t msg; uint64_t rcv_msg; } body; } dserver_rpc_call_mach_msg_overwrite_t;
+typedef struct { dserver_rpc_callhdr_t header; struct { uint32_t wait_name; } body; } dserver_rpc_call_semaphore_wait_t;
+typedef struct { dserver_rpc_callhdr_t header; struct { int exec_listener_pipe; } body; } dserver_rpc_call_checkout_t;
 
+using dtape_semaphore_t = void;
 static const char* dserver_callnum_to_string(uint32_t) { return "call"; }
 static void dtape_semaphore_up(void*) {}
+static inline void recordCallStat(uint32_t) {}
 
 struct NullBuf : std::streambuf { int overflow(int c) override { return c; } };
 static NullBuf nullBuf;
@@ -58,6 +93,7 @@ namespace DarlingServer {
 };
 struct LogStub {
 	bool enabled(DarlingServer::Log::Type) const { return true; }
+	bool isEnabled(DarlingServer::Log::Type) const { return false; }
 	std::ostream& debug() const { return nullStream; }
 	std::ostream& error() const { return nullStream; }
 	static constexpr const char* endLog = "";
@@ -86,6 +122,7 @@ namespace DarlingServer {
 		Address address() const { return addr; }
 		void setAddress(Address a) { addr = a; }
 		std::vector<int> descriptors() const { std::vector<int> r; for (int fd : fds) if (fd != -1) r.push_back(fd); return r; }
+		size_t descriptorCount() const { size_t n = 0; for (int fd : fds) if (fd != -1) ++n; return n; }
 		int extractDescriptorAtIndex(size_t index) {
 			for (size_t i = 0, present = 0; i < fds.size(); ++i) {
 				if (fds[i] == -1) continue;
@@ -124,6 +161,7 @@ namespace DarlingServer {
 		}
 		pid_t id() const { return _id; }
 		pid_t nsid() const { return _nsid; }
+		bool isDead() const { return false; }
 		bool readMemory(uint64_t, void*, uint64_t) { return true; }
 	};
 
@@ -159,6 +197,8 @@ namespace DarlingServer {
 		size_t _s2cStaleMappingLength = 0;
 		bool _s2cStaleMappingReusable = false;
 		void _s2cNoteStaleMapping(const Message&, size_t, bool) {}
+		void _recordReply(const char*, const Message* = nullptr, bool = false) {}
+		void _dumpReplyCollision(const Message&) {}
 		static void kernelAsync(std::function<void()>) {}
 	};
 	inline std::ostream& operator<<(std::ostream& o, const Thread&) { return o; }
@@ -170,6 +210,17 @@ namespace DarlingServer {
 			auto t = make();
 			if (t) m[id] = t;
 			return t;
+		}
+		std::optional<std::shared_ptr<T>> lookupEntryByID(pid_t id) const {
+			for (const auto& kv : m) {
+				if (kv.second && kv.second->id() == id) return kv.second;
+			}
+			return std::nullopt;
+		}
+		std::optional<std::shared_ptr<T>> lookupEntryByNSID(pid_t nsid) const {
+			auto it = m.find(nsid);
+			if (it != m.end() && it->second) return it->second;
+			return std::nullopt;
 		}
 	};
 	static Registry<Process> procs;
@@ -187,19 +238,53 @@ namespace DarlingServer {
 				throw std::runtime_error("injected monitor registration failure");
 			}
 		}
+		void sendRawReply(const Address&, const void*, size_t) {}
+	};
+
+	struct InlineMachMsgState {
+		static constexpr uint32_t kMagic = 0x584d494eU;
+		static constexpr size_t kMaxBytes = 4096;
+		bool active = false;
+		size_t recvWrittenEnd = 0;
+		bool sendValid = false;
+		uintptr_t sendBase = 0;
+		size_t sendLen = 0;
+		unsigned char sendBuf[kMaxBytes]{};
+		bool recvActive = false;
+		uintptr_t recvBase = 0;
+		size_t recvCap = 0;
+	};
+	struct XsimMachInlineReqMeta {
+		uint32_t magic;
+		uint16_t send_inline_len;
+		uint16_t recv_inline_cap;
 	};
 
 	struct Call {
 		enum class Number { InterruptEnter, Other };
 		virtual ~Call() = default;
-		Number number() const { return Number::Other; }
+		virtual Number number() const { return Number::Other; }
 		void processCall() {}
 		// the reply sent to a call refused before it entered a thread slot
 		inline static bool armingRefused = false;
 		inline static int basicReply = 0;
+		bool _transparentInterrupt = false;
+		std::shared_ptr<Process> _filesystemCaller;
+		bool _filesystemShape = false;
+		std::shared_ptr<Process> _authenticatedProcess;
+		bool _requestShapeValid = false;
+		bool _descriptorShapeValid = false;
+		uint32_t _semaphoreWaitName = 0;
+		bool _nonExecCheckout = false;
+		static void recordInlineMachEligible() {}
 		void markArmingRefused() { armingRefused = true; }
 		void sendBasicReply(int code) { basicReply = code; }
+		struct MachMsgOverwrite;
 		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
+	};
+	struct Call::MachMsgOverwrite : Call {
+		InlineMachMsgState st{};
+		InlineMachMsgState& mutableInlineMachState() { return st; }
 	};
 	struct DbgCall : Call {
 		DbgCall(std::shared_ptr<Thread>, dserver_rpc_call_dbg_t*, Message&&) {}
@@ -211,4 +296,46 @@ namespace DarlingServer {
 		dserver_rpc_call_sigprocess_t call;
 		SigprocessCall(std::shared_ptr<Thread>, dserver_rpc_call_sigprocess_t* c, Message&&): call(*c) {}
 	};
+}
+
+static inline void handleAddFileSigsCall(DarlingServer::Message&&) {}
+static inline void handleProcVerifyIdCall(DarlingServer::Message&&) {}
+static inline void handleRegisterBackingFdCall(DarlingServer::Message&&) {}
+static inline void handleUntrackNamedCall(DarlingServer::Message&&) {}
+static inline std::shared_ptr<DarlingServer::Call> handleMapNamedCall(DarlingServer::Message&&) { return nullptr; }
+static inline std::shared_ptr<DarlingServer::Call> handleMakeNamedCopyCall(DarlingServer::Message&&) { return nullptr; }
+static inline std::shared_ptr<DarlingServer::Call> handleRegisterCopyArenaCall(DarlingServer::Message&&) { return nullptr; }
+static inline std::shared_ptr<DarlingServer::Call> handleOpenCopyArenaCall(DarlingServer::Message&&) { return nullptr; }
+static inline std::shared_ptr<DarlingServer::Call> handleReleaseCopySlotsCall(DarlingServer::Message&&) { return nullptr; }
+static inline int xsimTranslateFilesystemErrno(int e) { return e; }
+struct FilesystemRegistryStub {
+	int lookup(int, bool, uint64_t, uint64_t&, uint32_t&, uint32_t&) { return 0; }
+};
+static FilesystemRegistryStub filesystemRegistry;
+static inline void sendMainImageCommitReply(const DarlingServer::Address&, int32_t, int32_t, uint64_t, uint64_t, uint64_t) {}
+struct MainImageCommitJob {
+	std::shared_ptr<DarlingServer::Process> process;
+	DarlingServer::Address replyAddr;
+	int imageFd = -1;
+	bool callerMain = false;
+	uint64_t offset = 0, size = 0;
+	uintptr_t header = 0;
+	pid_t linuxPid = 0, darwinPid = 0;
+};
+struct CsopsStatusJob {
+	std::shared_ptr<DarlingServer::Process> caller;
+	std::shared_ptr<DarlingServer::Thread> thread;
+	DarlingServer::Address replyAddr;
+	bool requestShapeValid = false;
+	pid_t headerPid = 0, linuxPid = 0, darwinPid = 0, pid = 0;
+	uint32_t operation = 0;
+	uint64_t output = 0, usersize = 0, audit = 0;
+	bool withAudit = false;
+};
+template<class J> struct PoolStub { void enqueue(J&&) {} };
+static inline PoolStub<MainImageCommitJob>& getMainImageCommitPool() {
+	static PoolStub<MainImageCommitJob> p; return p;
+}
+static inline PoolStub<CsopsStatusJob>& getCsopsStatusPool() {
+	static PoolStub<CsopsStatusJob> p; return p;
 }

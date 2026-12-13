@@ -626,6 +626,27 @@ bool DarlingServer::Thread::waitingForReply() const {
 
 static const auto microthreadLog = DarlingServer::Log("microthread");
 
+// a call of this thread's threw: nothing above the call would catch it, and std::terminate would end the server (and
+// with it every process). The call's process is ended instead, and said in the log. The reply can't be made up: each
+// call's has its own shape, and one may already have been sent.
+static void callThrew(DarlingServer::Thread* self, const char* what) {
+	auto process = self->process();
+	threadLog.error() << *self << ": a call threw (" << what << "); its process is ended, not the server" << threadLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
+static void processCallSafely(DarlingServer::Thread* self, DarlingServer::Call* call) {
+	try {
+		call->processCall();
+	} catch (const std::exception& e) {
+		callThrew(self, e.what());
+	} catch (...) {
+		callThrew(self, "(not a std::exception)");
+	}
+};
+
 // this runs in the context of the microthread (i.e. with the microthread's stack active)
 void DarlingServer::Thread::microthreadWorker() {
 #if DSERVER_ASAN
@@ -635,7 +656,7 @@ void DarlingServer::Thread::microthreadWorker() {
 
 	currentContinuation = nullptr;
 	currentThreadVar->makePendingCallActive();
-	currentThreadVar->_activeCall->processCall();
+	processCallSafely(currentThreadVar.get(), currentThreadVar->_activeCall.get());
 
 #ifdef __x86_64__
 	auto& curThread = xsimCurrentThreadVar();
@@ -873,12 +894,7 @@ void DarlingServer::Thread::doWork() {
 	if (runInline) {
 		currentContinuation = nullptr;
 		inlineCallActive = true;
-		try {
-			_activeCall->processCall();
-		} catch (...) {
-			inlineCallActive = false;
-			throw;
-		}
+		processCallSafely(this, _activeCall.get());
 		inlineCallActive = false;
 		_rwlock.lock();
 		goto doneWorking;
@@ -899,7 +915,7 @@ void DarlingServer::Thread::doWork() {
 		inlineCallActive = true;
 		inlineUseFiberReturn = true;
 		if (runInlineMach) {
-			_activeCall->processCall();
+			processCallSafely(this, _activeCall.get());
 		} else {
 			currentContinuation();
 		}
@@ -2177,12 +2193,8 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	}
 
 	if (_interruptedForSignal) {
-		if (_interrupts.top().savedReply) {
-			throw std::runtime_error("New reply would overwrite existing saved reply");
-		}
-
 		_recordReply("save-normal", &reply);
-		_interrupts.top().savedReply = std::move(reply);
+		_interrupts.top().savedReplies.push_back(std::move(reply));
 	} else if (_deferReplyForS2C) {
 		_deferredReply = std::move(reply);
 	} else if (!_dead) {
@@ -2209,12 +2221,8 @@ void DarlingServer::Thread::pushCallReplyRaw(std::shared_ptr<Call> expectedCall,
 		if (size > 0 && data != nullptr) {
 			std::memcpy(reply.data().data(), data, size);
 		}
-		if (_interrupts.top().savedReply) {
-			throw std::runtime_error("New reply would overwrite existing saved reply");
-		}
-
 		_recordReply("save-normal", &reply);
-		_interrupts.top().savedReply = std::move(reply);
+		_interrupts.top().savedReplies.push_back(std::move(reply));
 	} else if (_deferReplyForS2C) {
 		Message reply(size, 0);
 		reply.setAddress(address);
@@ -2413,14 +2421,12 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
 	{
 		std::unique_lock lock(currentThreadVar->_rwlock);
 
-		if (currentThreadVar->_pendingSavedReply) {
-			if (currentThreadVar->_interrupts.top().savedReply) {
-				throw std::runtime_error("Pending saved reply would overwrite saved reply");
-			}
-
-			currentThreadVar->_recordReply("pending-transfer", &*currentThreadVar->_pendingSavedReply);
-			currentThreadVar->_interrupts.top().savedReply = std::move(*currentThreadVar->_pendingSavedReply);
-			currentThreadVar->_pendingSavedReply = std::nullopt;
+		// replies the client pushed back before this interrupt was entered were sent before anything saved since
+		auto& savedReplies = currentThreadVar->_interrupts.top().savedReplies;
+		while (!currentThreadVar->_pendingSavedReplies.empty()) {
+			currentThreadVar->_recordReply("pending-transfer", &currentThreadVar->_pendingSavedReplies.back());
+			savedReplies.push_front(std::move(currentThreadVar->_pendingSavedReplies.back()));
+			currentThreadVar->_pendingSavedReplies.pop_back();
 		}
 
 		currentThreadVar->_interruptedForSignal = true;
@@ -2514,9 +2520,9 @@ void DarlingServer::Thread::_recordReply(const char* kind, const Message* messag
 }
 void DarlingServer::Thread::_dumpReplyCollision(const Message& incoming) {
  static Log captureLog("saved-reply-capture");
- _recordReply("collision-existing", &*_interrupts.top().savedReply, true);
+ if (!_interrupts.empty() && !_interrupts.top().savedReplies.empty()) _recordReply("collision-existing", &_interrupts.top().savedReplies.front(), true);
  _recordReply("collision-incoming", &incoming, true);
- if(_pendingSavedReply) _recordReply("collision-pending", &*_pendingSavedReply, true);
+ if (!_pendingSavedReplies.empty()) _recordReply("collision-pending", &_pendingSavedReplies.front(), true);
  _replyEvents.dump([&](const std::string& line){captureLog.warning()<<line<<captureLog.endLog;});
  SavedReplyCapture::dumpUnowned([&](const std::string& line){captureLog.warning()<<line<<captureLog.endLog;});
  // Resolve address to inode and sender FD only on collision, never on the hot path.

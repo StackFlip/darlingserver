@@ -47,6 +47,7 @@
 #include "region_backing.hpp"
 
 static DarlingServer::Server* sharedInstancePointer = nullptr;
+static DarlingServer::Log serverLog("server");
 
 struct DTapeHooks {
 	static void dtape_hook_thread_suspend(void* thread_context, dtape_thread_continuation_callback_f continuationCallback, void* continuationContext, libsimple_lock_t* unlockMe) {
@@ -766,7 +767,15 @@ void DarlingServer::Server::start() {
 
 			_inbox.drainTo(inboxBatch);
 			for (auto& msg : inboxBatch) {
-				auto call = DarlingServer::Call::callFromMessage(std::move(msg));
+				auto senderPid = msg.pid();
+				std::shared_ptr<DarlingServer::Call> call;
+				try {
+					call = DarlingServer::Call::callFromMessage(std::move(msg));
+				} catch (const std::exception& e) {
+					static uint64_t dropped = 0;
+					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
+					continue;
+				}
 				if (call) {
 					workBatch.push_back(ServerWorkItem{call->thread(), {}});
 				}

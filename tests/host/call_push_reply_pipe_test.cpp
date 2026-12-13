@@ -81,6 +81,31 @@ int main(int, char**) {
 	CHECK(clientRead(p[0]) == 1, "the client receives its byte for the second push");
 	close(p[0]);
 
+	// queued InterruptEnter in _pendingInterrupts (before it is promoted to _pendingCall) must accept push_reply
+	reset();
+	{
+		struct PendingInterruptCall : Call {
+			Number number() const override { return Number::InterruptEnter; }
+		};
+		threads.m[101]->_pendingInterrupts.push(std::make_shared<PendingInterruptCall>());
+	}
+	if (pipe2(p, O_NONBLOCK | O_CLOEXEC) != 0) return 2;
+	CHECK(!threw(pushReply(500, p[1], 32)), "push_reply with queued _pendingInterrupts and empty _interrupts is accepted");
+	CHECK(threads.m[101]->_pendingSavedReplies.size() == 1 && threads.m[101]->_pendingSavedReplies[0].bytes.size() == 32,
+		"queued interrupt stores pushed reply in _pendingSavedReplies");
+	CHECK(clientRead(p[0]) == 1, "the client receives its byte for queued interrupt push");
+	CHECK(clientRead(p[0]) == 0, "and then EOF: the server closed the pipe");
+	close(p[0]);
+
+	if (pipe2(p, O_NONBLOCK | O_CLOEXEC) != 0) return 2;
+	CHECK(!threw(pushReply(500, p[1], 40)), "a second push_reply while InterruptEnter is queued is accepted");
+	CHECK(threads.m[101]->_pendingSavedReplies.size() == 2 &&
+		threads.m[101]->_pendingSavedReplies[0].bytes.size() == 32 &&
+		threads.m[101]->_pendingSavedReplies[1].bytes.size() == 40,
+		"queued pending replies preserve push order");
+	CHECK(clientRead(p[0]) == 1, "the client receives its byte for the second queued push");
+	close(p[0]);
+
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
 }

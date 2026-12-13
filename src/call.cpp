@@ -2427,14 +2427,15 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		Message replyToSave(pushReplyCall->reply_size, 0);
 
 		// extract the reply-push synchronization pipe
+		// owned here so it is closed on every exit; the client is blocked on the read end and EOF releases it
 		const size_t pushDescCount = requestMessage.descriptorCount();
 		if (pushDescCount == 0) {
 			throw std::runtime_error("Failed to extract reply-push synchronization pipe");
 		}
-		auto pipeDesc = requestMessage.extractDescriptorAtIndex(pushDescCount - 1);
+		FD pipeDesc(requestMessage.extractDescriptorAtIndex(pushDescCount - 1));
 		char tmp = 1;
 
-		if (pipeDesc < 0) {
+		if (!pipeDesc) {
 			throw std::runtime_error("Failed to extract reply-push synchronization pipe");
 		}
 
@@ -2447,33 +2448,38 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 		replyToSave.setAddress(requestMessage.address());
 
+		bool pending = false;
 		{
 			std::unique_lock lock(thread->_rwlock);
-			if (thread->_pendingCall && thread->_pendingCall->number() == Call::Number::InterruptEnter) {
+			// the client can push more than one reply: e.g. when a signal arrives while it waits for the reply to
+			// interrupt_exit, the new interrupt_enter sees both that reply and the reply to the call the first signal
+			// interrupted (sent after interrupt_exit). all of them are kept, in order.
+			// the client pushes replies only while it waits for the reply to its latest interrupt_enter, so they belong to
+			// that interrupt. if we haven't started handling it yet, keep them for it.
+			if ((thread->_pendingCall && thread->_pendingCall->number() == Call::Number::InterruptEnter) || !thread->_pendingInterrupts.empty()) {
 				// this means the client got interrupted after we had already sent a reply for the interrupted call,
 				// the client saw this unexpected reply while waiting for interrupt_enter to respond and sent it back to us,
-				// and we received both calls (interrupt_enter and push_reply) at the same time
+				// and we received both calls (interrupt_enter and push_reply) at the same time.
+				// the interrupt_enter can also still be queued behind the call that sent the reply (see `Thread::setPendingCall`):
+				// the call has replied, but the interrupt is only scheduled once the call's microthread returns. the reply must
+				// not go to an interrupt that is already being handled: with none, it would be dropped (and the client would
+				// wait for it forever); for a nested interrupt, it would only be sent once the outer interrupt exits.
 				thread->_recordReply("save-pending", &replyToSave);
-				thread->_pendingSavedReply = std::move(replyToSave);
+				thread->_pendingSavedReplies.push_back(std::move(replyToSave));
+				pending = true;
 			} else {
 				if (thread->_interrupts.empty()) {
 					throw std::runtime_error("Client tried to push reply outside of interrupt");
 				}
-				if (thread->_interrupts.top().savedReply) {
-					thread->_dumpReplyCollision(replyToSave);
-					throw std::runtime_error("Client-pushed reply overwriting existing saved reply");
-				}
 				thread->_recordReply("save-client", &replyToSave);
-				thread->_interrupts.top().savedReply = std::move(replyToSave);
+				thread->_interrupts.top().savedReplies.push_back(std::move(replyToSave));
 			}
 		}
 
-		callLog.debug() << *thread << ": Saved client-pushed reply (" << ((thread->_pendingSavedReply) ? "pending" : "normal") << ")" << callLog.endLog;
+		callLog.debug() << *thread << ": Saved client-pushed reply (" << (pending ? "pending" : "normal") << ")" << callLog.endLog;
 
 		// write a byte to the pipe so the caller can continue
-		write(pipeDesc, &tmp, sizeof(tmp));
-		// and close it
-		close(pipeDesc);
+		write(pipeDesc.fd(), &tmp, sizeof(tmp));
 
 		return nullptr;
 	}
@@ -3376,16 +3382,26 @@ void DarlingServer::Call::InterruptExit::processCall() {
 	{
 		std::unique_lock lock(thread->_rwlock);
 
+		// an interrupt exit without a matching enter has nothing to restore; std::stack::top() on an empty
+		// stack is undefined behaviour
+		if (thread->_interrupts.empty()) {
+			static std::atomic<int> interrupt_imbalance_reported{0};
+			if (interrupt_imbalance_reported.fetch_add(1) < 16) {
+				callLog.error() << *thread << ": interrupt exit with no matching enter; nothing to restore"
+				    << callLog.endLog;
+			}
+			return;
+		}
+
 		auto tmp = std::move(thread->_interrupts.top());
 
 		thread->_recordReply("interrupt-pop");
 		thread->_interrupts.pop();
 
-		if (tmp.savedReply) {
+		for (auto& savedReply : tmp.savedReplies) {
 			callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
-			thread->_recordReply("send-saved", &*tmp.savedReply);
-			Server::sharedInstance().sendMessage(std::move(*tmp.savedReply));
-			tmp.savedReply = std::nullopt;
+			thread->_recordReply("send-saved", &savedReply);
+			Server::sharedInstance().sendMessage(std::move(savedReply));
 		}
 	}
 };
