@@ -615,7 +615,13 @@ private:
 public:
     std::recursive_mutex& mutex() const {return mutex_;}
     void reset() {std::lock_guard lock(mutex_);guarantee_=Guarantee::Unbound;record_=nullptr;generation_.clear();ranges_.reset();}
-    void invalidate(uint64_t at=0,uint64_t size=UINT64_MAX) {if(!ranges_.mayOverlap(at,size)) return; std::lock_guard lock(mutex_);if(ranges_.invalidate(at,size)) guarantee_=Guarantee::Invalid;}
+    bool invalidate(uint64_t at=0,uint64_t size=UINT64_MAX) {
+        if (!ranges_.mayOverlap(at,size)) return false;
+        std::lock_guard lock(mutex_);
+        if (!ranges_.invalidate(at,size)) return false;
+        guarantee_=Guarantee::Invalid;
+        return true;
+    }
     void prepareWritable(pid_t pid,uint64_t at,uint64_t size) {if(!ranges_.mayOverlap(at,size)) return; std::lock_guard lock(mutex_);if(ranges_.prepareWritable(pid,at,size)) guarantee_=Guarantee::Invalid;}
     void commitVerified(const CatalogRecord& r,const StartupIdentity& identity,const std::string& generation,
             const MainImageJoin& joined,uintptr_t header) {

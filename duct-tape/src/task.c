@@ -17,6 +17,7 @@
 #include <kern/sync_sema.h>
 #include <mach/mach_traps.h>
 #include <mach/mach_port.h>
+#include <darlingserver/port-batch.h>
 #include <ipc/ipc_hash.h>
 #include <ipc/ipc_object.h>
 #include <kern/kalloc.h>
@@ -50,6 +51,21 @@ dtape_task_t* dtape_task_for_proc(struct proc* proc) {
 };
 
 task_t kernel_task = NULL;
+
+int dtape_mach_port_deallocate_batch(const uint32_t* names, uint32_t count) {
+	if (!xsim_port_batch_size(count))
+		return KERN_INVALID_ARGUMENT;
+	ipc_space_t space = current_task()->itk_space;
+	kern_return_t first_error = KERN_SUCCESS;
+	// Each name represents one user reference. Never retry a partial batch.
+	for (uint32_t i = 0; i < count; ++i) {
+		kern_return_t result = mach_port_deallocate(space, names[i]);
+		if (first_error == KERN_SUCCESS)
+			first_error = result;
+	}
+	return first_error;
+}
+
 
 /* Real identities for this server namespace. Each actual fork/exec creates
  * a new dtape task; XNU also increments its shared pidversion counter at
@@ -112,6 +128,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	dtape_task_credential_state_init(task);
 	memset(&task->xnu_task, 0, sizeof(task->xnu_task));
 	task->sq_region = NULL;
+	task->sq_state = (dtape_sq_state_t){0};
 	struct dtape_proc* dproc = malloc(sizeof(struct dtape_proc));
 	if (!dproc) {
 		free(task);

@@ -196,6 +196,12 @@ static const dtape_sq_history_entry_t* sq_slot_tokens(dtape_sq_slot_t* slot, uin
 	return &region->history[region->gen % DSQ_TOKEN_HISTORY];
 }
 
+void dtape_sq_signing_changed(dtape_task_t* task)
+{
+	if (task)
+		sq_state_signing_changed(&task->sq_state);
+}
+
 bool dtape_sq_attach(dtape_task_t* task, void* s_map, void* q_map)
 {
 	dtape_sq_region_t* region = malloc(sizeof(*region));
@@ -227,6 +233,8 @@ bool dtape_sq_attach(dtape_task_t* task, void* s_map, void* q_map)
 	sq_record_tokens_locked(region);
 	dtape_sq_region_t* expected = NULL;
 	bool attached = __atomic_compare_exchange_n(&task->sq_region, &expected, region, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	if (attached)
+		sq_state_attach(&task->sq_state, &region->view.s->hdr);
 	task_unlock(&task->xnu_task);
 	if (!attached) {
 		lck_spin_destroy(&region->lock, LCK_GRP_NULL);
@@ -261,6 +269,7 @@ void dtape_sq_task_destroy(dtape_task_t* task)
 	if (!region) {
 		return;
 	}
+	sq_state_attach(&task->sq_state, NULL);
 	task->sq_region = NULL;
 
 	// the space has been terminated, so every port has left the mode

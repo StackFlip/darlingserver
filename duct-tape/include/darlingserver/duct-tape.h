@@ -167,6 +167,8 @@ void dtape_task_exec_credentials(dtape_task_t* task, const struct xsim_credentia
 int xsim_thread_credential_groups(dtape_task_t* task, dtape_thread_t* thread, uint32_t groups[16], uint32_t* count);
 int xsim_thread_credential_setgroups(dtape_task_t* task, dtape_thread_t* thread, uint32_t count, const uint32_t* groups, uint32_t gmuid, uint32_t origin);
 int xsim_credential_subject_capture(dtape_task_t* task, dtape_thread_t* thread, struct xsim_credential_subject* out);
+void dtape_sq_signing_changed(dtape_task_t* task);
+int dtape_mach_port_deallocate_batch(const uint32_t* names, uint32_t count);
 bool dtape_sq_attach(dtape_task_t* task, void* s_map, void* q_map);
 int dtape_thread_pthread_canceled(dtape_thread_t* thread, int action);
 bool dtape_thread_pthread_testcancel(dtape_thread_t* thread);

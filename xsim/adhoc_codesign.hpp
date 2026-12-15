@@ -420,12 +420,12 @@ public:
         ranges_.reset();
     }
 
-    void invalidate(uint64_t at = 0, uint64_t size = UINT64_MAX) {
-        if (!ranges_.mayOverlap(at, size)) return;
+    bool invalidate(uint64_t at = 0, uint64_t size = UINT64_MAX) {
+        if (!ranges_.mayOverlap(at, size)) return false;
         std::lock_guard lock(mutex_);
-        if (ranges_.invalidate(at, size)) {
-            valid_ = false;
-        }
+        if (!ranges_.invalidate(at, size)) return false;
+        valid_ = false;
+        return true;
     }
 
     void prepareWritable(pid_t pid, uint64_t at, uint64_t size) {

@@ -2,6 +2,7 @@
 # Usage: tests/run-host.sh <test> [source-root]
 #
 # Builds tests/host/<test>_test.cpp and runs it. No darlingserver build is needed.
+#   sq_state   exercises task counters, batch framing and the real deallocation loop.
 #   message_*  links <source-root>/src/message.cpp, compiled unchanged (real sockets, real MessageQueue).
 #   workqueue_*  header-only: includes <source-root>/internal-include/darlingserver/workers.hpp unchanged;
 #              SINGLE_THREADED=0 builds it as the multi-threaded queue.
@@ -67,6 +68,12 @@ trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
+	sq_state)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/task.c" dtape_mach_port_deallocate_batch > "$work/batch.inc"
+		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
+			-I"$root/include" -I"$root/duct-tape/internal-include" -DBATCH_INC="\"$work/batch.inc\"" \
+			-o "$work/t" "$here/host/sq_state_test.c"
+		;;
 	message_*)
 		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/message.cpp" "$here/host/log_stub.cpp"
 		;;

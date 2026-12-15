@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_DUCT_TAPE_TASK_H_
 
 #include <kern/task.h>
+#include <darlingserver/duct-tape/sq_state.h>
 #include <xsim-credentials.h>
 
 #include <darlingserver/rpc.h>
@@ -21,6 +22,7 @@ struct dtape_task {
 	bool has_sigexc;
 	struct proc* bsd_proc;
 	struct dtape_sq_region* sq_region;
+	dtape_sq_state_t sq_state;
 	uint64_t dyld_info_addr;
 	uint64_t dyld_info_length;
 	dtape_mutex_t dyld_info_lock;

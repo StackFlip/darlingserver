@@ -149,6 +149,10 @@ static void dtape_thread_interrupt_wait_locked(thread_t xthread) {
 void dtape_thread_destroy(dtape_thread_t* thread) {
 	dtape_log_debug("%llu: thread being destroyed", thread->xnu_thread.thread_id);
 
+	// A dying thread may never send interrupt_exit for its last frames.
+	while (LIST_FIRST(&thread->user_states) != &thread->default_state)
+		dtape_thread_sigexc_exit(thread);
+
 	dtape_psynch_thread_destroy(thread);
 
 	// this next section uses code adapted from XNU's thread_deallocate_complete() in osfmk/kern/thread.c
@@ -243,8 +247,24 @@ void* dtape_thread_context(dtape_thread_t* thread) {
 	return thread->context;
 };
 
+static kern_return_t thread_set_state_internal(thread_t, int, thread_state_t, mach_msg_type_number_t);
+
+kern_return_t thread_set_state(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t count) {
+	if (!thread)
+		return KERN_INVALID_ARGUMENT;
+	kern_return_t result = thread_set_state_internal(thread, flavor, state, count);
+	if (result == KERN_SUCCESS)
+		sq_state_latch(&dtape_task_for_xnu_task(thread->task)->sq_state);
+	return result;
+}
+
 int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_state_address, uintptr_t float_state_address) {
 	dtape_task_t* task = dtape_task_for_thread(thread);
+
+	// Loading a temporary signal frame is not a thread_set_state request.
+	// If the load touches the persistent default state it must latch too.
+	kern_return_t (*load)(thread_t, int, thread_state_t, mach_msg_type_number_t) =
+		LIST_FIRST(&thread->user_states) == &thread->default_state ? thread_set_state : thread_set_state_internal;
 
 #if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
@@ -255,8 +275,8 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, x86_THREAD_STATE64_COUNT);
-		thread_set_state(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, x86_FLOAT_STATE64_COUNT);
+		load(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, x86_THREAD_STATE64_COUNT);
+		load(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, x86_FLOAT_STATE64_COUNT);
 	} else if (task->architecture == dserver_rpc_architecture_i386) {
 		x86_thread_state32_t tstate;
 		x86_float_state32_t fstate;
@@ -265,8 +285,8 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, x86_THREAD_STATE32_COUNT);
-		thread_set_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
+		load(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, x86_THREAD_STATE32_COUNT);
+		load(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
 	} else
 #endif
 #if __aarch64__
@@ -278,8 +298,8 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, ARM_THREAD_STATE64_COUNT);
-		thread_set_state(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, ARM_NEON_STATE64_COUNT);
+		load(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, ARM_THREAD_STATE64_COUNT);
+		load(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, ARM_NEON_STATE64_COUNT);
 	} else
 #endif
 	{
@@ -561,6 +581,7 @@ void dtape_thread_sigexc_enter2(dtape_thread_t* thread) {
 	// the interrupted call is done; waits in the signal handler's own calls are not interrupted
 	thread->interrupt_deferred = false;
 	thread->wait_restart = false;
+	sq_state_frame(&dtape_task_for_thread(thread)->sq_state, true);
 	LIST_INSERT_HEAD(&thread->user_states, new_user_state, link);
 	thread_unlock(&thread->xnu_thread);
 };
@@ -571,12 +592,14 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 	thread_lock(&thread->xnu_thread);
 	user_state = LIST_FIRST(&thread->user_states);
 	LIST_REMOVE(user_state, link);
+	sq_state_frame(&dtape_task_for_thread(thread)->sq_state, false);
 	thread_unlock(&thread->xnu_thread);
 
 	free(user_state);
 };
 
 void dtape_thread_dying(dtape_thread_t* thread) {
+	sq_state_dying(&dtape_task_for_thread(thread)->sq_state);
 	thread_lock(&thread->xnu_thread);
 	dtape_thread_interrupt_wait_locked(&thread->xnu_thread);
 	thread->xnu_thread.active = FALSE;
@@ -789,8 +812,8 @@ void thread_syscall_return(kern_return_t ret) {
 	__builtin_unreachable();
 };
 
-kern_return_t
-thread_set_state(
+static kern_return_t
+thread_set_state_internal(
     register thread_t       thread,
     int                     flavor,
     thread_state_t          state,
@@ -1468,7 +1491,7 @@ kern_return_t act_get_state_to_user(thread_t thread, int flavor, thread_state_t 
 };
 
 kern_return_t act_set_state_from_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t count) {
-	dtape_stub_unsafe();
+	return thread_set_state_from_user(thread, flavor, state, count);
 };
 
 kern_return_t thread_abort(thread_t thread) {

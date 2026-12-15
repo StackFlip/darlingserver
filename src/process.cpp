@@ -273,10 +273,22 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (isWrite) { _catalogMain.invalidate(remoteAddress,length); _adhocMain.invalidate(remoteAddress,length); _signedInstalldMain.invalidate(remoteAddress,length); _signedSpringBoardMain.invalidate(remoteAddress,length); }
-	if (isWrite && _signedLsdMain.invalidate(remoteAddress,length))
-        processLog.info() << "XSIM_LSD_INVALIDATE pid=" << id() << " reason=server-process-vm-writev address="
-            << remoteAddress << " length=" << length << processLog.endLog;
+	if (isWrite) {
+		bool changed = _catalogMain.invalidate(remoteAddress, length);
+		changed |= _adhocMain.invalidate(remoteAddress, length);
+		changed |= _signedInstalldMain.invalidate(remoteAddress, length);
+		changed |= _signedSpringBoardMain.invalidate(remoteAddress, length);
+		if (_signedLsdMain.invalidate(remoteAddress, length)) {
+			changed = true;
+			processLog.info() << "XSIM_LSD_INVALIDATE pid=" << id() << " reason=server-process-vm-writev address="
+				<< remoteAddress << " length=" << length << processLog.endLog;
+		}
+		if (changed) {
+			std::shared_lock lock(_rwlock, std::defer_lock);
+			if (!alreadyLocked) lock.lock();
+			dtape_sq_signing_changed(_dtapeTask);
+		}
+	}
 
 	if (auto curThread = Thread::currentThread();
 	    curThread && curThread->process().get() == this) {
@@ -458,6 +470,7 @@ void DarlingServer::Process::_openStartupLocked(bool witnessedExec) {
     }
     if (!witnessedExec && !witnessedRoot) return;
     _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+    dtape_sq_signing_changed(_dtapeTask);
     int error = EOVERFLOW;
     if (_startupEpoch != UINT64_MAX) {
         ++_startupEpoch;
@@ -648,6 +661,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         auto identity = _startupIdentityLocked();
         epoch = identity.epoch; auditPid = identity.auditPid; auditVersion = identity.auditVersion;
     }
+    dtape_sq_signing_changed(_dtapeTask);
     auto receipt = _startupBinding.receipt();
     processLog.info() << "XSIM_MAIN_RECEIPT pid=" << _pid << " nspid=" << _nspid
         << " process=" << _eid << " epoch=" << epoch << " audit_pid=" << auditPid
@@ -688,6 +702,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
     if (!caller) return -3;
     if (operation == Xsim::signingPrepareWritable) {
         if (pid || withAudit) return -22;
+        std::shared_lock lock(caller->_rwlock);
         caller->_catalogMain.prepareWritable(caller->id(),output,usersize);
         caller->_adhocMain.prepareWritable(caller->id(),output,usersize);
         caller->_signedInstalldMain.prepareWritable(caller->id(),output,usersize);
@@ -695,6 +710,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         if (caller->_signedLsdMain.prepareWritable(caller->id(),output,usersize))
             processLog.info() << "XSIM_LSD_INVALIDATE pid=" << caller->id() << " reason=prepare-writable address="
                 << output << " length=" << usersize << processLog.endLog;
+        dtape_sq_signing_changed(caller->_dtapeTask);
         return 0;
     }
     if (operation != 0 && operation != 11 && operation != 14 && operation != 5 && operation != 1 &&
@@ -754,7 +770,11 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             auto r=target->_catalogMain.current(current,Xsim::SignatureCatalog::get().generation);
             std::vector<unsigned char> bytes; int result=0;
             const char* entSource = "absent";
-            if(operation==1) {if(target!=caller)return -45;target->_catalogMain.invalidate();}
+            if(operation==1) {
+                if(target!=caller)return -45;
+                target->_catalogMain.invalidate();
+                dtape_sq_signing_changed(target->_dtapeTask);
+            }
             else if(operation==11||operation==14) result=Xsim::identityBytes(true,operation==11?r->identifier.c_str():(r->team.empty()?nullptr:r->team.c_str()),usersize,bytes);
             else if(operation==5) {
                 if(usersize!=20) result=22;
@@ -816,6 +836,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
             if(operation==1) {
                 if(target!=caller) return -45;
                 target->_adhocMain.invalidate();
+                dtape_sq_signing_changed(target->_dtapeTask);
             } else if(operation==11||operation==14) {
                 result=Xsim::identityBytes(true,operation==11?adhoc->identifier.c_str():(adhoc->team.empty()?nullptr:adhoc->team.c_str()),usersize,bytes);
             } else if(operation==5) {
@@ -877,7 +898,9 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         if (!(targetIdentity == target->_startupIdentityLocked())) return -45;
         if (operation == 1) {
             if (target != caller) return -45;
-            target->_catalogMain.invalidate(); target->_adhocMain.invalidate(); target->_signedLsdMain.invalidate(); target->_signedInstalldMain.invalidate(); target->_signedSpringBoardMain.invalidate(); return 0;
+            target->_catalogMain.invalidate(); target->_adhocMain.invalidate(); target->_signedLsdMain.invalidate(); target->_signedInstalldMain.invalidate(); target->_signedSpringBoardMain.invalidate();
+            dtape_sq_signing_changed(target->_dtapeTask);
+            return 0;
         }
         const bool installdValid=target->_signedInstalldMain.valid();
         const bool lsdValid=target->_signedLsdMain.valid();
@@ -1036,6 +1059,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
     if (mainThread && _mainCheckinSeen) {
         _productionAppleMain = false;
         _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+        dtape_sq_signing_changed(_dtapeTask);
         clearRegisteredBackings();
         clearNamedMappings();
         std::lock_guard<std::mutex> fdLock(_procFdLock);
@@ -1235,6 +1259,7 @@ Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
     if (observed.state == Xsim::ExecWitness::State::Replaced) {
         _productionAppleMain = false;
         _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+        dtape_sq_signing_changed(_dtapeTask);
         if (_execDarling) _markExecReplacement();
     } else if (_execFailureSeen && observed.state == Xsim::ExecWitness::State::OldMmActive && !observed.error) {
         // OldMmActive includes a genuine exec with a separate CLONE_VM retainer.
@@ -2532,6 +2557,7 @@ void DarlingServer::Process::notifyDead() {
 		_dead = true;
         _productionAppleMain = false;
         _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
+        dtape_sq_signing_changed(_dtapeTask);
         _execWitness.reset();
         _execTransaction = 0;
         _execListener.reset();

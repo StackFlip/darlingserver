@@ -52,6 +52,7 @@ constexpr uint32_t XSIM_DSERVER_CALLNUM_MAP_NAMED = 0x5853000EU;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY = 0x5853000FU;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA = 0x58530010U;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA = 0x58530011U;
+constexpr uint32_t XSIM_DSERVER_CALLNUM_MACH_PORT_DEALLOCATE_BATCH = 0x58530013U;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS = 0x58530012U;
 
 typedef struct { uint32_t number; pid_t pid; pid_t tid; uint32_t architecture; } dserver_rpc_callhdr_t;
@@ -306,6 +307,7 @@ static inline std::shared_ptr<DarlingServer::Call> handleMapNamedCall(DarlingSer
 static inline std::shared_ptr<DarlingServer::Call> handleMakeNamedCopyCall(DarlingServer::Message&&) { return nullptr; }
 static inline std::shared_ptr<DarlingServer::Call> handleRegisterCopyArenaCall(DarlingServer::Message&&) { return nullptr; }
 static inline std::shared_ptr<DarlingServer::Call> handleOpenCopyArenaCall(DarlingServer::Message&&) { return nullptr; }
+static inline std::shared_ptr<DarlingServer::Call> handleMachPortDeallocateBatch(DarlingServer::Message&&) { return nullptr; }
 static inline std::shared_ptr<DarlingServer::Call> handleReleaseCopySlotsCall(DarlingServer::Message&&) { return nullptr; }
 static inline int xsimTranslateFilesystemErrno(int e) { return e; }
 struct FilesystemRegistryStub {

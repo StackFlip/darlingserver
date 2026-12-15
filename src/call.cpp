@@ -20,6 +20,7 @@
 
 #define _GNU_SOURCE 1
 #include <darlingserver/call.hpp>
+#include <darlingserver/port-batch.h>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
 #include <sys/mman.h>
@@ -304,6 +305,8 @@ const char* callStatName(uint32_t raw) {
 	if (raw == XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA) {
 		return "XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA";
 	}
+	if (raw == XSIM_DSERVER_CALLNUM_MACH_PORT_DEALLOCATE_BATCH)
+		return "XSIM_DSERVER_CALLNUM_MACH_PORT_DEALLOCATE_BATCH";
 	if (raw == XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS) {
 		return "XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS";
 	}
@@ -929,6 +932,53 @@ static_assert(sizeof(dserver_s2c_reply_msync_t) == 28, "unexpected dserver_s2c_r
 void sendVmFastReply(const DarlingServer::Address& replyAddr, uint32_t number, int32_t code) {
 	xsim_vm_fast_reply_t payload{number, code};
 	DarlingServer::Server::sharedInstance().sendRawReply(replyAddr, &payload, sizeof(payload));
+}
+
+class MachPortDeallocateBatch final : public DarlingServer::Call, public std::enable_shared_from_this<MachPortDeallocateBatch> {
+public:
+	MachPortDeallocateBatch(std::shared_ptr<DarlingServer::Thread> thread,
+			DarlingServer::Address address, dserver_rpc_callhdr_t* header,
+			const void* payload, size_t length)
+		: Call(std::move(thread), address, header) {
+		std::memcpy(&_batch, payload, length);
+	}
+
+	Number number() const override {
+		return static_cast<Number>(XSIM_DSERVER_CALLNUM_MACH_PORT_DEALLOCATE_BATCH);
+	}
+
+	void processCall() override {
+		const int result = dtape_mach_port_deallocate_batch(_batch.names, _batch.count);
+		dserver_rpc_replyhdr_t reply{static_cast<dserver_callnum_t>(number()), result};
+		if (auto thread = _thread.lock())
+			thread->pushCallReplyRaw(shared_from_this(), _replyAddress, &reply, sizeof(reply));
+		else
+			Call::sendReplyRaw(_replyAddress, &reply, sizeof(reply));
+	}
+
+private:
+	xsim_port_batch_t _batch;
+};
+
+std::shared_ptr<DarlingServer::Call> handleMachPortDeallocateBatch(DarlingServer::Message&& message) {
+	static_assert(sizeof(dserver_rpc_callhdr_t) + sizeof(xsim_port_batch_t) <= 2304);
+	auto* header = reinterpret_cast<dserver_rpc_callhdr_t*>(message.data().data());
+	const auto* payload = message.data().data() + sizeof(*header);
+	const size_t length = message.data().size() - sizeof(*header);
+	if (message.descriptorCount() || !xsim_port_batch_valid(payload, length)) {
+		sendVmFastReply(message.address(), header->number, -EINVAL);
+		return nullptr;
+	}
+	auto process = DarlingServer::processRegistry().lookupEntryByID(message.pid());
+	auto thread = DarlingServer::threadRegistry().lookupEntryByNSID(header->tid);
+	if (!process || !*process || (*process)->nsid() != header->pid || (*process)->isDead() ||
+			!thread || !*thread || (*thread)->process() != *process) {
+		sendVmFastReply(message.address(), header->number, -ESRCH);
+		return nullptr;
+	}
+	auto call = std::make_shared<MachPortDeallocateBatch>(*thread, message.address(), header, payload, length);
+	(*thread)->setPendingCall(call);
+	return call;
 }
 
 void handleRegisterBackingFdCall(DarlingServer::Message&& requestMessage) {
@@ -2157,6 +2207,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	dserver_rpc_callhdr_t* header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	recordCallStat(header->number);
+	if (header->number == XSIM_DSERVER_CALLNUM_MACH_PORT_DEALLOCATE_BATCH)
+		return handleMachPortDeallocateBatch(std::move(requestMessage));
 	if (header->number == XSIM_DSERVER_CALLNUM_ADDFILESIGS) {
 		handleAddFileSigsCall(std::move(requestMessage));
 		return nullptr;

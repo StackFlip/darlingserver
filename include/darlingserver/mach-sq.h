@@ -91,6 +91,7 @@ extern "C" {
 #define DSQ_CLOSE_OTHER     3 // any other reason (set membership, a knote, a notification request, ...)
 
 // S header flags
+#define DSQ_FLAG_TASK_STATE 0x2 // server publishes the task counters below
 #define DSQ_FLAG_POISONED 0x1 // the server found an inconsistency; nothing may use the region any more
 
 // head word:
@@ -161,7 +162,11 @@ typedef struct dsq_s_header {
 	uint32_t token_gen;  // the current generation
 	uint32_t names_seq;  // seqlock of the name table (odd while the server writes it)
 	dsq_token_entry_t tokens[DSQ_TOKEN_HISTORY];
-	uint8_t pad[1024 - 32 - DSQ_TOKEN_HISTORY * sizeof(dsq_token_entry_t)];
+	// Server release-stores, client acquire-loads. Older servers leave the flag clear.
+	uint32_t thread_state_dirty; // active signal frames, bit 31 latches explicit state writes
+	uint32_t thread_death_gen;
+	uint32_t cs_state_gen;
+	uint8_t pad[1024 - 44 - DSQ_TOKEN_HISTORY * sizeof(dsq_token_entry_t)];
 } dsq_s_header_t;
 
 typedef struct dsq_name_entry {
@@ -221,6 +226,12 @@ typedef struct dsq_q_region {
 #define DSQ_PAGE_ROUND(x) (((x) + 4095) & ~(size_t)4095)
 #define DSQ_S_SIZE DSQ_PAGE_ROUND(sizeof(dsq_s_region_t))
 #define DSQ_Q_SIZE DSQ_PAGE_ROUND(sizeof(dsq_q_region_t))
+
+#ifdef __cplusplus
+static_assert(sizeof(dsq_s_header_t) == 1024 && DSQ_S_SIZE == 135168, "shared queue ABI");
+#else
+_Static_assert(sizeof(dsq_s_header_t) == 1024 && DSQ_S_SIZE == 135168, "shared queue ABI");
+#endif
 
 typedef struct dsq_view {
 	dsq_s_region_t* s;
