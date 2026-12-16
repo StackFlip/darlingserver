@@ -2,6 +2,7 @@
 # Usage: tests/run-host.sh <test> [source-root]
 #
 # Builds tests/host/<test>_test.cpp and runs it. No darlingserver build is needed.
+#   sync_ipc   checks special reply workloop handoff and destination teardown.
 #   sq_state   exercises task counters, batch framing and the real deallocation loop.
 #   message_*  links <source-root>/src/message.cpp, compiled unchanged (real sockets, real MessageQueue).
 #   workqueue_*  header-only: includes <source-root>/internal-include/darlingserver/workers.hpp unchanged;
@@ -68,6 +69,11 @@ trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
+	sync_ipc)
+		sh "$here/host/sync-ipc-inc.sh" "$root" > "$work/sync-ipc.inc"
+		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
+			-fno-sanitize-recover=undefined -I"$work" -o "$work/t" "$here/host/sync_ipc_test.c"
+		;;
 	sq_state)
 		"$here/host/extract-static.sh" "$root/duct-tape/src/task.c" dtape_mach_port_deallocate_batch > "$work/batch.inc"
 		sed -n '/^kern_return_t thread_set_state(.*{/,/^}/p' "$root/duct-tape/src/thread.c" >> "$work/batch.inc"

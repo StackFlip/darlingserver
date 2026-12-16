@@ -13,8 +13,12 @@
  * knote and relinks it to the new one (ipc_pset.c:643-658; ipc_port.c:
  * 2085-2089,2106-2107,2129-2133,2150-2155). The old knote keeps its own port
  * reference (ipc_pset.c:419-422); its detach neuters the linkage only while
- * the port still names that knote (ipc_pset.c:507-513,543-548). All other
- * linked states remain unsupported.
+ * the port still names that knote (ipc_pset.c:507-513,543-548).
+ * Like XNU filt_wlattach_sync_ipc, accept PORT_SYNC_LINK_PORT after a
+ * sync receive links the reply to its destination. The XNU helper
+ * ipc_port_adjust_special_reply_port_locked redirects the receive turnstile
+ * to the workloop, then drops the destination send turnstile and port
+ * references after unlocking. STASH and RCV_THREAD remain unsupported.
  */
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/duct-tape/task.h>
@@ -64,6 +68,7 @@ static int target_live(thread_t target,dtape_task_t *task)
 static bool attachable_link(ipc_port_t port)
 {
     return port->ip_sync_link_state==PORT_SYNC_LINK_NO_LINKAGE ||
+        port->ip_sync_link_state==PORT_SYNC_LINK_PORT ||
         port->ip_sync_link_state==PORT_SYNC_LINK_WORKLOOP_KNOTE;
 }
 
