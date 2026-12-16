@@ -95,6 +95,7 @@ typedef struct dtape_sq_history_entry {
 } dtape_sq_history_entry_t;
 
 typedef struct dtape_sq_region {
+	struct dtape_sq_region* next;
 	lck_spin_t lock;
 	dsq_view_t view;
 	bool poisoned;
@@ -202,6 +203,42 @@ void dtape_sq_signing_changed(dtape_task_t* task)
 		sq_state_signing_changed(&task->sq_state);
 }
 
+void dtape_sq_sandbox(dtape_task_t* task, bool unconfined, bool tracing)
+{
+	if (task)
+		sq_state_sandbox(&task->sq_state, unconfined, tracing);
+}
+
+// Pin mappings during infrequent catalog and statistics walks. No allocation,
+// callbacks or task locks while holding this lock.
+static dtape_sq_region_t* regions;
+static bool walking;
+static uint64_t retired_hits;
+static void regions_lock(void)
+{
+	while (__atomic_test_and_set(&walking, __ATOMIC_ACQUIRE)) {}
+}
+
+void dtape_sq_catalog_changed(void)
+{
+	regions_lock();
+	for (dtape_sq_region_t* r = regions; r; r = r->next)
+		dtape_sq_signing_changed(r->task);
+	__atomic_clear(&walking, __ATOMIC_RELEASE);
+}
+
+void dtape_sq_stats(uint32_t* latched, uint64_t* hits)
+{
+	regions_lock();
+	*hits = retired_hits;
+	*latched = 0;
+	for (dtape_sq_region_t* r = regions; r; r = r->next) {
+		*hits += __atomic_load_n(&r->view.q->synthesized_hits, __ATOMIC_RELAXED);
+		*latched |= __atomic_load_n(&r->view.s->hdr.thread_state_dirty, __ATOMIC_ACQUIRE) >> 31;
+	}
+	__atomic_clear(&walking, __ATOMIC_RELEASE);
+}
+
 bool dtape_sq_attach(dtape_task_t* task, void* s_map, void* q_map)
 {
 	dtape_sq_region_t* region = malloc(sizeof(*region));
@@ -233,8 +270,13 @@ bool dtape_sq_attach(dtape_task_t* task, void* s_map, void* q_map)
 	sq_record_tokens_locked(region);
 	dtape_sq_region_t* expected = NULL;
 	bool attached = __atomic_compare_exchange_n(&task->sq_region, &expected, region, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-	if (attached)
+	if (attached) {
+		regions_lock();
+		region->next = regions;
+		regions = region;
 		sq_state_attach(&task->sq_state, &region->view.s->hdr);
+		__atomic_clear(&walking, __ATOMIC_RELEASE);
+	}
 	task_unlock(&task->xnu_task);
 	if (!attached) {
 		lck_spin_destroy(&region->lock, LCK_GRP_NULL);
@@ -269,6 +311,13 @@ void dtape_sq_task_destroy(dtape_task_t* task)
 	if (!region) {
 		return;
 	}
+	regions_lock();
+	dtape_sq_region_t** link = &regions;
+	while (*link != region)
+		link = &(*link)->next;
+	*link = region->next;
+	retired_hits += __atomic_load_n(&region->view.q->synthesized_hits, __ATOMIC_RELAXED);
+	__atomic_clear(&walking, __ATOMIC_RELEASE);
 	sq_state_attach(&task->sq_state, NULL);
 	task->sq_region = NULL;
 

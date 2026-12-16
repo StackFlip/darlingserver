@@ -166,7 +166,8 @@ typedef struct dsq_s_header {
 	uint32_t thread_state_dirty; // active signal frames, bit 31 latches explicit state writes
 	uint32_t thread_death_gen;
 	uint32_t cs_state_gen;
-	uint8_t pad[1024 - 44 - DSQ_TOKEN_HISTORY * sizeof(dsq_token_entry_t)];
+	uint32_t sandbox_state_gen;
+	uint8_t pad[1024 - 48 - DSQ_TOKEN_HISTORY * sizeof(dsq_token_entry_t)];
 } dsq_s_header_t;
 
 typedef struct dsq_name_entry {
@@ -219,6 +220,7 @@ typedef struct dsq_q_region {
 	dsq_word_t returned_top DSQ_ALIGN(64);
 	// ready-order stamps (never 0, wrapping): incremented by the task and by the server
 	uint32_t stamp DSQ_ALIGN(64);
+	uint64_t synthesized_hits; // Client diagnostics only. Uses existing alignment padding.
 	uint16_t free_next[DSQ_TNODES] DSQ_ALIGN(64);
 	dsq_node_t nodes[DSQ_TNODES] DSQ_ALIGN(64);
 } DSQ_ALIGN(64) dsq_q_region_t;

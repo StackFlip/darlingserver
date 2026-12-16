@@ -173,6 +173,7 @@ namespace DarlingServer {
 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 		std::string _cachedVchrootPath;
 		std::shared_ptr<FD> _vchrootDescriptor;
+		mutable std::mutex _taskPublicationLock;
 		dtape_task_t* _dtapeTask;
 		std::weak_ptr<Process> _parentProcess;
 		bool _startSuspended = false;
@@ -204,6 +205,7 @@ namespace DarlingServer {
 		struct SandboxFork { uint64_t parentGeneration=0, childGeneration=0, bornAfter=0, expires=0; bool bound=false; std::weak_ptr<Process> child; };
 		std::unordered_map<uint64_t, SandboxFork> _sandboxForks;
 		void _initializeSandboxRoot();
+		void _publishSandbox();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -213,7 +215,7 @@ namespace DarlingServer {
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
-		bool _dead = false;
+		std::atomic<bool> _dead{false};
 		std::shared_ptr<Process> _selfReference = nullptr;
 
   static std::atomic<uint64_t> _watchBirthCounter;

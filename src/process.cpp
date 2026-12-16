@@ -241,7 +241,8 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	const auto func = isWrite ? process_vm_writev : process_vm_readv;
 	static DarlingServer::Log processMemoryAccessLog("procmem");
 
-	if (alreadyLocked ? _dead : isDead()) {
+	(void)alreadyLocked;
+	if (_dead.load()) {
 		if (!quiet) processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
@@ -284,8 +285,7 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 				<< remoteAddress << " length=" << length << processLog.endLog;
 		}
 		if (changed) {
-			std::shared_lock lock(_rwlock, std::defer_lock);
-			if (!alreadyLocked) lock.lock();
+			std::lock_guard lock(_taskPublicationLock);
 			dtape_sq_signing_changed(_dtapeTask);
 		}
 	}
@@ -518,6 +518,10 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
     const uint64_t tCommitLock0 = profilePhases ? xsim_dserver_mono_ns() : 0;
     std::unique_lock<std::mutex> commitGuard(_startupCommitLock);
     std::shared_lock lock(_rwlock);
+    struct PublishCommit {
+        dtape_task_t* task;
+        ~PublishCommit() { dtape_sq_signing_changed(task); }
+    } publish{_dtapeTask};
     if (profilePhases) {
         xsim_dserver_record_phase_stat(5, xsim_dserver_mono_ns() - tCommitLock0);
     }
@@ -661,7 +665,6 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         auto identity = _startupIdentityLocked();
         epoch = identity.epoch; auditPid = identity.auditPid; auditVersion = identity.auditVersion;
     }
-    dtape_sq_signing_changed(_dtapeTask);
     auto receipt = _startupBinding.receipt();
     processLog.info() << "XSIM_MAIN_RECEIPT pid=" << _pid << " nspid=" << _nspid
         << " process=" << _eid << " epoch=" << epoch << " audit_pid=" << auditPid
@@ -1128,7 +1131,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 		// replace the old task with a new task that inherits from it
 		auto oldTask = _dtapeTask;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
-		_dtapeTask = newTask;
+		{ std::lock_guard publication(_taskPublicationLock); _dtapeTask = newTask; }
 		Thread::refreshCurrentDtapeCache();
 		if (_execCredentialSet) dtape_task_exec_credentials(newTask, &_execCredential);
 		_execCredentialSet = false;
@@ -1203,6 +1206,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 		_openStartupLocked(didExec);
 	}
 	_pendingReplacement = false;
+	_publishSandbox();
 	_wakeExecWaitersLocked();
 
 	lock.unlock();
@@ -1233,6 +1237,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 void DarlingServer::Process::_markExecReplacement() {
     if (_pendingReplacement) return;
     _pendingReplacement = true;
+    _publishSandbox();
     clearRegisteredBackings();
     clearNamedMappings();
     {
@@ -2555,6 +2560,7 @@ void DarlingServer::Process::notifyDead() {
 				<< " path=" << _executablePath << processLog.endLog;
 		}
 		_dead = true;
+		_publishSandbox();
         _productionAppleMain = false;
         _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); _startupBinding.reset();
         dtape_sq_signing_changed(_dtapeTask);
@@ -2615,7 +2621,7 @@ void DarlingServer::Process::notifyDead() {
 			self->_wakeExecWaitersLocked();
 			task = self->_dtapeTask;
 			self->_dtapeForkWaitSemaphore = nullptr;
-			self->_dtapeTask = nullptr;
+			{ std::lock_guard publication(self->_taskPublicationLock); self->_dtapeTask = nullptr; }
 		}
 		if (forkWaitSemaphore) {
 			dtape_semaphore_destroy(forkWaitSemaphore);

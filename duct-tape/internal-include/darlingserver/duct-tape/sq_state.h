@@ -11,6 +11,7 @@ typedef struct {
 	uint32_t thread_state_dirty;
 	uint32_t thread_death_gen;
 	uint32_t cs_state_gen;
+	uint32_t sandbox_state_gen, sandbox_epoch;
 } dtape_sq_state_t;
 
 static inline void sq_state_lock(dtape_sq_state_t* state)
@@ -22,6 +23,7 @@ static inline void sq_state_publish(dtape_sq_state_t* state)
 {
 	dsq_s_header_t* header = state->header;
 	if (header) {
+		__atomic_store_n(&header->sandbox_state_gen, state->sandbox_state_gen, __ATOMIC_RELEASE);
 		__atomic_store_n(&header->thread_state_dirty, state->thread_state_dirty, __ATOMIC_RELEASE);
 		__atomic_store_n(&header->thread_death_gen, state->thread_death_gen, __ATOMIC_RELEASE);
 		__atomic_store_n(&header->cs_state_gen, state->cs_state_gen, __ATOMIC_RELEASE);
@@ -36,6 +38,15 @@ static inline void sq_state_attach(dtape_sq_state_t* state, dsq_s_header_t* head
 	sq_state_publish(state);
 	if (header)
 		__atomic_fetch_or(&header->flags, DSQ_FLAG_TASK_STATE, __ATOMIC_RELEASE);
+}
+
+static inline void sq_state_sandbox(dtape_sq_state_t* state, bool unconfined, bool tracing)
+{
+	sq_state_lock(state);
+	state->sandbox_state_gen = 0;
+	if (unconfined && !tracing && state->sandbox_epoch != UINT32_MAX)
+		state->sandbox_state_gen = ++state->sandbox_epoch;
+	sq_state_publish(state);
 }
 
 static inline void sq_state_frame(dtape_sq_state_t* state, bool entering)

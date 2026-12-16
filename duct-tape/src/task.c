@@ -60,6 +60,8 @@ int dtape_mach_port_deallocate_batch(const uint32_t* names, uint32_t count) {
 	// Each name represents one user reference. Never retry a partial batch.
 	for (uint32_t i = 0; i < count; ++i) {
 		kern_return_t result = mach_port_deallocate(space, names[i]);
+		if (result != KERN_SUCCESS)
+			dtape_log_error("port batch index=%u name=%u error=%d", i, names[i], result);
 		if (first_error == KERN_SUCCESS)
 			first_error = result;
 	}

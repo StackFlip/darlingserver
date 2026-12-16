@@ -92,7 +92,7 @@ static inline bool isInlineSafeCall(DarlingServer::Call::Number n) {
 	using Number = DarlingServer::Call::Number;
 	const uint32_t raw = static_cast<uint32_t>(n);
 	if (raw == 0x5853000EU || raw == 0x5853000FU ||
-	    raw == 0x58530010U || raw == 0x58530011U || raw == 0x58530012U) {
+	    raw == 0x58530010U || raw == 0x58530011U || raw == 0x58530012U || raw == 0x58530013U) {
 		return true;
 	}
 	switch (n) {

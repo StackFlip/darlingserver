@@ -48,12 +48,17 @@ void DarlingServer::Process::seedSandboxRoot(pid_t pid) {
  }
  seedPID=pid;seedFD=fd;seedStart=start;
 }
+void DarlingServer::Process::_publishSandbox() {
+ const char* trace=getenv("XSIM_SANDBOX_SUBJECT_TRACE");
+ dtape_sq_sandbox(_dtapeTask,_sandboxNone && !_dead && !_pendingReplacement,trace && *trace);
+}
 void DarlingServer::Process::_initializeSandboxRoot() {
  std::lock_guard lock(seedLock);
  if(_pid!=seedPID || seedFD<0)return;
  uint64_t start=0;pid_t parent=0;struct pollfd fd={seedFD,POLLIN,0};
  if(poll(&fd,1,0)==0 && identity(_pid,start,parent) && start==seedStart)
   _sandboxNone=true;
+ _publishSandbox();
  close(seedFD);seedFD=-1; // one actual root, never a later import
 }
 void DarlingServer::Call::Sandbox::processCall() {
@@ -461,7 +466,7 @@ void DarlingServer::Call::Sandbox::processCall() {
    if(parent->_dead || !parent->_sandboxNone || parent->_pendingReplacement || process->_dead || process->_pendingReplacement ||
       it->second.parentGeneration!=parent->_sandboxGeneration || !it->second.bound || it->second.expires<=now() || it->second.child.lock()!=process ||
       it->second.childGeneration!=process->_sandboxGeneration || !identity(process->id(),start,actualParent) || actualParent!=parent->id())code=-45;
-   else {process->_sandboxNone=true;code=0;value=1;}
+   else {process->_sandboxNone=true;process->_publishSandbox();code=0;value=1;}
    parent->_sandboxForks.erase(it); // either consume or reject, never reuse
   }
  } else if(_body.operation==4) {

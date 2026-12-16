@@ -888,7 +888,7 @@ for call in calls:
 		debug_flag = "DSERVER_CALL_UNMANAGED_FLAG | "
 
 	call_id = XSIM_CALL_IDS.get(call_name, UPSTREAM_CALL_IDS.get(call_name, idx))
-	if call_id in assigned_ids or 0x5853000a <= call_id <= 0x58530012:
+	if call_id in assigned_ids or 0x5853000a <= call_id <= 0x58530013:
 		raise ValueError("Conflicting RPC number for " + call_name)
 	assigned_ids.add(call_id)
 	public_header.write("\tdserver_callnum_" + call_name + " = " + debug_flag + str(call_id) + "U,\n")

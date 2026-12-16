@@ -81,7 +81,7 @@ namespace DarlingServer {
 						return static_cast<unsigned int>(v);
 					}
 				}
-				return 16U;
+				return 100U;
 			}();
 			return limit;
 		};
@@ -92,18 +92,23 @@ namespace DarlingServer {
 			std::unique_lock lock(_queueMutex, std::defer_lock);
 			bool ranWork = false;
 			const unsigned int spinLimit = workerSpinLimit();
+			unsigned int budget = spinLimit / 2;
 
 			while (true) {
 				bool countedSpin = false;
-				if (permanent && ranWork && spinLimit > 0 && !_hasWork.load(std::memory_order_acquire)) {
+				if (ranWork && spinLimit > 0 && !_hasWork.load(std::memory_order_acquire)) {
 					_spinningWorkers.fetch_add(1, std::memory_order_acq_rel);
 					countedSpin = true;
-					for (unsigned spin = 0; spin < spinLimit; ++spin) {
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(budget);
+					for (unsigned spin = 0; ; ++spin) {
+						if (!(spin & 15) && std::chrono::steady_clock::now() >= deadline) break;
 						if (_hasWork.load(std::memory_order_acquire)) {
 							break;
 						}
 #if defined(__x86_64__) || defined(__i386__)
 						__builtin_ia32_pause();
+#elif defined(__aarch64__)
+						__builtin_arm_yield();
 #endif
 					}
 				}
@@ -111,6 +116,8 @@ namespace DarlingServer {
 				// acquire the lock for the condition variable
 				lock.lock();
 				if (countedSpin) {
+					// Extend the next spin on a hit and shorten it after an idle gap.
+					budget = _workItems.empty() ? spinLimit / 2 : spinLimit;
 					_spinningWorkers.fetch_sub(1, std::memory_order_release);
 				}
 
@@ -243,7 +250,7 @@ namespace DarlingServer {
 
 				// note that we don't need to notify anyone in this case, since we want the new worker thread
 				// to take care of the new work item (it's not a problem if another thread gets to it first, though).
-			} else if (_waiters > 0) {
+			} else if (_waiters > 0 && !_spinningWorkers.load(std::memory_order_acquire)) {
 				// otherwise, notify one of the available threads that there's work available
 				lock.unlock();
 				_cv.notify_one();
@@ -265,7 +272,7 @@ namespace DarlingServer {
 			if (_threadsAvailable == 0 && _spinningWorkers.load(std::memory_order_acquire) == 0 && _workerThreads.size() < maximumThreads()) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
-			} else if (_waiters > 0) {
+			} else if (_waiters > 0 && !_spinningWorkers.load(std::memory_order_acquire)) {
 				lock.unlock();
 				_cv.notify_one();
 			}

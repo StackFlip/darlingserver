@@ -323,6 +323,9 @@ void dumpCallStats() {
 		return;
 	}
 	std::lock_guard<std::mutex> lock(stats.write_mutex);
+	uint32_t latched;
+	uint64_t synthesized;
+	dtape_sq_stats(&latched, &synthesized);
 	struct StatEntry {
 		uint32_t raw;
 		uint64_t count;
@@ -448,6 +451,7 @@ void dumpCallStats() {
 	    << ",\n  \"other\": " << other
 	    << ",\n  \"kernel_async\": {\"count\": " << kernelAsyncCount << ", \"total_ns\": " << kernelAsyncNs << "}"
 	    << ",\n  \"fiber_resumes\": {\"count\": " << fiberResumeCount << ", \"total_ns\": " << fiberResumeNs << "}"
+	    << ",\n  \"thread_state\": {\"dirty_latch\": " << latched << ", \"synthesized_hits\": " << synthesized << "}"
 	    << ",\n  \"mach_msg_inline\": {\"eligible\": " << stats.inline_mach_eligible.load(std::memory_order_relaxed)
 	    << ", \"send_hits\": " << stats.inline_mach_send_hits.load(std::memory_order_relaxed)
 	    << ", \"recv_hits\": " << stats.inline_mach_recv_hits.load(std::memory_order_relaxed)

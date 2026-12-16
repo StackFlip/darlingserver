@@ -27,6 +27,7 @@
 #if defined(XSIM_ENTITLEMENTS_PATH) && !defined(XSIM_ENTITLEMENTS_SHA)
 #define XSIM_ENTITLEMENTS_SHA ""
 #endif
+extern "C" void dtape_sq_catalog_changed(void) __attribute__((weak));
 namespace Xsim {
 struct BlobSpan {
     uint32_t offset = 0;
@@ -358,6 +359,7 @@ public:
             recordsBySize[records[i].fileSize].push_back(i);
         }
         seedRoHashCacheFromPinnedIndex(generation);
+        if (dtape_sq_catalog_changed) dtape_sq_catalog_changed();
         } else {
         if(!nextLine(bytes, cursor, line) || line.rfind("XSIM_CATALOG_V1\t",0)!=0) return;
         std::string gen=line.substr(16); if(!catalogHex(gen,64)) return;
@@ -393,6 +395,7 @@ public:
             recordsBySize[records[i].fileSize].push_back(i);
         }
         seedRoHashCacheFromPinnedIndex(generation);
+        if (dtape_sq_catalog_changed) dtape_sq_catalog_changed();
         }
     }
     static const SignatureCatalog& get() {static SignatureCatalog c;return c;}

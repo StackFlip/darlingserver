@@ -70,6 +70,7 @@ flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize
 case $test in
 	sq_state)
 		"$here/host/extract-static.sh" "$root/duct-tape/src/task.c" dtape_mach_port_deallocate_batch > "$work/batch.inc"
+		sed -n '/^kern_return_t thread_set_state(.*{/,/^}/p' "$root/duct-tape/src/thread.c" >> "$work/batch.inc"
 		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
 			-I"$root/include" -I"$root/duct-tape/internal-include" -DBATCH_INC="\"$work/batch.inc\"" \
 			-o "$work/t" "$here/host/sq_state_test.c"

@@ -16,6 +16,18 @@ static int mach_port_deallocate(ipc_space_t refs, uint32_t name)
 	return KERN_SUCCESS;
 }
 
+static unsigned failures;
+#define dtape_log_error(format, index, name, error) do { \
+	assert((index) == failures + 2 && (name) == (failures ? UINT32_MAX : 5)); \
+	assert((error) == KERN_INVALID_NAME); ++failures; \
+} while (0)
+struct remote_task { dtape_sq_state_t sq_state; };
+typedef struct remote_thread { struct remote_task* task; } *thread_t;
+typedef unsigned* thread_state_t;
+typedef unsigned mach_msg_type_number_t;
+#define dtape_task_for_xnu_task(task) (task)
+#define thread_set_state_internal(thread, flavor, state, count) \
+    ((void)(thread), (void)(state), (void)(count), (flavor) == 4 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT)
 #include BATCH_INC
 
 static void test_batch(void)
@@ -51,6 +63,7 @@ static void test_batch(void)
 	refs[6] = 1;
 	uint32_t mixed[] = {5, 5, 5, UINT32_MAX, 6};
 	assert(dtape_mach_port_deallocate_batch(mixed, 5) == KERN_INVALID_NAME);
+	assert(failures == 2);
 	assert(!refs[5] && !refs[6]);
 }
 
@@ -84,5 +97,21 @@ int main(void)
 	assert(header.thread_death_gen == 2);
 	sq_state_attach(&task_state, &header);
 	assert(header.thread_state_dirty == 0x80000000u && header.thread_death_gen == 3);
+	sq_state_sandbox(&task_state, true, false);
+	assert(header.sandbox_state_gen == 1);
+	sq_state_sandbox(&task_state, true, true);
+	assert(!header.sandbox_state_gen);
+	sq_state_sandbox(&task_state, false, false);
+	assert(!header.sandbox_state_gen);
+	sq_state_sandbox(&task_state, true, false);
+	assert(header.sandbox_state_gen == 2);
+	struct remote_task remote = {0};
+	dsq_s_header_t remote_header = {0};
+	sq_state_attach(&remote.sq_state, &remote_header);
+	struct remote_thread target = {&remote};
+	assert(thread_set_state(&target, 1, NULL, 0) == KERN_INVALID_ARGUMENT);
+	assert(!remote_header.thread_state_dirty);
+	assert(thread_set_state(&target, 4, NULL, 42) == KERN_SUCCESS);
+	assert(remote_header.thread_state_dirty == 0x80000000u);
 	test_batch();
 }
