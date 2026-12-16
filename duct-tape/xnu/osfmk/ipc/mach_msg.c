@@ -352,6 +352,10 @@ dtape_kmsg_is_port_only(ipc_kmsg_t kmsg)
 	return true;
 }
 
+// Keep the whole routine on a worker if any flavor can block. In particular,
+// 716207 enters another mach_msg trap, 716208 opens and reads procfs,
+// 3612 can take suspension_mutex and query host thread state, and 3402
+// allocates and converts an out-of-line array of thread rights.
 static bool
 dtape_mig_id_can_run_inline(mach_msg_id_t id)
 {
@@ -371,7 +375,6 @@ dtape_mig_id_can_run_inline(mach_msg_id_t id)
 	case 3603:
 	case 716205:
 	case 716206:
-	case 716208:
 	case 716209:
 	case 716212:
 	case 716213:

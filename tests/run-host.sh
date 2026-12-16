@@ -2,6 +2,7 @@
 # Usage: tests/run-host.sh <test> [source-root]
 #
 # Builds tests/host/<test>_test.cpp and runs it. No darlingserver build is needed.
+#   inline_mig checks kernel message admission against a task and port fixture.
 #   sync_ipc   checks special reply workloop handoff and destination teardown.
 #   sq_state   exercises task counters, batch framing and the real deallocation loop.
 #   message_*  links <source-root>/src/message.cpp, compiled unchanged (real sockets, real MessageQueue).
@@ -69,6 +70,13 @@ trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
+	inline_mig)
+		src="$root/duct-tape/xnu/osfmk/ipc/mach_msg.c"
+		sed -n '/^dtape_mach_msg_body_is_port_only(/,/^}/p; /^dtape_mig_id_can_run_inline(/,/^}/p; /^dtape_mach_msg_can_run_inline(/,/^}/p' "$src" |
+			sed '/^dtape_/i static bool' > "$work/inline.inc"
+		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
+			-fno-sanitize-recover=undefined -I"$work" -o "$work/t" "$here/host/inline_mig_test.c"
+		;;
 	sync_ipc)
 		sh "$here/host/sync-ipc-inc.sh" "$root" > "$work/sync-ipc.inc"
 		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
