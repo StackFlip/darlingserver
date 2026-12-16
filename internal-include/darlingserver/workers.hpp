@@ -131,7 +131,9 @@ namespace DarlingServer {
 						_workItems.pop();
 					}
 					_hasWork.store(!_workItems.empty(), std::memory_order_relaxed);
+					const bool relay = !_workItems.empty() && _waiters > 0;
 					lock.unlock();
+					if (relay) _cv.notify_one();
 
 					for (auto& item : localBatch) {
 						_workerFunction(std::move(item));
@@ -195,8 +197,9 @@ namespace DarlingServer {
 					return;
 				}
 
-				// drop the lock to perform the work
+				const bool relay = !_workItems.empty() && _waiters > 0;
 				lock.unlock();
+				if (relay) _cv.notify_one();
 
 				// perform the work batch
 				for (auto& item : localBatch) {
@@ -244,14 +247,13 @@ namespace DarlingServer {
 
 			// if there are no threads available to perform the work AND we have less than the
 			// maximum number of worker threads currently active, spawn a temporary worker thread.
-			if (_threadsAvailable == 0 && _spinningWorkers.load(std::memory_order_acquire) == 0 && _workerThreads.size() < maximumThreads()) {
+			const auto spinning = _spinningWorkers.load(std::memory_order_acquire);
+			if (_threadsAvailable == 0 && spinning == 0 && _workerThreads.size() < maximumThreads()) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
-
-				// note that we don't need to notify anyone in this case, since we want the new worker thread
-				// to take care of the new work item (it's not a problem if another thread gets to it first, though).
-			} else if (_waiters > 0 && !_spinningWorkers.load(std::memory_order_acquire)) {
-				// otherwise, notify one of the available threads that there's work available
+			}
+			const bool wake = _waiters > 0 && _workItems.size() > spinning;
+			if (wake) {
 				lock.unlock();
 				_cv.notify_one();
 			}
@@ -269,12 +271,16 @@ namespace DarlingServer {
 			items.clear();
 			_hasWork.store(true, std::memory_order_release);
 
-			if (_threadsAvailable == 0 && _spinningWorkers.load(std::memory_order_acquire) == 0 && _workerThreads.size() < maximumThreads()) {
+			const auto spinning = _spinningWorkers.load(std::memory_order_acquire);
+			if (_threadsAvailable == 0 && spinning == 0 && _workerThreads.size() < maximumThreads()) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
-			} else if (_waiters > 0 && !_spinningWorkers.load(std::memory_order_acquire)) {
+			}
+			const auto excess = _workItems.size() > spinning ? _workItems.size() - spinning : 0;
+			if (_waiters > 0 && excess > 0) {
 				lock.unlock();
-				_cv.notify_one();
+				if (excess > 1) _cv.notify_all();
+				else _cv.notify_one();
 			}
 		};
 	};

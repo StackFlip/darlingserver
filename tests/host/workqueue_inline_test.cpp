@@ -7,8 +7,43 @@
 #include <thread>
 #include <vector>
 
+// Item 16 is beyond the first worker's local batch. A sleeping peer must
+// pick it up even when the worker that ran the warmup is still spinning.
+static void dependentBatch(bool warmup) {
+	using namespace std::chrono_literals;
+	std::mutex mutex;
+	std::condition_variable progress;
+	bool warmed = false, released = false;
+	unsigned completed = 0;
+	DarlingServer::WorkQueue<unsigned> workers([&](unsigned item) {
+		std::unique_lock lock(mutex);
+		if (item == 17) {
+			warmed = true;
+		} else {
+			if (item == 0) assert(progress.wait_for(lock, 2s, [&] { return released; }));
+			if (item == 16) released = true;
+			++completed;
+		}
+		progress.notify_all();
+	});
+	std::vector<unsigned> items;
+	for (unsigned i = 0; i <= 16; ++i) items.push_back(i);
+	std::this_thread::sleep_for(10ms);
+	std::unique_lock lock(mutex);
+	if (warmup) {
+		workers.push(17);
+		assert(progress.wait_for(lock, 2s, [&] { return warmed; }));
+	}
+	workers.pushMany(items);
+	assert(progress.wait_for(lock, 3s, [&] { return completed == 17; }));
+}
+
 int main() {
 	using namespace DarlingServer;
+	if (!Config::singleThreadedWorkQueue) {
+		dependentBatch(false);
+		dependentBatch(true);
+	}
 	const auto submitter = std::this_thread::get_id();
 	std::mutex mutex;
 	std::condition_variable done;
