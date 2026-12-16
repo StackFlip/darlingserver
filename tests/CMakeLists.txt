@@ -50,6 +50,14 @@ target_include_directories(dserver_system_config_test PRIVATE ${root}/duct-tape/
 # only the headers the host lacks (sys/csr.h, sys/appleapiopts.h) come from XNU
 target_compile_options(dserver_system_config_test PRIVATE -idirafter ${root}/duct-tape/xnu/bsd)
 
+dserver_host_test(load_validity TEMP_DIR SOURCES ${host}/load_validity_test.cpp)
+target_include_directories(dserver_load_validity_test PRIVATE ${root}/xsim)
+target_compile_definitions(dserver_load_validity_test PRIVATE XSIM_USE_OPENSSL_SHA256=1)
+if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+	target_include_directories(dserver_load_validity_test PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
+target_link_libraries(dserver_load_validity_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+
 dserver_host_test(platform_identity TEMP_DIR SOURCES ${host}/platform_identity_test.cpp ${root}/src/platform-identity.cpp)
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_platform_identity_test PRIVATE ${OPENSSL_INCLUDE_DIR})

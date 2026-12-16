@@ -17,11 +17,14 @@ inline int springboardCdhashBytes(bool valid, uint64_t size, std::vector<unsigne
     return 0;
 }
 inline int verifySpringBoardLoad(int fd, pid_t pid, uint64_t epoch, std::string& output) {
-    constexpr const char* tc="/mnt/DATA/xsim-linux-cache/kernel-springboard-csidentity-20261109-r1/toolchain";
+    const char* tc = std::getenv("XSIM_SPRINGBOARD_VALIDATION_TOOLCHAIN");
+    if (!tc || tc[0] != '/') return ENOTSUP;
+    const char* rootCert = std::getenv("XSIM_APPLE_ROOT_CERT");
+    if (!rootCert || rootCert[0] != '/') return ENOTSUP;
     const char* directory=std::getenv("XSIM_LSD_VALIDATION_DIRECTORY");
     if (!directory || directory[0]!='/') return ENOTSUP;
     struct stat st{}; if (::stat(directory,&st) || !S_ISDIR(st.st_mode)) return ENOTSUP;
-    std::string toolchain=tc;
+    std::string toolchain = tc;
     std::string manifest=toolchain+"/snapshot.json", hash;
     int manifestFD=::open(manifest.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     if (manifestFD<0) return errno;
@@ -35,7 +38,7 @@ inline int verifySpringBoardLoad(int fd, pid_t pid, uint64_t epoch, std::string&
     std::string bundle=std::string(runtimeRoot)+"/System/Library/CoreServices/SpringBoard.app";
     std::vector<std::string> args={toolchain+"/lib/native/ld-linux-x86-64.so.2","--library-path",toolchain+"/lib/native",
         toolchain+"/bin/python3.12","-S","-B","-P",toolchain+"/tools/validate_springboard_signing.py",
-        "--image",image,"--root","/mnt/DATA/xsim-linux-cache/native-apple-software-signing-v55-inputs-r1/AppleIncRootCertificate.cer",
+        "--image",image,"--root",rootCert,
         "--evaluation-time","2026-10-20T15:52:37.504747+00:00","--toolchain-manifest",manifest,"--representation","springboard-bundle",
         "--info-plist",bundle+"/Info.plist","--code-resources",bundle+"/_CodeSignature/CodeResources"};
     std::vector<std::string> environment={"LC_ALL=C","PYTHONUTF8=1","PYTHONCOERCECLOCALE=0","PYTHONHASHSEED=0",

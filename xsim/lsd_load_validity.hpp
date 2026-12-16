@@ -150,11 +150,14 @@ inline int cdhashBytes(bool valid, uint64_t size,
 // capsule. The validator rehashes every tool input, page, special slot, CMS
 // and chain. It reports revocation UNKNOWN and does not evaluate time validity.
 inline int verifyLsdLoad(int fd, pid_t pid, uint64_t epoch, std::string& output) {
-    constexpr const char* tc="/mnt/DATA/xsim-linux-cache/evidence/native-lsd-embedded-info-verifier-20261024-r1/toolchain-v2";
+    const char* tc = std::getenv("XSIM_LSD_VALIDATION_TOOLCHAIN");
+    if (!tc || tc[0] != '/') return ENOTSUP;
+    const char* rootCert = std::getenv("XSIM_APPLE_ROOT_CERT");
+    if (!rootCert || rootCert[0] != '/') return ENOTSUP;
     const char* directory=std::getenv("XSIM_LSD_VALIDATION_DIRECTORY");
     if (!directory || directory[0]!='/') return ENOTSUP;
     struct stat st{}; if (::stat(directory,&st) || !S_ISDIR(st.st_mode)) return ENOTSUP;
-    std::string toolchain=tc;
+    std::string toolchain = tc;
     std::string manifest=toolchain+"/snapshot.json", hash;
     int manifestFD=::open(manifest.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     if (manifestFD<0) return errno;
@@ -165,7 +168,7 @@ inline int verifyLsdLoad(int fd, pid_t pid, uint64_t epoch, std::string& output)
     output=std::string(directory)+"/load-"+std::to_string(pid)+"-"+std::to_string(epoch)+".stdout.json";
     std::vector<std::string> args={toolchain+"/lib/native/ld-linux-x86-64.so.2","--library-path",toolchain+"/lib/native",
         toolchain+"/bin/python3.12","-S","-B","-P",toolchain+"/tools/validate_apple_software_signing_v2.py",
-        "--image",image,"--root","/mnt/DATA/xsim-linux-cache/native-apple-software-signing-v55-inputs-r1/AppleIncRootCertificate.cer",
+        "--image",image,"--root",rootCert,
         "--evaluation-time","2026-10-20T15:52:37.504747+00:00","--toolchain-manifest",manifest,"--representation","standalone-file"};
     std::vector<std::string> environment={"LC_ALL=C","PYTHONUTF8=1","PYTHONCOERCECLOCALE=0","PYTHONHASHSEED=0",
         "PYTHONHOME="+toolchain,"PYTHONPATH="+toolchain+":"+toolchain+"/lib/python3.12/site-packages",

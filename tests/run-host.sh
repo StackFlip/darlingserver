@@ -50,6 +50,7 @@
 #              <source-root>/src/thread.cpp with the real workers.hpp, and checks that calls go on while one call's
 #              blocking work runs; BENCH="<seconds> [calls]" also prints a latency benchmark.
 #   iosurface_registry  links <source-root>/src/iosurface.cpp, compiled unchanged.
+#   load_validity  checks the required toolchain and root certificate paths for lsd and SpringBoard.
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
 #              against tests/fixtures/codesign; also checks what tools/dc-trustcache.py writes.
@@ -199,6 +200,9 @@ case $test in
 		;;
 	iosurface_registry)
 		$cxx $flags -I"$root/include" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/iosurface.cpp"
+		;;
+	load_validity)
+		$cxx $flags -I"$root/xsim" -DXSIM_USE_OPENSSL_SHA256=1 -o "$work/t" "$here/host/${test}_test.cpp" -lcrypto
 		;;
 	platform_identity)
 		$cxx $flags -I"$root/include" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/platform-identity.cpp" -lcrypto
