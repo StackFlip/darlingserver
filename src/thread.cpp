@@ -2013,7 +2013,16 @@ void DarlingServer::Thread::logToStream(Log::Stream& stream) const {
 
 void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Message&& reply) {
 	if (expectedCall && _dtapeThread) {
-		dtape_thread_returning_to_user(_dtapeThread);
+		if (inlineCallActive && dtape_thread_needs_return_cleanup(_dtapeThread)) {
+			auto deferredReply = std::make_shared<Message>(std::move(reply));
+			setupKernelThread([this, expectedCall, deferredReply] {
+				pushCallReply(expectedCall, std::move(*deferredReply));
+			});
+			return;
+		}
+		if (!inlineCallActive) {
+			dtape_thread_returning_to_user(_dtapeThread);
+		}
 	}
 	std::unique_lock lock(_rwlock);
 

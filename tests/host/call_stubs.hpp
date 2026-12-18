@@ -239,7 +239,18 @@ namespace DarlingServer {
 				throw std::runtime_error("injected monitor registration failure");
 			}
 		}
-		void sendRawReply(const Address&, const void*, size_t) {}
+		inline static uint32_t rawReplyNumber = 0;
+		inline static int32_t rawReplyCode = 0;
+		inline static int rawReplyCount = 0;
+		void sendRawReply(const Address&, const void* data, size_t size) {
+			++rawReplyCount;
+			if (size == sizeof(dserver_rpc_replyhdr_t) && data) {
+				dserver_rpc_replyhdr_t reply{};
+				std::memcpy(&reply, data, sizeof(reply));
+				rawReplyNumber = reply.number;
+				rawReplyCode = reply.code;
+			}
+		}
 	};
 
 	struct InlineMachMsgState {
@@ -307,7 +318,9 @@ static inline std::shared_ptr<DarlingServer::Call> handleMapNamedCall(DarlingSer
 static inline std::shared_ptr<DarlingServer::Call> handleMakeNamedCopyCall(DarlingServer::Message&&) { return nullptr; }
 static inline std::shared_ptr<DarlingServer::Call> handleRegisterCopyArenaCall(DarlingServer::Message&&) { return nullptr; }
 static inline std::shared_ptr<DarlingServer::Call> handleOpenCopyArenaCall(DarlingServer::Message&&) { return nullptr; }
+#ifndef CALL_BATCH_INC
 static inline std::shared_ptr<DarlingServer::Call> handleMachPortDeallocateBatch(DarlingServer::Message&&) { return nullptr; }
+#endif
 static inline std::shared_ptr<DarlingServer::Call> handleReleaseCopySlotsCall(DarlingServer::Message&&) { return nullptr; }
 static inline int xsimTranslateFilesystemErrno(int e) { return e; }
 struct FilesystemRegistryStub {

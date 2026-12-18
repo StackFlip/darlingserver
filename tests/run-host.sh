@@ -120,7 +120,12 @@ case $test in
 		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
-		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+		batch_flags=
+		if [ "$test" = call_refused_pending ] && grep -q '^std::shared_ptr<DarlingServer::Call> handleMachPortDeallocateBatch(' "$root/src/call.cpp"; then
+			"$here/host/extract-static.sh" "$root/src/call.cpp" sendVmFastReply handleMachPortDeallocateBatch > "$work/call_batch.inc"
+			batch_flags="-I$root/include -DCALL_BATCH_INC=\"$work/call_batch.inc\""
+		fi
+		$cxx $flags $batch_flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)

@@ -981,7 +981,13 @@ std::shared_ptr<DarlingServer::Call> handleMachPortDeallocateBatch(DarlingServer
 		return nullptr;
 	}
 	auto call = std::make_shared<MachPortDeallocateBatch>(*thread, message.address(), header, payload, length);
-	(*thread)->setPendingCall(call);
+	try {
+		(*thread)->setPendingCall(call);
+	} catch (const std::runtime_error&) {
+		call->markArmingRefused();
+		sendVmFastReply(message.address(), header->number, -EAGAIN);
+		return nullptr;
+	}
 	return call;
 }
 
