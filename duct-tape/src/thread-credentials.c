@@ -93,11 +93,10 @@ void dtape_task_exec_credentials(dtape_task_t* task, const struct xsim_credentia
 /* uthread_init (kern_fork.c:1338-1346): a non-workqueue thread created in
  * the same task inherits its creator's credential. The new thread claims
  * the creator's record before user code, in its first handle publication. */
-void dtape_thread_credential_claim_creation(dtape_thread_t* thread, uintptr_t pthread_handle) {
+static void claim_creation_locked(dtape_thread_t* thread, uintptr_t pthread_handle) {
 	if (!pthread_handle) return;
 	task_t xtask = thread->xnu_thread.task;
 	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
-	task_lock(xtask);
 	struct xsim_credential_slot* slot = find_slot(task->credential_state.creations, pthread_handle, mach_absolute_time());
 	if (slot) {
 		thread->thread_credential.present = 1;
@@ -105,7 +104,32 @@ void dtape_thread_credential_claim_creation(dtape_thread_t* thread, uintptr_t pt
 		slot->used = 0;
 		bump(task);
 	}
-	task_unlock(xtask);
+}
+
+void dtape_thread_credential_claim_creation(dtape_thread_t* thread, uintptr_t handle) {
+	if (!handle) return;
+	task_t task = thread->xnu_thread.task;
+	task_lock(task);
+	claim_creation_locked(thread, handle);
+	task_unlock(task);
+}
+
+bool dtape_try_thread_set_handles(dtape_thread_t* thread, uintptr_t handle, uintptr_t dispatch) {
+	thread_t self = &thread->xnu_thread;
+	task_t task = self->task;
+	if (handle && !task_lock_try(task)) return false;
+	if (!simple_lock_try(&self->sched_lock, LCK_GRP_NULL)) {
+		if (handle) task_unlock(task);
+		return false;
+	}
+	thread->pthread_handle = handle;
+	thread->dispatch_qaddr = dispatch;
+	thread_unlock(self);
+	if (handle) {
+		claim_creation_locked(thread, handle);
+		task_unlock(task);
+	}
+	return true;
 }
 
 int xsim_thread_credential_groups(dtape_task_t* task, dtape_thread_t* thread, uint32_t groups[XSIM_NGROUPS], uint32_t* count) {

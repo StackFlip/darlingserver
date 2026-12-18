@@ -88,7 +88,10 @@ struct StackPool {
 	// Release returned stacks so ASan can detect stale references.
 	void free(Stack& stack) { delete[] stack.base; stack = {}; }
 };
+struct Thread;
 struct Call {
+	std::function<bool()> probe;
+	static bool tryProcessCallInline(Thread*, Call* call) { return call->probe && call->probe(); }
 	enum class Number : uint32_t { Other, InterruptEnter, MachMsgOverwrite, SemaphoreWait, SemaphoreTimedwait,
 		Sandbox, GetExecutablePath, ThreadSelfTrap, TaskSelfTrap, HostSelfTrap,
 		MachReplyPort, SetThreadHandles, Uidgid, TaskIs64Bit, TidForThread,

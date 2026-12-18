@@ -583,14 +583,16 @@ static void callThrew(DarlingServer::Thread* self, const char* what) {
 	}
 };
 
-static void processCallSafely(DarlingServer::Thread* self, DarlingServer::Call* call) {
+static bool processCallSafely(DarlingServer::Thread* self, DarlingServer::Call* call, bool tryOnly = false) {
 	try {
+		if (tryOnly) return DarlingServer::Call::tryProcessCallInline(self, call);
 		call->processCall();
 	} catch (const std::exception& e) {
 		callThrew(self, e.what());
 	} catch (...) {
 		callThrew(self, "(not a std::exception)");
 	}
+	return true; // Never replay a call that threw after committing.
 };
 
 // this runs in the context of the microthread (i.e. with the microthread's stack active)
@@ -714,7 +716,7 @@ void DarlingServer::Thread::doWork() {
 
 	StackPool::Stack retiredStack{};
 	bool notifyRunning = false;
-	bool runInline = false;
+	bool runInline = false, canProbe = false;
 	if (_terminating) {
 		goto doneWorking;
 	}
@@ -732,9 +734,10 @@ void DarlingServer::Thread::doWork() {
 
 	returningToThreadTop = false;
 	notifyRunning = _runningWaiters.load(std::memory_order_seq_cst) > 0;
-	runInline = !_suspended && !_continuationCallback && !_stack.isValid() &&
+	canProbe = !_suspended && !_continuationCallback && !_stack.isValid() &&
 		_interrupts.empty() && !_pendingCallOverride && _pendingCall && !_activeCall &&
-		isInlineSafeCall(_pendingCall->number());
+		_pendingCall->number() != Call::Number::InterruptEnter;
+	runInline = canProbe && isInlineSafeCall(_pendingCall->number());
 	tlsWorkStatsActive = Call::callStatsEnabled();
 	if (tlsWorkStatsActive) {
 		tlsWorkStartNs = xsimMonoNs();
@@ -781,12 +784,14 @@ void DarlingServer::Thread::doWork() {
 		returningToThreadTop = true;
 		if (notifyRunning) _runningCondvar.notify_all();
 
-		if (runInline) {
+		if (canProbe) {
 			_activeCall = std::move(_pendingCall);
 			_rwlock.unlock();
 			inlineCallActive = true;
-			processCallSafely(this, _activeCall.get());
+			const bool completed = processCallSafely(this, _activeCall.get(), !runInline);
 			inlineCallActive = false;
+			if (!completed) goto startNewCall;
+			tlsWorkIsInline = true;
 			_rwlock.lock();
 			if (!_continuationCallback) goto doneWorking;
 			// Abort cleanup deferred the reply. Finish it on a real stack.
@@ -874,6 +879,7 @@ void DarlingServer::Thread::doWork() {
 			_activeCall = std::move(_pendingCall);
 			_rwlock.unlock();
 
+startNewCall:
 			// we might've had a valid stack if we're overwriting a previous suspension, so handle that.
 			if (_stack.isValid()) {
 				_blockingWork.reset();

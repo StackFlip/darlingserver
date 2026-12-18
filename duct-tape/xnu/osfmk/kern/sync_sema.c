@@ -53,6 +53,8 @@
 #include <kern/clock.h>
 #include <ipc/ipc_port.h>
 #include <ipc/ipc_space.h>
+#include <ipc/ipc_entry.h>
+#include <limits.h>
 #include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/log.h>
 #include <darlingserver/rpc-supplement.h>
@@ -62,6 +64,37 @@
 #include <kern/mach_param.h>
 
 #include <libkern/OSAtomic.h>
+
+// Negative count means there may be a waiter. Only the ordinary trap
+// performs a wake or establishes a wait.
+static bool dtape_semaphore_try_adjust(semaphore_t sem, bool signal) {
+	if (!waitq_lock_try(&sem->waitq)) return false;
+	bool ready = sem->active && (signal ? sem->count >= 0 && sem->count < INT_MAX : sem->count > 0);
+	if (ready) sem->count += signal ? 1 : -1;
+	semaphore_unlock(sem);
+	return ready;
+}
+
+bool dtape_semaphore_try(uint32_t name, bool signal) {
+	ipc_space_t space = current_task()->itk_space;
+	if (!lck_spin_try_lock(&space->is_lock_data)) return false;
+	ipc_entry_t entry = is_active(space) ? ipc_entry_lookup(space, name) : IE_NULL;
+	bool done = false;
+	if (entry && (entry->ie_bits & MACH_PORT_TYPE_SEND)) {
+		ipc_port_t port = ip_object_to_port(entry->ie_object);
+		if (ip_lock_try(port)) {
+			// The locked send right keeps the binding alive without a
+			// reference whose final release could enter teardown.
+			if (ip_active(port) && ip_kotype(port) == IKOT_SEMAPHORE) {
+				semaphore_t sem = (semaphore_t)ip_get_kobject(port);
+				if (sem) done = dtape_semaphore_try_adjust(sem, signal);
+			}
+			ip_unlock(port);
+		}
+	}
+	is_read_unlock(space);
+	return done;
+}
 
 static unsigned int semaphore_event;
 #define SEMAPHORE_EVENT CAST_EVENT64_T(&semaphore_event)

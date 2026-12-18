@@ -19,6 +19,11 @@
 #include <mach/mach_port.h>
 #include <darlingserver/port-batch.h>
 #include <ipc/ipc_hash.h>
+#include <ipc/ipc_entry.h>
+#include <ipc/port.h>
+#include <ipc/ipc_space.h>
+#include <ipc/ipc_port.h>
+#include <kern/ipc_kobject.h>
 #include <ipc/ipc_object.h>
 #include <kern/kalloc.h>
 #include <kern/thread.h>
@@ -51,6 +56,156 @@ dtape_task_t* dtape_task_for_proc(struct proc* proc) {
 };
 
 task_t kernel_task = NULL;
+
+// Keep the space locked through validation and commit. An entry can turn
+// into a dead name, so also pin each live port with its own try-lock.
+static ipc_space_t try_current_space(void) {
+	ipc_space_t space = current_task()->itk_space;
+	if (!lck_spin_try_lock(&space->is_lock_data)) return IS_NULL;
+	if (is_active(space)) return space;
+	is_write_unlock(space);
+	return IS_NULL;
+}
+
+static bool try_self_target(ipc_space_t space, uint32_t target) {
+	ipc_entry_t entry = ipc_entry_lookup(space, target);
+	if (!entry || !(entry->ie_bits & MACH_PORT_TYPE_SEND)) return false;
+	ipc_port_t port = ip_object_to_port(entry->ie_object);
+	if (!ip_lock_try(port)) return false;
+	bool valid = ip_active(port) && ip_kotype(port) == IKOT_TASK_CONTROL &&
+		(task_t)ip_get_kobject(port) == current_task();
+	ip_unlock(port);
+	return valid;
+}
+
+static bool can_adjust_refs(ipc_entry_t entry, int32_t delta) {
+	int64_t refs = IE_BITS_UREFS(entry->ie_bits);
+	return refs > 0 && refs < MACH_PORT_UREFS_MAX && refs + delta > 0 && refs + delta < MACH_PORT_UREFS_MAX;
+}
+
+bool dtape_try_port_refs(uint32_t target, uint32_t name, int32_t right, int32_t delta) {
+	if (right != MACH_PORT_RIGHT_SEND) return false;
+	ipc_space_t space = try_current_space();
+	if (!space) return false;
+	bool done = false;
+	ipc_entry_t entry = ipc_entry_lookup(space, name);
+	if (entry && (entry->ie_bits & MACH_PORT_TYPE_SEND) && can_adjust_refs(entry, delta) &&
+	    try_self_target(space, target)) {
+		ipc_port_t port = ip_object_to_port(entry->ie_object);
+		if (ip_lock_try(port)) {
+			if (ip_active(port)) {
+				entry->ie_bits += delta;
+				ipc_entry_modified(space, name, entry);
+				done = true;
+			}
+			ip_unlock(port);
+		}
+	}
+	is_write_unlock(space);
+	return done;
+}
+
+bool dtape_try_port_batch(const uint32_t* names, uint32_t count) {
+	if (!xsim_port_batch_size(count)) return false;
+	ipc_space_t space = try_current_space();
+	if (!space) return false;
+	struct pending_ref {
+		uint32_t name;
+		int32_t delta;
+		ipc_entry_t entry;
+		ipc_port_t port;
+	} refs[XSIM_PORT_BATCH_MAX];
+	uint32_t used = 0;
+	bool done = false;
+	for (uint32_t i = 0; i < count; ++i) {
+		uint32_t j = 0;
+		while (j < used && refs[j].name != names[i]) ++j;
+		if (j == used) {
+			ipc_entry_t entry = ipc_entry_lookup(space, names[i]);
+			if (!entry || !(entry->ie_bits & MACH_PORT_TYPE_SEND)) goto out;
+			ipc_port_t port = ip_object_to_port(entry->ie_object);
+			if (!ip_lock_try(port)) goto out;
+			refs[used++] = (struct pending_ref){ names[i], 0, entry, port };
+			if (!ip_active(port)) goto out;
+		}
+		if (!can_adjust_refs(refs[j].entry, --refs[j].delta)) goto out;
+	}
+	for (uint32_t i = 0; i < used; ++i) {
+		refs[i].entry->ie_bits += refs[i].delta;
+		ipc_entry_modified(space, refs[i].name, refs[i].entry);
+	}
+	done = true;
+out:
+	while (used) {
+		--used;
+		ip_unlock(refs[used].port);
+	}
+	is_write_unlock(space);
+	return done;
+}
+
+bool dtape_try_port_type(uint32_t target, uint32_t name, uint64_t address, int* result) {
+	ipc_space_t space = try_current_space();
+	if (!space) return false;
+	ipc_entry_t entry = ipc_entry_lookup(space, name);
+	mach_port_type_t type = 0;
+	if (entry && entry->ie_request == IE_REQ_NONE &&
+	    (entry->ie_bits & (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE)) && try_self_target(space, target)) {
+		ipc_port_t port = ip_object_to_port(entry->ie_object);
+		if (ip_lock_try(port)) {
+			if (ip_active(port)) type = IE_BITS_TYPE(entry->ie_bits);
+			ip_unlock(port);
+		}
+	}
+	is_write_unlock(space);
+	if (!type) return false;
+	*result = copyout(&type, address, sizeof(type));
+	return true;
+}
+
+bool dtape_try_self(enum dtape_self_kind kind, uint32_t* name) {
+	task_t task = current_task();
+	thread_t thread = current_thread();
+	bool done = false;
+	ipc_port_t port = IP_NULL;
+	if (kind == DTAPE_SELF_THREAD) {
+		if (!thread_mtx_try(thread)) return false;
+		if (thread->ith_settable_self == thread->ith_thread_ports[THREAD_FLAVOR_CONTROL])
+			port = thread->ith_self;
+	} else {
+		if (!lck_mtx_try_lock(&task->itk_lock_data)) return false;
+		if (kind == DTAPE_SELF_HOST) port = task->itk_host;
+		else if (task->itk_settable_self == task->itk_task_ports[TASK_FLAVOR_CONTROL])
+			port = task->itk_self;
+	}
+	ipc_space_t space = try_current_space();
+	if (space) {
+		ipc_entry_t entry;
+		mach_port_name_t existing;
+		if (IP_VALID(port) && ipc_hash_lookup(space, ip_to_object(port), &existing, &entry) &&
+		    IE_BITS_TYPE(entry->ie_bits) == MACH_PORT_TYPE_SEND && can_adjust_refs(entry, 1) &&
+		    ip_lock_try(port)) {
+			if (ip_active(port)) {
+				// make_send followed by copyout into an existing send right
+				// leaves the port reference and srights counts unchanged.
+				if (kind != DTAPE_SELF_HOST) ++port->ip_mscount;
+				++entry->ie_bits;
+				ipc_entry_modified(space, existing, entry);
+				if (kind == DTAPE_SELF_TASK) {
+					dtape_task_t* dtask = dtape_task_for_xnu_task(task);
+					__atomic_store_n(&dtask->cached_self_port_name, existing, __ATOMIC_RELEASE);
+				}
+				*name = existing;
+				done = true;
+			}
+			ip_unlock(port);
+		}
+		is_write_unlock(space);
+	}
+	if (kind == DTAPE_SELF_THREAD) thread_mtx_unlock(thread);
+	else itk_unlock(task);
+	return done;
+}
 
 int dtape_mach_port_deallocate_batch(const uint32_t* names, uint32_t count) {
 	if (!xsim_port_batch_size(count))
@@ -2609,12 +2764,17 @@ void dtape_watchports_transfer(dtape_task_t *old_task, dtape_task_t *new_task,
  task_transfer_turnstile_watchports(&old_task->xnu_task, &new_task->xnu_task,
   &thread->xnu_thread);
 }
-uint32_t dtape_watchports_count(dtape_task_t *task) {
+static uint32_t watchports_count_locked(dtape_task_t *task) {
  uint32_t count = 0;
- is_write_lock(task->xnu_task.itk_space);
  struct task_watchports *set = task->xnu_task.watchports;
  if (set) for (uint32_t i = 0; i < set->tw_elem_array_count; ++i)
   if (set->tw_elem[i].twe_port) ++count;
+ return count;
+}
+
+uint32_t dtape_watchports_count(dtape_task_t *task) {
+ is_write_lock(task->xnu_task.itk_space);
+ uint32_t count = watchports_count_locked(task);
  is_write_unlock(task->xnu_task.itk_space);
  return count;
 }
@@ -2627,10 +2787,9 @@ bool dtape_watchports_has(dtape_task_t *task) {
 }
 
 /* Authenticated own-process RPC; called under the process generation lock. */
-int dtape_task_ui_spawn_metadata(dtape_task_t* task, uint32_t operation,
+static int ui_spawn_metadata_locked(dtape_task_t* task, uint32_t operation,
  uint64_t flags, uint32_t apptype, int32_t role, uint64_t* value) {
  int code = 0;
- task_lock(&task->xnu_task);
  if (operation == 6) {
   if (task->spawn_metadata_pending) code = -16;
   else if ((flags & ~UINT64_C(15)) ||
@@ -2663,6 +2822,13 @@ int dtape_task_ui_spawn_metadata(dtape_task_t* task, uint32_t operation,
     ((uint64_t)ipc_importance_task_is_marked_denap_receiver(imp) << 3);
  }
  else code = -22;
+ return code;
+}
+
+int dtape_task_ui_spawn_metadata(dtape_task_t* task, uint32_t operation,
+ uint64_t flags, uint32_t apptype, int32_t role, uint64_t* value) {
+ task_lock(&task->xnu_task);
+ int code = ui_spawn_metadata_locked(task, operation, flags, apptype, role, value);
  task_unlock(&task->xnu_task);
  return code;
 }
@@ -2689,16 +2855,40 @@ kern_return_t xsim_proc_terminate(task_t task, int32_t pid, int32_t* result) {
 
 /* Called with the process generation lock; policy belongs to Darwin objects,
  * never to the Linux worker executing this RPC. */
-int dtape_task_dataless_policy(dtape_task_t* task, dtape_thread_t* thread,
+static int dataless_policy_locked(dtape_task_t* task, dtape_thread_t* thread,
  uint32_t command, uint32_t scope, int32_t policy, uint64_t* value) {
  if ((command != 1 && command != 2) || scope > 1) return -22;
  if (command == 2 && (policy < 0 || policy > 2)) return -22;
- task_lock(&task->xnu_task);
  int* slot = scope ? &thread->dataless_policy : &task->dataless_policy;
  if (command == 2) *slot = !scope && policy == 0 ? 1 : policy;
  else *value = *slot;
- task_unlock(&task->xnu_task);
  return 0;
+}
+
+int dtape_task_dataless_policy(dtape_task_t* task, dtape_thread_t* thread,
+ uint32_t command, uint32_t scope, int32_t policy, uint64_t* value) {
+ task_lock(&task->xnu_task);
+ int code = dataless_policy_locked(task, thread, command, scope, policy, value);
+ task_unlock(&task->xnu_task);
+ return code;
+}
+
+bool dtape_try_watchports(dtape_task_t* task, dtape_thread_t* thread, uint32_t op,
+	uint64_t token, uint32_t count, int32_t child, int* code, uint64_t* value) {
+	if (op == 5) {
+		ipc_space_t space = task->xnu_task.itk_space;
+		if (!lck_spin_try_lock(&space->is_lock_data)) return false;
+		*value = watchports_count_locked(task);
+		is_write_unlock(space);
+		*code = 0;
+		return true;
+	}
+	// Operation 10 queries importance state with additional locking.
+	if (op < 6 || op > 12 || op == 10 || !task_lock_try(&task->xnu_task)) return false;
+	*code = op <= 9 ? ui_spawn_metadata_locked(task, op, token, count, child, value)
+		: dataless_policy_locked(task, thread, op - 10, count, child, value);
+	task_unlock(&task->xnu_task);
+	return true;
 }
 
 extern int xsim_registered_proc_lifecycle(void*, int32_t, uint32_t, uint64_t,

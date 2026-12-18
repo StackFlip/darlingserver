@@ -27,6 +27,17 @@ void dtape_init(const dtape_hooks_t* hooks);
 void dtape_init_in_thread(void);
 void dtape_deinit(void);
 
+// False leaves the request uncommitted for stackful execution.
+bool dtape_semaphore_try(uint32_t name, bool signal);
+bool dtape_try_port_refs(uint32_t target, uint32_t name, int32_t right, int32_t delta);
+bool dtape_try_port_batch(const uint32_t* names, uint32_t count);
+bool dtape_try_port_type(uint32_t target, uint32_t name, uint64_t address, int* result);
+enum dtape_self_kind { DTAPE_SELF_TASK, DTAPE_SELF_THREAD, DTAPE_SELF_HOST };
+bool dtape_try_self(enum dtape_self_kind kind, uint32_t* name);
+bool dtape_try_thread_set_handles(dtape_thread_t* thread, uintptr_t handle, uintptr_t dispatch);
+bool dtape_try_watchports(dtape_task_t* task, dtape_thread_t* thread, uint32_t op,
+	uint64_t token, uint32_t count, int32_t child, int* code, uint64_t* value);
+
 uint32_t dtape_task_self_trap(void);
 uint32_t dtape_host_self_trap(void);
 uint32_t dtape_thread_self_trap(void);

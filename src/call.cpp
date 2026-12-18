@@ -952,7 +952,16 @@ public:
 	}
 
 	void processCall() override {
-		const int result = dtape_mach_port_deallocate_batch(_batch.names, _batch.count);
+		sendBasicReply(dtape_mach_port_deallocate_batch(_batch.names, _batch.count));
+	}
+
+	bool tryInline() {
+		if (!dtape_try_port_batch(_batch.names, _batch.count)) return false;
+		sendBasicReply(0);
+		return true;
+	}
+
+	void sendBasicReply(int result) override {
 		dserver_rpc_replyhdr_t reply{static_cast<dserver_callnum_t>(number()), result};
 		if (auto thread = _thread.lock())
 			thread->pushCallReplyRaw(shared_from_this(), _replyAddress, &reply, sizeof(reply));
@@ -2957,6 +2966,77 @@ void DarlingServer::Call::VchrootPath::processCall() {
 
 	_sendReply(code, fullLength);
 };
+
+// A miss must leave both the request and its reply untouched. The scheduler
+// retains this active call and enters processCall on a fresh stack in that case.
+bool DarlingServer::Call::tryProcessCallInline(Thread* thread, Call* call) {
+	int code = 0;
+	switch (call->number()) {
+		case Number::SemaphoreWait:
+			if (!dtape_semaphore_try(static_cast<SemaphoreWait*>(call)->_body.wait_name, false)) return false;
+			break;
+		case Number::SemaphoreSignal:
+			if (!dtape_semaphore_try(static_cast<SemaphoreSignal*>(call)->_body.signal_name, true)) return false;
+			break;
+		case Number::MachPortDeallocate: {
+			const auto& body = static_cast<MachPortDeallocate*>(call)->_body;
+			if (!dtape_try_port_refs(body.target, body.name, 0 /* MACH_PORT_RIGHT_SEND */, -1)) return false;
+			break;
+		}
+		case Number::MachPortModRefs: {
+			const auto& body = static_cast<MachPortModRefs*>(call)->_body;
+			if (!dtape_try_port_refs(body.target, body.name, body.right, body.delta)) return false;
+			break;
+		}
+		case Number::MachPortType: {
+			const auto& body = static_cast<MachPortType*>(call)->_body;
+			if (!dtape_try_port_type(body.target, body.name, body.ptype, &code)) return false;
+			break;
+		}
+		case Number::TaskSelfTrap:
+		case Number::ThreadSelfTrap:
+		case Number::HostSelfTrap: {
+			const auto n = call->number();
+			uint32_t name;
+			if (!dtape_try_self(n == Number::TaskSelfTrap ? DTAPE_SELF_TASK :
+			    n == Number::ThreadSelfTrap ? DTAPE_SELF_THREAD : DTAPE_SELF_HOST, &name)) return false;
+			if (n == Number::TaskSelfTrap) static_cast<TaskSelfTrap*>(call)->_sendReply(0, name);
+			else if (n == Number::ThreadSelfTrap) static_cast<ThreadSelfTrap*>(call)->_sendReply(0, name);
+			else static_cast<HostSelfTrap*>(call)->_sendReply(0, name);
+			return true;
+		}
+		case Number::Sandbox:
+			return processSandbox(*static_cast<Sandbox*>(call), true);
+		case Number::SetThreadHandles:
+		case Number::Watchports: {
+			auto process = thread->process();
+			if (!process || process->nsid() != call->_header.pid) return false;
+			std::unique_lock lock(process->_rwlock, std::try_to_lock);
+			if (!lock || process->_dead || process->_pendingReplacement || !process->_dtapeTask) return false;
+			if (call->number() == Number::SetThreadHandles) {
+				const auto& body = static_cast<SetThreadHandles*>(call)->_body;
+				if (!dtape_try_thread_set_handles(thread->_dtapeThread, body.pthread_handle, body.dispatch_qaddr))
+					return false;
+				break;
+			}
+			auto watch = static_cast<Watchports*>(call);
+			const auto& body = watch->_body;
+			uint64_t value = 0;
+			if (!dtape_try_watchports(process->_dtapeTask, thread->_dtapeThread, body.operation,
+			    body.token, body.count, body.child_pid, &code, &value)) return false;
+			if (body.operation == 5) value |= uint64_t(process->_watchTransactions.size()) << 32;
+			lock.unlock();
+			watch->_sendReply(code, value);
+			return true;
+		}
+		default:
+			if (static_cast<uint32_t>(call->number()) == XSIM_DSERVER_CALLNUM_MACH_PORT_DEALLOCATE_BATCH)
+				return static_cast<MachPortDeallocateBatch*>(call)->tryInline();
+			return false;
+	}
+	call->sendBasicReply(code);
+	return true;
+}
 
 void DarlingServer::Call::TaskSelfTrap::processCall() {
 	const auto taskSelfPort = dtape_task_self_trap();

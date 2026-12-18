@@ -114,6 +114,8 @@ namespace DarlingServer {
 		virtual bool isBSDTrap() const;
 
 		DSERVER_CLASS_DECLS;
+		static bool tryProcessCallInline(Thread* thread, Call* call);
+		static bool processSandbox(Sandbox& call, bool tryOnly);
 	};
 
 	DSERVER_CLASS_DEFS;

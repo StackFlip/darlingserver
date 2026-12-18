@@ -76,6 +76,11 @@ case ,${SANITIZE:-address,undefined}, in
 	*,address,*) fiber_asan=1 ;;
 esac
 case $test in
+	inline_ports)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/task.c" try_current_space can_adjust_refs dtape_try_port_batch > "$work/ports.inc"
+		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
+			-fno-sanitize-recover=undefined -I"$root/include" -I"$work" -o "$work/t" "$here/host/inline_ports_test.c"
+		;;
 	dtape_mutex)
 		"$here/host/extract-static.sh" "$root/duct-tape/src/locks.c" dtape_mutex_unlink dtape_mutex_lock dtape_mutex_try_lock dtape_mutex_unlock > "$work/mutex.inc"
 		$cxx $flags -pthread -I"$work" -o "$work/t" "$here/host/dtape_mutex_test.cpp"
@@ -194,11 +199,13 @@ case $test in
 		$cxx $flags -Wall -Wextra -Werror -pthread -DKERNEL_SYNC_INC="\"$work/kernel_sync.inc\"" \
 			-o "$work/t" "$here/host/kernel_sync_test.cpp"
 		;;
-	inline_mig|inline_suspend|microthread_migration)
+	inline_try|inline_mig|inline_suspend|microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
 		fiber_opt=
 		if [ "$test" = microthread_migration ]; then
 			fiber_opt=-O2
+		elif [ "$test" = inline_try ]; then
+			"$here/host/extract-static.sh" "$root/duct-tape/xnu/osfmk/kern/sync_sema.c" dtape_semaphore_try_adjust > "$work/semaphore.inc"
 		elif [ "$test" = inline_suspend ]; then
 			"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::_deactivateCallLocked \
 				DarlingServer::Thread::pushCallReplyRaw > "$work/reply.inc"

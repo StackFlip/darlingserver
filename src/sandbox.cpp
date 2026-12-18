@@ -62,6 +62,14 @@ void DarlingServer::Process::_initializeSandboxRoot() {
  close(seedFD);seedFD=-1; // one actual root, never a later import
 }
 void DarlingServer::Call::Sandbox::processCall() {
+ processSandbox(*this,false);
+}
+
+bool DarlingServer::Call::processSandbox(Sandbox& call,bool tryOnly) {
+ const auto& _body=call._body;
+ const auto& _header=call._header;
+ const auto& _thread=call._thread;
+ if(tryOnly && (_body.operation!=0 || _body.request!=2 || getenv("XSIM_SANDBOX_SUBJECT_TRACE")))return false;
  auto thread=_thread.lock();auto process=thread?thread->process():nullptr;
  XsimSandboxTrace::Transaction diagnostic(_body.operation, _body.request, _body.policy, _body.address,
   _header.pid, _header.tid, process?process->id():0, thread?thread->id():0);
@@ -69,12 +77,15 @@ void DarlingServer::Call::Sandbox::processCall() {
   static DarlingServer::Log log("sandbox-subject");
   log.error()<<"XSIM_SANDBOX_SUBJECT_TRACE initialization failed: Linux errno "<<error<<"; diagnostic unavailable"<<log.endLog;
  }
- auto send=[&](int code,uint64_t value){_sendReply(code,value);diagnostic.replied(code,value);};
- if(!process || process->nsid()!=_header.pid){send(-3,0);return;}
+ auto send=[&](int code,uint64_t value){call._sendReply(code,value);diagnostic.replied(code,value);};
+ if(!process || process->nsid()!=_header.pid){send(-3,0);return true;}
  int code=-78;uint64_t value=0;
  if(_body.operation==0) {
-  std::shared_lock lock(process->_rwlock);
-  if(process->_dead || process->_pendingReplacement || !process->_dtapeTask){send(-3,0);return;}
+  std::shared_lock lock(process->_rwlock,std::defer_lock);
+  if(tryOnly) {
+   if(!lock.try_lock())return false;
+  } else lock.lock();
+  if(process->_dead || process->_pendingReplacement || !process->_dtapeTask){send(-3,0);return true;}
   auto read=[&](uint64_t address,void* data,size_t count){return process->_readOrWriteMemory(false,address,data,count,nullptr,true);};
   auto string=[&](uint64_t address,std::string& output,size_t limit,bool quiet=false){
    if(!address)return -14;
@@ -132,21 +143,21 @@ void DarlingServer::Call::Sandbox::processCall() {
   }
   if(!code && policy=="Sandbox" && call12) {
    using namespace XsimSandboxCall12;
-   if(payloadStatus) {send(-14,0);return;}
-   if(arguments.descriptor>INT32_MAX || (arguments.mode & ~uint64_t(0x107))) {send(-22,0);return;}
+   if(payloadStatus) {send(-14,0);return true;}
+   if(arguments.descriptor>INT32_MAX || (arguments.mode & ~uint64_t(0x107))) {send(-22,0);return true;}
    // Other valid modes retain the truthful unsupported result.
-   if(arguments.mode!=0x102) {send(-78,0);return;}
-   if(subjectStatus || !registered || !process->_sandboxNone) {send(-45,0);return;}
+   if(arguments.mode!=0x102) {send(-78,0);return true;}
+   if(subjectStatus || !registered || !process->_sandboxNone) {send(-45,0);return true;}
    XsimSandboxTrace::Record lifetime{};
    lifetime.header_pid=_header.pid;lifetime.header_tid=_header.tid;
    lifetime.linux_pid=process->id();lifetime.linux_tid=thread->id();
-   if(!XsimSandboxTrace::identity(lifetime,false) || process->_execWitness.checkLifetime()) {send(-3,0);return;}
+   if(!XsimSandboxTrace::identity(lifetime,false) || process->_execWitness.checkLifetime()) {send(-3,0);return true;}
    Descriptor pidfd(syscall(SYS_pidfd_open,process->id(),0));
-   if(pidfd.get()<0) {send(error(errno),0);return;}
+   if(pidfd.get()<0) {send(error(errno),0);return true;}
    // The old retained witness excludes PID reuse around this new pidfd.
-   if(process->_execWitness.checkLifetime()) {send(-3,0);return;}
+   if(process->_execWitness.checkLifetime()) {send(-3,0);return true;}
    Descriptor selected(syscall(SYS_pidfd_getfd,pidfd.get(),int(arguments.descriptor),0));
-   if(selected.get()<0) {send(error(errno),0);return;}
+   if(selected.get()<0) {send(error(errno),0);return true;}
    int parentFD=-1;
    code=retainParent(selected.get(),parentFD);
    Descriptor parent(parentFD);
@@ -159,7 +170,7 @@ void DarlingServer::Call::Sandbox::processCall() {
    if(process->_execWitness.checkLifetime() || !XsimSandboxTrace::identity(lifetime,true)) code=-3;
    else if(afterStatus || after.thread_id!=subject.thread_id || after.pid!=subject.pid ||
            after.generation!=subject.generation || after.version!=subject.version) code=-35;
-   send(code,0);return;
+   send(code,0);return true;
   }
   if(!code && policy=="Sandbox" && _body.request>=5 && _body.request<=7) {
    using namespace XsimTokens;
@@ -173,7 +184,7 @@ void DarlingServer::Call::Sandbox::processCall() {
     auto id=p->_startupIdentityLocked();
     return Identity{p->_watchBirthSequence,p->_sandboxGeneration,id.task,id.auditPid,id.auditVersion};
    };
-   if(!registered){send(-3,0);return;}
+   if(!registered){send(-3,0);return true;}
    auto owner=ident(process);
    auto copy=[&](uint64_t at,const void* bytes,size_t size) {
     return outputShape(at,size) && process->_readOrWriteMemory(true,at,const_cast<void*>(bytes),size,nullptr,true);
@@ -284,7 +295,7 @@ void DarlingServer::Call::Sandbox::processCall() {
      logToken(tokenLog.warning());
    }
    else logToken(tokenLog.debug());
-   send(publish?result:-78,0);return;
+   send(publish?result:-78,0);return true;
   }
   if(!code && (policy!="Sandbox" || _body.request!=2))code=-78;
   struct Header {uint64_t result,pid,operation,filter,argument;uint8_t flags,reserved[7];} header{};
@@ -341,6 +352,8 @@ void DarlingServer::Call::Sandbox::processCall() {
     subjectProcess=process;
     code=resolve(process);
    } else {
+    // Cross-process lookup and audit validation can acquire additional locks.
+    if(tryOnly)return false;
     auto found=processRegistry().lookupEntryByNSID(static_cast<Process::ID>(uint32_t(header.pid)));
     subjectProcess=found?*found:nullptr;
     if(!subjectProcess)code=-3;
@@ -436,7 +449,7 @@ void DarlingServer::Call::Sandbox::processCall() {
     if(it->second.expires<=now() || (it->second.bound && (!child || child->isDead())))it=process->_sandboxForks.erase(it);
     else ++it;
    }
-   if(process->_sandboxForks.size()>=32){send(-12,0);return;}
+   if(process->_sandboxForks.size()>=32){send(-12,0);return true;}
    uint64_t token=0;
    if(getrandom(&token,sizeof(token),0)!=sizeof(token) || !token)code=-12;
    else {
@@ -450,8 +463,8 @@ void DarlingServer::Call::Sandbox::processCall() {
  } else if(_body.operation==2) {
   auto found=processRegistry().lookupEntryByNSID(_body.child_pid);
   auto child=found?*found:nullptr;
-  if(!child){send(-3,0);return;}
-  if(child==process || child->parentProcess()!=process){send(-45,0);return;}
+  if(!child){send(-3,0);return true;}
+  if(child==process || child->parentProcess()!=process){send(-45,0);return true;}
   std::unique_lock parentLock(process->_rwlock);std::shared_lock childLock(child->_rwlock);
   auto it=process->_sandboxForks.find(_body.token);
   if(it==process->_sandboxForks.end())code=-45;
@@ -464,7 +477,7 @@ void DarlingServer::Call::Sandbox::processCall() {
   }
  } else if(_body.operation==3) {
   auto parent=process->parentProcess();
-  if(!parent || parent==process){send(-45,0);return;}
+  if(!parent || parent==process){send(-45,0);return true;}
   std::unique_lock parentLock(parent->_rwlock);std::unique_lock childLock(process->_rwlock);
   auto it=parent->_sandboxForks.find(_body.token);
   if(it==parent->_sandboxForks.end())code=-45;
@@ -481,4 +494,5 @@ void DarlingServer::Call::Sandbox::processCall() {
   process->_sandboxForks.erase(_body.token);code=0;
  }
  send(code,value);
+ return true;
 }
