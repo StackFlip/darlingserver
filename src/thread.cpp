@@ -1410,7 +1410,7 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 static DarlingServer::WorkQueue<std::function<void()>>& blockingWorkQueue() {
 	static DarlingServer::WorkQueue<std::function<void()>> queue([](std::function<void()> work) {
 		work();
-	});
+	}, /*allowSpin=*/false);
 	return queue;
 };
 

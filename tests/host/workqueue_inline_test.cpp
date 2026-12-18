@@ -9,7 +9,7 @@
 
 // Item 16 is beyond the first worker's local batch. A sleeping peer must
 // pick it up even when the worker that ran the warmup is still spinning.
-static void dependentBatch(bool warmup) {
+static void dependentBatch(bool warmup, bool allowSpin = true) {
 	using namespace std::chrono_literals;
 	std::mutex mutex;
 	std::condition_variable progress;
@@ -25,7 +25,7 @@ static void dependentBatch(bool warmup) {
 			++completed;
 		}
 		progress.notify_all();
-	});
+	}, allowSpin);
 	std::vector<unsigned> items;
 	for (unsigned i = 0; i <= 16; ++i) items.push_back(i);
 	std::this_thread::sleep_for(10ms);
@@ -38,11 +38,12 @@ static void dependentBatch(bool warmup) {
 	assert(progress.wait_for(lock, 3s, [&] { return completed == 17; }));
 }
 
-int main() {
+static void checkSubmission(bool allowSpin) {
 	using namespace DarlingServer;
 	if (!Config::singleThreadedWorkQueue) {
 		dependentBatch(false);
 		dependentBatch(true);
+		dependentBatch(true, false);
 	}
 	const auto submitter = std::this_thread::get_id();
 	std::mutex mutex;
@@ -58,7 +59,7 @@ int main() {
 		seen[item] = true;
 		++completed;
 		done.notify_one();
-	});
+	}, allowSpin);
 	queue = &workers;
 	for (unsigned i = 0; i < seen.size(); i += 32) {
 		if (i == 2048) std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -70,4 +71,9 @@ int main() {
 		std::unique_lock lock(mutex);
 		assert(done.wait_for(lock, std::chrono::seconds(2), [&] { return completed == i + 32; }));
 	}
+}
+
+int main() {
+	checkSubmission(false);
+	checkSubmission(true);
 }

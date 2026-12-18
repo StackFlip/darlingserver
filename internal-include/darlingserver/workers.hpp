@@ -47,6 +47,7 @@ namespace DarlingServer {
 		std::condition_variable _cv;
 		std::atomic<bool> _hasWork{false};
 		std::atomic<size_t> _spinningWorkers{0};
+		const bool _allowSpin;
 		bool _dying = false;
 
 		static constexpr unsigned int minimumThreads() {
@@ -81,7 +82,7 @@ namespace DarlingServer {
 						return static_cast<unsigned int>(v);
 					}
 				}
-				return 100U;
+				return Config::singleThreadedWorkQueue ? 2U : 5U;
 			}();
 			return limit;
 		};
@@ -91,17 +92,16 @@ namespace DarlingServer {
 			localBatch.reserve(32);
 			std::unique_lock lock(_queueMutex, std::defer_lock);
 			bool ranWork = false;
-			const unsigned int spinLimit = workerSpinLimit();
-			unsigned int budget = spinLimit / 2;
+			const unsigned int spinLimit = _allowSpin ? workerSpinLimit() : 0;
+			unsigned int budget = (spinLimit + 1) / 2;
 
 			while (true) {
 				bool countedSpin = false;
-				if (ranWork && spinLimit > 0 && !_hasWork.load(std::memory_order_acquire)) {
+				if (permanent && ranWork && budget > 0 && !_hasWork.load(std::memory_order_acquire)) {
 					_spinningWorkers.fetch_add(1, std::memory_order_acq_rel);
 					countedSpin = true;
 					const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(budget);
 					for (unsigned spin = 0; ; ++spin) {
-						if (!(spin & 15) && std::chrono::steady_clock::now() >= deadline) break;
 						if (_hasWork.load(std::memory_order_acquire)) {
 							break;
 						}
@@ -110,6 +110,7 @@ namespace DarlingServer {
 #elif defined(__aarch64__)
 						__builtin_arm_yield();
 #endif
+						if ((spin & 63) == 63 && std::chrono::steady_clock::now() >= deadline) break;
 					}
 				}
 
@@ -117,7 +118,7 @@ namespace DarlingServer {
 				lock.lock();
 				if (countedSpin) {
 					// Extend the next spin on a hit and shorten it after an idle gap.
-					budget = _workItems.empty() ? spinLimit / 2 : spinLimit;
+					budget = _workItems.empty() ? (spinLimit + 1) / 2 : spinLimit;
 					_spinningWorkers.fetch_sub(1, std::memory_order_release);
 				}
 
@@ -211,8 +212,8 @@ namespace DarlingServer {
 		};
 
 	public:
-		WorkQueue(std::function<void(WorkItem)> workerFunction):
-			_workerFunction(workerFunction)
+		WorkQueue(std::function<void(WorkItem)> workerFunction, bool allowSpin = true):
+			_workerFunction(workerFunction), _allowSpin(allowSpin)
 		{
 			std::scoped_lock lock(_queueMutex);
 
