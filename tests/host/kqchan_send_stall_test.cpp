@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -58,7 +59,9 @@ class Server {
 public:
 	int _epollFD = epoll_create1(EPOLL_CLOEXEC);
 	int _wakeupFD = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	std::vector<std::shared_ptr<Monitor>> _monitors, _monitorsWaitingToDie;
+	std::unordered_map<Monitor*, std::shared_ptr<Monitor>> _monitors;
+	std::vector<std::shared_ptr<Monitor>> _monitorsWaitingToDie;
+	std::atomic<bool> _hasMonitorsWaitingToDie{false};
 	std::mutex _monitorsLock;
 	int dispatched = 0; // callbacks run by pumpUntil()
 
@@ -93,7 +96,7 @@ public:
 				std::shared_ptr<Monitor> alive;
 				{
 					std::scoped_lock lock(_monitorsLock);
-					for (const auto& monitor: _monitors) {
+					for (const auto& [key, monitor]: _monitors) {
 						if (monitor.get() == events[i].data.ptr) {
 							alive = monitor;
 						}
@@ -116,11 +119,6 @@ std::shared_ptr<Kqchan> Kqchan::sharedFromRoot() { return nullptr; };
 void Kqchan::logToStream(Log::Stream& stream) const { stream << "[kq]"; };
 
 }; // namespace DarlingServer
-
-DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(const Loggable& loggable) {
-	loggable.logToStream(*this);
-	return *this;
-};
 
 using namespace DarlingServer;
 

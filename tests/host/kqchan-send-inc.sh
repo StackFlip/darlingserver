@@ -8,8 +8,9 @@ output=$2
 
 sh "$here/extract-static.sh" "$source" DarlingServer::Kqchan::setup > "$output"
 # absent in revisions before the retry timer
-for name in _sendQueued _armSendRetry _stopMonitoring; do
+for name in _flushOutboxLocked _sendQueued _armSendRetry _stopMonitoring; do
 	if grep -q "^void DarlingServer::Kqchan::$name(" "$source"; then
 		sh "$here/extract-static.sh" "$source" "DarlingServer::Kqchan::$name" >> "$output"
 	fi
 done
+sh "$here/extract-static.sh" "$1/src/server.cpp" DarlingServer::Monitor::setEvents >> "$output"
