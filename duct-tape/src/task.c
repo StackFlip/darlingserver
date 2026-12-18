@@ -83,6 +83,8 @@ static bool can_adjust_refs(ipc_entry_t entry, int32_t delta) {
 	return refs > 0 && refs < MACH_PORT_UREFS_MAX && refs + delta > 0 && refs + delta < MACH_PORT_UREFS_MAX;
 }
 
+// ipc_entry_modified publishes shared-queue rights under a region lock.
+// Exclude those ports before touching urefs, while ip_lock prevents enrollment.
 bool dtape_try_port_refs(uint32_t target, uint32_t name, int32_t right, int32_t delta) {
 	if (right != MACH_PORT_RIGHT_SEND) return false;
 	ipc_space_t space = try_current_space();
@@ -93,7 +95,7 @@ bool dtape_try_port_refs(uint32_t target, uint32_t name, int32_t right, int32_t 
 	    try_self_target(space, target)) {
 		ipc_port_t port = ip_object_to_port(entry->ie_object);
 		if (ip_lock_try(port)) {
-			if (ip_active(port)) {
+			if (ip_active(port) && !__atomic_load_n(&port->ip_sq, __ATOMIC_ACQUIRE)) {
 				entry->ie_bits += delta;
 				ipc_entry_modified(space, name, entry);
 				done = true;
@@ -126,7 +128,7 @@ bool dtape_try_port_batch(const uint32_t* names, uint32_t count) {
 			ipc_port_t port = ip_object_to_port(entry->ie_object);
 			if (!ip_lock_try(port)) goto out;
 			refs[used++] = (struct pending_ref){ names[i], 0, entry, port };
-			if (!ip_active(port)) goto out;
+			if (!ip_active(port) || __atomic_load_n(&port->ip_sq, __ATOMIC_ACQUIRE)) goto out;
 		}
 		if (!can_adjust_refs(refs[j].entry, --refs[j].delta)) goto out;
 	}
@@ -185,7 +187,7 @@ bool dtape_try_self(enum dtape_self_kind kind, uint32_t* name) {
 		if (IP_VALID(port) && ipc_hash_lookup(space, ip_to_object(port), &existing, &entry) &&
 		    IE_BITS_TYPE(entry->ie_bits) == MACH_PORT_TYPE_SEND && can_adjust_refs(entry, 1) &&
 		    ip_lock_try(port)) {
-			if (ip_active(port)) {
+			if (ip_active(port) && !__atomic_load_n(&port->ip_sq, __ATOMIC_ACQUIRE)) {
 				// make_send followed by copyout into an existing send right
 				// leaves the port reference and srights counts unchanged.
 				if (kind != DTAPE_SELF_HOST) ++port->ip_mscount;
