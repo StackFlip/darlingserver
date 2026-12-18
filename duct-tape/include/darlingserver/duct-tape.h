@@ -196,9 +196,11 @@ bool dtape_task_try_resume(dtape_task_t* task);
  */
 void dtape_timer_fired(void);
 
-void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags);
+bool dtape_kqchan_mach_port_try_modify(dtape_kqchan_mach_port_t* channel, uint64_t buffer, uint64_t size, uint64_t flags, bool* out_has_more_events);
+bool dtape_kqchan_mach_port_try_fill(dtape_kqchan_mach_port_t* channel, dserver_kqchan_reply_mach_port_read_t* reply, bool* filled, bool* out_has_more_events);
+void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, bool* out_has_more_events);
 void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan);
-bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size);
+bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size, bool* out_has_more_events);
 bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
 bool dtape_thread_is_waiting(dtape_thread_t* thread);
 

@@ -379,11 +379,49 @@ void DarlingServer::Kqchan::MachPort::_processMessages() {
 };
 
 void DarlingServer::Kqchan::MachPort::_scheduleDrain(const std::shared_ptr<MachPortState>& state) {
-	// All three operations can contend on a duct-tape lock, even a peek.
-	// Keep one stackful runner for the whole FIFO, including across parks.
-	Thread::kernelAsync([state] {
-		_drain(state);
+	Server::sharedInstance().scheduleInline([state] {
+		// Keep draining true across handoff. No second consumer may pass
+		// the first operation that needs a retained stack.
+		if (!_tryDrain(state)) Thread::kernelAsync([state] { _drain(state); });
 	});
+};
+
+bool DarlingServer::Kqchan::MachPort::_tryDrain(const std::shared_ptr<MachPortState>& state) {
+	using Kind = MachPortState::Op::Kind;
+	for (;;) {
+		std::unique_lock lock(state->mutex, std::try_to_lock);
+		if (!lock) return false;
+		if (state->queue.empty()) {
+			state->draining = false;
+			return true;
+		}
+
+		auto& front = state->queue.front();
+		if (!state->dtapeKqchan || front.kind == Kind::Destroy) return false;
+		bool more = false, filled = false;
+		dserver_kqchan_reply_mach_port_read_t read{};
+		if (front.kind == Kind::Modify) {
+			if (!dtape_kqchan_mach_port_try_modify(state->dtapeKqchan, front.arg0,
+			    front.arg1, front.arg2, &more)) return false;
+		} else if (!dtape_kqchan_mach_port_try_fill(state->dtapeKqchan, &read, &filled, &more)) {
+			return false;
+		}
+		auto op = std::move(front);
+		state->queue.pop_front();
+		lock.unlock();
+
+		if (op.kind == Kind::Modify) {
+			dserver_kqchan_reply_mach_port_modify_t reply{};
+			reply.header.number = dserver_kqchan_msgnum_mach_port_modify;
+			op.owner->_sendRaw(&reply, sizeof(reply));
+		} else {
+			read.header.number = dserver_kqchan_msgnum_mach_port_read;
+			read.header.code = filled ? 0 : 0xdead;
+			op.owner->_sendRaw(&read, sizeof(read));
+		}
+		if (more) op.owner->_notify();
+		if (op.kind == Kind::Read) op.owner->_sendDeferredNotification();
+	}
 };
 
 void DarlingServer::Kqchan::MachPort::_drain(const std::shared_ptr<MachPortState>& state) {
@@ -409,12 +447,12 @@ void DarlingServer::Kqchan::MachPort::_drain(const std::shared_ptr<MachPortState
 			continue;
 		}
 
+		bool hasMoreEvents = false;
 		auto runner = Thread::currentThread();
 		if (op.kind == MachPortState::Op::Kind::Modify) {
 			runner->impersonate(op.thread);
-			dtape_kqchan_mach_port_modify(state->dtapeKqchan, op.arg0, op.arg1, op.arg2);
+			dtape_kqchan_mach_port_modify(state->dtapeKqchan, op.arg0, op.arg1, op.arg2, &hasMoreEvents);
 			runner->impersonate(nullptr);
-			const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(state->dtapeKqchan);
 			dserver_kqchan_reply_mach_port_modify_t reply{};
 			reply.header.number = dserver_kqchan_msgnum_mach_port_modify;
 			op.owner->_sendRaw(&reply, sizeof(reply));
@@ -428,12 +466,11 @@ void DarlingServer::Kqchan::MachPort::_drain(const std::shared_ptr<MachPortState
 		reply.header.code = 0;
 		reply.header.number = dserver_kqchan_msgnum_mach_port_read;
 		runner->impersonate(op.thread);
-		if (!dtape_kqchan_mach_port_fill(state->dtapeKqchan, &reply, op.arg0, op.arg1)) {
+		if (!dtape_kqchan_mach_port_fill(state->dtapeKqchan, &reply, op.arg0, op.arg1, &hasMoreEvents)) {
 			kqchanMachPortLog.debug() << *op.owner << ": no events to read" << kqchanMachPortLog.endLog;
 			reply.header.code = 0xdead;
 		}
 		runner->impersonate(nullptr);
-		const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(state->dtapeKqchan);
 
 		op.owner->_sendRaw(&reply, sizeof(reply));
 		if (hasMoreEvents) {

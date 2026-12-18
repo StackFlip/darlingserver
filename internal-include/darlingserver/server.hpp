@@ -23,6 +23,7 @@
 #include <string>
 #include <sys/epoll.h>
 #include <thread>
+#include <variant>
 #include <unordered_map>
 
 #include <darlingserver/message.hpp>
@@ -47,7 +48,8 @@ namespace DarlingServer {
 		int _epollFD;
 		MessageQueue _inbox;
 		MessageQueue _outbox;
-		WorkQueue<std::shared_ptr<Thread>> _workQueue;
+		using WorkItem = std::variant<std::shared_ptr<Thread>, std::function<void()>>;
+		WorkQueue<WorkItem> _workQueue;
 		bool _canRead = false;
 		bool _canWrite = true;
 		bool _listenerOutArmed = false;
@@ -62,7 +64,7 @@ namespace DarlingServer {
 		std::atomic<bool> _hasMonitorsWaitingToDie{false};
 		std::mutex _monitorsLock;
 
-		void _worker(std::shared_ptr<Thread> item);
+		void _worker(WorkItem item);
 
 		friend struct ::DTapeHooks;
 
@@ -83,6 +85,7 @@ namespace DarlingServer {
 
 		static Server& sharedInstance();
 
+		void scheduleInline(std::function<void()> work);
 		void scheduleThread(std::shared_ptr<Thread> thread);
 
 		void addMonitor(std::shared_ptr<Monitor> monitor);

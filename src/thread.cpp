@@ -679,6 +679,18 @@ void DarlingServer::Thread::microthreadContinuation() {
 	__builtin_unreachable();
 };
 
+void DarlingServer::Thread::runInline(const std::function<void()>& work) {
+	assert(!currentThreadVar && !inlineCallActive);
+	inlineCallActive = true;
+	try {
+		work();
+	} catch (...) {
+		inlineCallActive = false;
+		throw;
+	}
+	inlineCallActive = false;
+};
+
 void DarlingServer::Thread::doWork() {
 	// NOTE: this method MUST NOT use any local variables that require destructors.
 	//       this method is actually major UB because the compiler is free to do whatever it likes with the stack,
@@ -1287,7 +1299,7 @@ static std::queue<std::shared_ptr<DarlingServer::Thread>> kernelAsyncWaiters;
 static uint64_t kernelAsyncRunnersAvailable = 0;
 static std::vector<std::shared_ptr<DarlingServer::Thread>> permanentKernelAsyncRunners;
 
-#define MAX_PERMANENT_KERNEL_RUNNERS 10
+#define MAX_PERMANENT_KERNEL_RUNNERS 32
 
 static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<DarlingServer::Thread> self) {
 	bool counted = true;

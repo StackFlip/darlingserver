@@ -112,6 +112,12 @@ case $test in
 		$cxx $flags -Wall -Wextra -Werror -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
 			-o "$work/t" "$here/host/monitor_registration_test.cpp" "$root/src/utility.cpp"
 		;;
+	kqchan_try)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/kqchan.c" kqchan_try_queue dtape_kqchan_mach_port_try_modify dtape_kqchan_mach_port_try_fill > "$work/kqtry.inc"
+		sed -n '/^struct DarlingServer::Kqchan::MachPort::MachPortState {/,/^};/p' "$root/src/kqchan.cpp" > "$work/drain.inc"
+		"$here/host/extract-static.sh" "$root/src/kqchan.cpp" DarlingServer::Kqchan::MachPort::_tryDrain >> "$work/drain.inc"
+		$cxx $flags -I"$work" -o "$work/t" "$here/host/kqchan_try_test.cpp"
+		;;
 	kqchan_send_stall)
 		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
 		sh "$here/host/kqchan-send-inc.sh" "$root" "$work/kqchan_send.inc"

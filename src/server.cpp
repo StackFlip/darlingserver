@@ -758,7 +758,7 @@ void DarlingServer::Server::start() {
 
 	std::vector<Message> inboxBatch;
 	inboxBatch.reserve(64);
-	std::vector<std::shared_ptr<Thread>> workBatch;
+	std::vector<WorkItem> workBatch;
 	workBatch.reserve(64);
 
 	while (true) {
@@ -943,10 +943,16 @@ std::string DarlingServer::Server::prefix() const {
 	return _prefix;
 };
 
-void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
-	if (thread) {
-		thread->doWork();
+void DarlingServer::Server::_worker(WorkItem item) {
+	if (auto thread = std::get_if<std::shared_ptr<Thread>>(&item)) {
+		if (*thread) (*thread)->doWork();
+	} else {
+		Thread::runInline(std::get<std::function<void()>>(item));
 	}
+};
+
+void DarlingServer::Server::scheduleInline(std::function<void()> work) {
+	_workQueue.push(std::move(work));
 };
 
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {

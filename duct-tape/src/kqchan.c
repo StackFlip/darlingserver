@@ -67,12 +67,56 @@ void dtape_kqchan_mach_port_destroy(dtape_kqchan_mach_port_t* kqchan) {
 	free(kqchan);
 };
 
-void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags) {
+// No guest state or knote changes until every rejection check has passed.
+// This runs without a current microthread. The native try-lock owns the gate.
+static ipc_mqueue_t kqchan_try_queue(dtape_kqchan_mach_port_t* channel, bool receive) {
+	ipc_mqueue_t mq = channel->knote.kn_mqueue;
+	if (!mq || channel->waiter_read_semaphore || !imq_lock_try(mq)) return NULL;
+	if (imq_is_set(mq) || !imq_is_valid(mq) || (channel->knote.kn_status & KN_VANISHED) ||
+	    (channel->knote.kn_flags & EV_EOF)) {
+		imq_unlock(mq);
+		return NULL;
+	}
+	ipc_kmsg_t first = ipc_kmsg_queue_first(&mq->imq_messages);
+	if (first && ((first->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    (receive && (channel->knote.kn_sfflags & MACH_RCV_MSG)))) {
+		// Even a simple dequeue can wake senders and copy out port rights.
+		imq_unlock(mq);
+		return NULL;
+	}
+	return mq;
+};
+
+bool dtape_kqchan_mach_port_try_modify(dtape_kqchan_mach_port_t* channel, uint64_t buffer, uint64_t size, uint64_t flags, bool* out_has_more_events) {
+	ipc_mqueue_t mq = kqchan_try_queue(channel, false);
+	if (!mq) return false;
+	// Same updates as filt_machporttouch with no EV_ENABLE or QoS consumer.
+	channel->knote.kn_sfflags = flags;
+	channel->knote.kn_ext[0] = buffer;
+	channel->knote.kn_ext[1] = size;
+	*out_has_more_events = ipc_kmsg_queue_first(&mq->imq_messages) != IKM_NULL;
+	imq_unlock(mq);
+	return true;
+};
+
+bool dtape_kqchan_mach_port_try_fill(dtape_kqchan_mach_port_t* channel, dserver_kqchan_reply_mach_port_read_t* reply, bool* filled, bool* out_has_more_events) {
+	ipc_mqueue_t mq = kqchan_try_queue(channel, true);
+	if (!mq) return false;
+	*filled = *out_has_more_events = ipc_kmsg_queue_first(&mq->imq_messages) != IKM_NULL;
+	knote_fill_kevent(&channel->knote, (struct kevent_qos_s*)&reply->kev, *filled ? mq->imq_receiver_name : 0);
+	reply->kev.ext[3] = 0;
+	imq_unlock(mq);
+	return true;
+};
+
+void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, bool* out_has_more_events) {
 	struct kevent_qos_s kev = {
 		.fflags = saved_filter_flags,
 		.ext = { receive_buffer, receive_buffer_size },
 	};
-	filt_machporttouch(&kqchan->knote, &kev);
+	int result = filt_machporttouch(&kqchan->knote, &kev);
+	ipc_mqueue_t mq = kqchan->knote.kn_mqueue;
+	*out_has_more_events = imq_is_set(mq) ? ipc_mqueue_set_peek(mq) : (result & FILTER_ACTIVE) != 0;
 };
 
 static void kqchan_callback_lock(dtape_kqchan_mach_port_t* kqchan) {
@@ -105,7 +149,8 @@ void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqch
 	kqchan_callback_unlock(kqchan);
 };
 
-bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size) {
+bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size, bool* out_has_more_events) {
+	*out_has_more_events = false;
 	struct kevent_qos_s kev;
 	bool maybe_used_default_buffer = false;
 	thread_t xthread = current_thread();
@@ -137,13 +182,17 @@ bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqcha
 	}
 
 	struct xsim_mach_aux_context auxiliary = {
-		.receiving = true, .linear = true,
+		.receiving = true, .linear = true, .kq_has_more_events = out_has_more_events,
 		.main_capacity = kqchan->knote.kn_ext[1] ? kqchan->knote.kn_ext[1] : default_buffer_size,
 	};
 	struct xsim_mach_aux_context* previous_auxiliary = thread->mach_aux_context;
 	thread->mach_aux_context = &auxiliary;
 	bool result = (filt_machportprocess(&kqchan->knote, (void*)&reply->kev) & FILTER_ACTIVE) ? true : false;
 	thread->mach_aux_context = previous_auxiliary;
+	// A port set drops its own lock before selecting from a member.
+	if (imq_is_set(kqchan->knote.kn_mqueue)) {
+		*out_has_more_events = ipc_mqueue_set_peek(kqchan->knote.kn_mqueue);
+	}
 	if (result) {
 		if (reply->kev.fflags == MACH_RCV_TOO_LARGE) {
 			reply->kev.ext[3] = auxiliary.required_aux_size;

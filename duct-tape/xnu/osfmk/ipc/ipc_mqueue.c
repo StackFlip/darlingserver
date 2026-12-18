@@ -1277,6 +1277,12 @@ ipc_mqueue_receive_on_thread(
 				ipc_mqueue_select_on_thread(mqueue, IMQ_NULL, option,
 				    max_size, thread);
 			}
+#ifdef __DARLING__
+			struct xsim_mach_aux_context *aux = dtape_thread_for_xnu_thread(thread)->mach_aux_context;
+			if (aux && aux->kq_has_more_events) {
+				*aux->kq_has_more_events = ipc_kmsg_queue_first(kmsgs) != IKM_NULL;
+			}
+#endif
 			imq_unlock(mqueue);
 			return THREAD_NOT_WAITING;
 		}

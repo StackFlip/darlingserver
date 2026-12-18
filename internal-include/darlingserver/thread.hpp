@@ -250,6 +250,7 @@ namespace DarlingServer {
 		void setAddress(Address address);
 
 		void doWork();
+		static void runInline(const std::function<void()>& work);
 
 		/**
 		 * NOTE: This currently only works if this thread is the current thread.

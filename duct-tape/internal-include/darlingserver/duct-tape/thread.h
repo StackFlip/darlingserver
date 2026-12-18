@@ -36,6 +36,7 @@ struct xsim_mach_aux_context {
  uint32_t send_aux_size, recv_aux_size, main_capacity;
  uint32_t required_aux_size, delivered_aux_size;
  bool receiving, linear;
+ bool* kq_has_more_events;
 };
 extern mach_msg_return_t xsim_mach_aux_copyin(ipc_kmsg_t, uint64_t);
 extern mach_msg_return_t xsim_mach_aux_copyout(ipc_kmsg_t, uint64_t, uint32_t);
