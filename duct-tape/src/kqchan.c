@@ -181,42 +181,6 @@ bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan) {
 	}
 };
 
-bool dtape_kqchan_mach_port_can_destroy_inline(dtape_kqchan_mach_port_t* kqchan) {
-	if (!kqchan || !kqchan->task) {
-		return true;
-	}
-	if (kqchan->waitq != NULL || kqchan->waiter_thread != NULL) {
-		return false;
-	}
-	if (kqchan->knote.kn_mqueue != IMQ_NULL && imq_is_set(kqchan->knote.kn_mqueue)) {
-		return false;
-	}
-	return os_ref_get_count(&kqchan->task->xnu_task.ref_count) > 1;
-};
-
-bool dtape_kqchan_mach_port_can_fill_inline(dtape_kqchan_mach_port_t* kqchan) {
-	if (!kqchan) {
-		return true;
-	}
-	if ((kqchan->knote.kn_status & KN_VANISHED) ||
-	    (kqchan->knote.kn_flags & EV_EOF) ||
-	    !(kqchan->knote.kn_sfflags & MACH_RCV_MSG)) {
-		return true;
-	}
-	ipc_mqueue_t mqueue = kqchan->knote.kn_mqueue;
-	if (!mqueue) {
-		return true;
-	}
-	if (imq_is_set(mqueue)) {
-		return !ipc_mqueue_set_peek(mqueue);
-	}
-	imq_lock(mqueue);
-	ipc_kmsg_t first = ipc_kmsg_queue_first(&mqueue->imq_messages);
-	bool ok = (first == IKM_NULL) || dtape_kmsg_is_port_only(first);
-	imq_unlock(mqueue);
-	return ok;
-};
-
 kevent_ctx_t kevent_get_context(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	return &thread->kevent_ctx;

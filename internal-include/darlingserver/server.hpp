@@ -45,17 +45,9 @@ namespace DarlingServer {
 		std::string _prefix;
 		std::string _socketPath;
 		int _epollFD;
-		struct ServerWorkItem {
-			std::shared_ptr<Thread> thread;
-			std::function<void()> inlineTask;
-			explicit operator bool() const noexcept {
-				return static_cast<bool>(thread) || static_cast<bool>(inlineTask);
-			}
-		};
-
 		MessageQueue _inbox;
 		MessageQueue _outbox;
-		WorkQueue<ServerWorkItem> _workQueue;
+		WorkQueue<std::shared_ptr<Thread>> _workQueue;
 		bool _canRead = false;
 		bool _canWrite = true;
 		bool _listenerOutArmed = false;
@@ -70,7 +62,7 @@ namespace DarlingServer {
 		std::atomic<bool> _hasMonitorsWaitingToDie{false};
 		std::mutex _monitorsLock;
 
-		void _worker(ServerWorkItem item);
+		void _worker(std::shared_ptr<Thread> item);
 
 		friend struct ::DTapeHooks;
 
@@ -92,7 +84,6 @@ namespace DarlingServer {
 		static Server& sharedInstance();
 
 		void scheduleThread(std::shared_ptr<Thread> thread);
-		void scheduleInlineKernelTask(std::function<void()> task);
 
 		void addMonitor(std::shared_ptr<Monitor> monitor);
 		void removeMonitor(std::shared_ptr<Monitor> monitor);

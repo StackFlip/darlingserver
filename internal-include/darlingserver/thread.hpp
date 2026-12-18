@@ -110,6 +110,9 @@ namespace DarlingServer {
 		Address _address;
 		mutable std::shared_mutex _rwlock;
 		StackPool::Stack _stack;
+#if DSERVER_ASAN
+		void* _asanFakeStack = nullptr;
+#endif
 		bool _suspended = false;
 #ifdef __x86_64__
 		XsimFiberContext _resumeContext;
@@ -118,9 +121,12 @@ namespace DarlingServer {
 #endif
 		dtape_thread_t* _dtapeThread;
 		std::function<void()> _continuationCallback = nullptr;
+		std::function<void()> _currentContinuation;
 		bool _running = false;
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
+		std::shared_ptr<void> _blockingWork;
+		std::weak_ptr<Thread> _impersonator;
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
@@ -151,6 +157,16 @@ namespace DarlingServer {
 			std::deque<Message> savedReplies;
 			std::shared_ptr<Call> interruptedCall = nullptr;
 			StackPool::Stack savedStack;
+#ifdef __x86_64__
+			XsimFiberContext savedResume{};
+#else
+			ucontext_t savedResume{};
+#endif
+#if DSERVER_ASAN
+			void* savedFakeStack = nullptr;
+			void* interruptFakeStack = nullptr;
+#endif
+			std::function<void()> continuation;
 			int signal = 0;
 		};
 		std::stack<InterruptContext> _interrupts;
@@ -318,8 +334,6 @@ namespace DarlingServer {
 		 */
 		static void syscallReturn(int resultCode);
 
-		static bool runInlineKernelOp(const std::shared_ptr<Thread>& targetThread, const std::function<void()>& op, uint32_t statCallNum = 0);
-
 		static std::shared_ptr<Thread> currentThread();
 		static dtape_thread_t* currentDtapeThread();
 		static dtape_task_t* currentDtapeTask();
@@ -336,6 +350,8 @@ namespace DarlingServer {
 		 * Schedules the given function to be called within a duct-taped kernel microthread.
 		 */
 		static void kernelAsync(std::function<void()> fn);
+		// Offload native blocking work only. The callback has no XNU context.
+		static void runBlocking(std::function<void()> fn);
 
 		/**
 		 * Runs the given function on a duct-taped kernel microthread and waits for it to return.

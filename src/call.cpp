@@ -2633,11 +2633,6 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
     if (isMainImageCommit) {
         result->_descriptorShapeValid = mainDescriptorShape;
     }
-    if (header->number == dserver_callnum_semaphore_wait) {
-        result->_semaphoreWaitName = reinterpret_cast<const dserver_rpc_call_semaphore_wait_t*>(header)->body.wait_name;
-    } else if (header->number == dserver_callnum_checkout) {
-        result->_nonExecCheckout = reinterpret_cast<const dserver_rpc_call_checkout_t*>(header)->body.exec_listener_pipe < 0;
-    }
 	if (thread) {
 		thread->setPendingCall(result);
 		return result;
@@ -2734,23 +2729,6 @@ void DarlingServer::Call::sendInlineMachReply(const std::shared_ptr<Call>& self,
 	} else {
 		Call::sendReplyRaw(_replyAddress, out, totalLen);
 	}
-};
-
-bool DarlingServer::Call::canRunMachMsgInline(const Call* call, struct dtape_task* task) noexcept {
-	if (!call || !task || call->number() != Number::MachMsgOverwrite) {
-		return false;
-	}
-	const auto* machCall = static_cast<const Call::MachMsgOverwrite*>(call);
-	const void* sendBuf = machCall->_inlineMachState.sendValid ? machCall->_inlineMachState.sendBuf : nullptr;
-	const uint16_t sendLen = machCall->_inlineMachState.sendValid ? machCall->_inlineMachState.sendLen : 0;
-	return dtape_mach_msg_can_run_inline(
-		task,
-		static_cast<uint32_t>(machCall->_body.option),
-		machCall->_body.send_size,
-		machCall->_body.timeout,
-		machCall->_body.rcv_name,
-		sendBuf,
-		sendLen);
 };
 
 //

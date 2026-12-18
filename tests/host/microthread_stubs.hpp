@@ -1,7 +1,16 @@
 // Only the surrounding services are stand-ins. The scheduler, continuation,
 // suspend and return functions are compiled verbatim from src/thread.cpp.
 #pragma once
+#include <atomic>
 #include <cassert>
+#include <ctime>
+#include <cstdint>
+#include <unistd.h>
+#if DSERVER_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+using dtape_thread_t = void;
+using dtape_task_t = void;
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +65,9 @@ inline void libsimple_lock_unlock(libsimple_lock_t* lock) {
 }
 
 namespace DarlingServer {
+#ifdef __x86_64__
+#include "fiber.inc"
+#endif
 struct Log {
 	int endLog = 0;
 	Log& debug() { return *this; }
@@ -70,12 +82,27 @@ struct StackPool {
 		size_t size = 0;
 		bool isValid() const { return base != nullptr; }
 	};
-	void allocate(Stack& stack) { stack = {new char[65536], 65536}; }
-	// a freed stack is poisoned and kept, so that a use after free reads garbage rather than a later call's frame
-	void free(Stack& stack) { std::memset(stack.base, 0xa5, stack.size); stack = {}; }
+	void allocate(Stack& stack) { stack = {new char[131072], 131072}; }
+	// Release returned stacks so ASan can detect stale references.
+	void free(Stack& stack) { delete[] stack.base; stack = {}; }
 };
 struct Call {
-	enum class Number { Other, InterruptEnter };
+	enum class Number : uint32_t { Other, InterruptEnter, MachMsgOverwrite, SemaphoreWait, SemaphoreTimedwait,
+		Sandbox, GetExecutablePath, ThreadSelfTrap, TaskSelfTrap, HostSelfTrap,
+		MachReplyPort, SetThreadHandles, Uidgid, TaskIs64Bit, TidForThread,
+		VchrootPath, MldrPath, Groups, MachPortDeallocate, MachPortDestruct,
+		MachPortConstruct, MachPortGuard, MachPortModRefs, MachPortInsertMember, MachPortExtractMember,
+		MachPortMoveMember, MachPortGetAttributes, MachPortUnguard, TaskNameForPid, PidForTask,
+		SemaphoreSignal, SemaphoreSignalAll, MkTimerArm, MkTimerCancel, MkTimerDestroy,
+		PsynchMutexdrop, PsynchCvsignal, PsynchCvbroad, Kprintf, ThreadGetSpecialReplyPort,
+		CsopsStatus, MachPortRequestNotification, MachPortType, MachPortAllocate, MachPortInsertRight,
+		MkTimerCreate, MkTimerArmLeeway, Watchports, Fileport, WorkloopSyncIpc,
+		KqchanMachPortOpen, Checkin, Checkout, FilesystemIdentity };
+	static bool callStatsEnabled() { return false; }
+	static void recordCallExecStats(unsigned, uint64_t, bool, bool, bool, int, int) {}
+	static bool canRunMachMsgInline(const Call*, void*) { return true; }
+	bool isNonExecCheckout() const { return true; }
+	unsigned semaphoreWaitName() const { return 1; }
 	Number kind = Number::Other;
 	std::function<void()> body;
 	int reply = -1;
@@ -89,14 +116,25 @@ struct Call {
 };
 // a stand-in process: a thread whose call throws has its process ended, and the host tests have none of their own
 struct Process {
+	void* _dtapeTask = this;
 	pid_t id() const { return 0; }
+	pid_t nsid() const { return 0; }
+	bool hasPendingReplacement() const { return false; }
 	static std::shared_ptr<Process> kernelProcess() { static auto kernel = std::make_shared<Process>(); return kernel; }
 };
 struct Thread: std::enable_shared_from_this<Thread> {
 	enum class DeferralState { NotDeferred, DeferredNotPending, DeferredPending };
 	struct InterruptContext {
 		StackPool::Stack savedStack;
-		std::function<void()> savedContinuation;
+#ifdef __x86_64__
+		XsimFiberContext savedResume{};
+#else
+		ucontext_t savedResume{};
+#endif
+#if DSERVER_ASAN
+		void* savedFakeStack = nullptr;
+		void* interruptFakeStack = nullptr;
+#endif
 		std::function<void()> continuation;
 		std::deque<int> savedReplies;
 		std::shared_ptr<Call> interruptedCall;
@@ -104,10 +142,24 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	int _tid = 1, _nstid = 1;
 	std::shared_mutex _rwlock;
 	StackPool::Stack _stack;
-	ucontext_t _resumeContext{}, _topContext{}, _syscallReturnHereDuringInterrupt{};
+#ifdef __x86_64__
+	XsimFiberContext _resumeContext{}, _syscallReturnHereDuringInterrupt{};
+#else
+	ucontext_t _resumeContext{}, _syscallReturnHereDuringInterrupt{};
+#endif
+	std::atomic<unsigned> _runningWaiters{0};
+	std::shared_ptr<Process> _process = Process::kernelProcess();
+	std::shared_ptr<void> _blockingWork;
+	std::weak_ptr<Thread> _impersonator;
+	std::shared_ptr<Thread> _impersonating;
+	static void _syncDtapeCurrentCache(Thread*);
+	void _recordReply(const char*, const int* = nullptr) {}
 	std::function<void()> _continuationCallback, _currentContinuation;
 	std::function<void()> _interruptedContinuation;
 	libsimple_lock_t* _unlockMeWhenSuspending = nullptr;
+#if DSERVER_ASAN
+	void* _asanFakeStack = nullptr;
+#endif
 	bool _suspended = false, _running = false, _terminating = false, _dead = false;
 	bool _pendingCallOverride = false, _handlingInterruptedCall = false;
 	bool _didSyscallReturnDuringInterrupt = false, _interruptedForSignal = false;
@@ -149,6 +201,10 @@ struct Server {
 };
 }
 
+inline bool dtape_task_named_vm_unlocked(void*) { return true; }
+inline int dtape_semaphore_trywait_inline(unsigned, int*) { return 0; }
+inline bool dtape_thread_mach_msg_cont_can_run_inline(void*) { return true; }
+inline bool dtape_thread_sema_cont_can_run_inline(void*) { return true; }
 inline void dtape_thread_entering(void* context) {
 	static_cast<DarlingServer::Thread*>(context)->host = pthread_self();
 }

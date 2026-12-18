@@ -99,8 +99,7 @@ namespace DarlingServer {
 		std::function<void()> _checkForEventsAsyncFactory();
 
 		static void _scheduleDrain(const std::shared_ptr<MachPortState>& state);
-		static void _drainInline(const std::shared_ptr<MachPortState>& state);
-		static void _finishOpAndContinue(const std::shared_ptr<MachPortState>& state);
+		static void _drain(const std::shared_ptr<MachPortState>& state);
 
 	protected:
 		virtual uintptr_t _idForProcess() const;

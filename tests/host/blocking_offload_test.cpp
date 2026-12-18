@@ -5,14 +5,13 @@
 // Thread::runBlocking(), the scheduler, suspension and resumption are compiled verbatim from src/thread.cpp
 // (tests/host/microthread-inc.sh plus tests/host/extract-static.sh), and the work queue is the real
 // internal-include/darlingserver/workers.hpp. The calls and the server are stand-ins: the server's main loop is
-// modelled by one thread that runs each call inline when the queue is idle, as Server::start() does.
+// modelled by submitting each call to the work queue, as Server::start() does.
 //
 // Without an argument, checks that fast calls that arrive while a slow call does 400 ms of blocking work are not
 // held up by it, that results and exceptions come back to the caller, and that a signal (an interrupt_enter)
 // handled while the work runs leaves the call to finish afterwards. With `bench [seconds [calls]]`, it also
 // measures the latency of fast calls arriving every millisecond during a slow call of that many seconds
 // (default 5), once with the work done right in the call (the old behaviour) and once through runBlocking().
-#define DSERVER_ASAN 0
 #include <darlingserver/workers.hpp>
 #include "microthread_stubs.hpp"
 #include <algorithm>
@@ -37,8 +36,7 @@ static DarlingServer::WorkQueue<std::shared_ptr<Thread>>& callQueue() {
 
 // what the main loop does with a call it has just received
 static void dispatch(std::shared_ptr<Thread> thread) {
-	if (!callQueue().tryRunInline(thread))
-		callQueue().push(std::move(thread));
+	callQueue().push(std::move(thread));
 }
 
 static std::shared_ptr<Thread> threadWithCall(std::function<void()> body) {
@@ -247,6 +245,9 @@ static void checkDiscardedStack() {
 	newCall->body = [&] { newCallDone = true; };
 	{
 		std::unique_lock lock(thread->_rwlock);
+		// Only an orphaned stack can be discarded. With a live owner, an
+		// incoming call queues behind it (covered by inline_mig).
+		thread->_activeCall.reset();
 		thread->_pendingCall = newCall;
 	}
 	dispatch(thread);

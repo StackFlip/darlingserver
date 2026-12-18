@@ -378,28 +378,15 @@ void DarlingServer::Kqchan::MachPort::_processMessages() {
 	}
 };
 
-void DarlingServer::Kqchan::MachPort::_finishOpAndContinue(const std::shared_ptr<MachPortState>& state) {
-	bool more = false;
-	{
-		std::lock_guard<std::mutex> lock(state->mutex);
-		if (state->queue.empty()) {
-			state->draining = false;
-		} else {
-			more = true;
-		}
-	}
-	if (more) {
-		_scheduleDrain(state);
-	}
-};
-
 void DarlingServer::Kqchan::MachPort::_scheduleDrain(const std::shared_ptr<MachPortState>& state) {
-	Server::sharedInstance().scheduleInlineKernelTask([state]() {
-		_drainInline(state);
+	// All three operations can contend on a duct-tape lock, even a peek.
+	// Keep one stackful runner for the whole FIFO, including across parks.
+	Thread::kernelAsync([state] {
+		_drain(state);
 	});
 };
 
-void DarlingServer::Kqchan::MachPort::_drainInline(const std::shared_ptr<MachPortState>& state) {
+void DarlingServer::Kqchan::MachPort::_drain(const std::shared_ptr<MachPortState>& state) {
 	while (true) {
 		MachPortState::Op op;
 		{
@@ -412,122 +399,47 @@ void DarlingServer::Kqchan::MachPort::_drainInline(const std::shared_ptr<MachPor
 			state->queue.pop_front();
 		}
 
+		if (!state->dtapeKqchan) {
+			continue;
+		}
 		if (op.kind == MachPortState::Op::Kind::Destroy) {
-			auto runDestroy = [state]() {
-				if (state->dtapeKqchan) {
-					kqchanMachPortLog.debug() << "Destroying duct-taped Mach port kqchan with ID " << state->debugID << kqchanMachPortLog.endLog;
-					dtape_kqchan_mach_port_destroy(state->dtapeKqchan);
-					state->dtapeKqchan = nullptr;
-				}
-			};
-			if (state->dtapeKqchan &&
-			    dtape_kqchan_mach_port_can_destroy_inline(state->dtapeKqchan) &&
-			    Thread::runInlineKernelOp(nullptr, runDestroy)) {
-				continue;
-			}
-			Thread::kernelAsync([state, runDestroy]() {
-				runDestroy();
-				_finishOpAndContinue(state);
-			});
-			return;
+			kqchanMachPortLog.debug() << "Destroying duct-taped Mach port kqchan with ID " << state->debugID << kqchanMachPortLog.endLog;
+			dtape_kqchan_mach_port_destroy(state->dtapeKqchan);
+			state->dtapeKqchan = nullptr;
+			continue;
 		}
 
+		auto runner = Thread::currentThread();
 		if (op.kind == MachPortState::Op::Kind::Modify) {
-			auto runModify = [&state, &op]() {
-				if (!state->dtapeKqchan) {
-					return;
-				}
-				dtape_kqchan_mach_port_modify(state->dtapeKqchan, op.arg0, op.arg1, op.arg2);
-				const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(state->dtapeKqchan);
-
-				dserver_kqchan_reply_mach_port_modify_t reply{};
-				reply.header.number = dserver_kqchan_msgnum_mach_port_modify;
-				reply.header.code = 0;
-
-				kqchanMachPortLog.debug() << *op.owner << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog;
-
-				op.owner->_sendRaw(&reply, sizeof(reply));
-				if (hasMoreEvents) {
-					op.owner->_notify();
-				}
-			};
-			if (Thread::runInlineKernelOp(op.thread, runModify)) {
-				continue;
-			}
-			Thread::kernelAsync([state, op = std::move(op)]() {
-				if (state->dtapeKqchan) {
-					kqchanMachPortLog.debug() << *op.owner << ": Handling modification request in microthread" << kqchanMachPortLog.endLog;
-					Thread::currentThread()->impersonate(op.thread);
-					dtape_kqchan_mach_port_modify(state->dtapeKqchan, op.arg0, op.arg1, op.arg2);
-					Thread::currentThread()->impersonate(nullptr);
-					const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(state->dtapeKqchan);
-
-					dserver_kqchan_reply_mach_port_modify_t reply{};
-					reply.header.number = dserver_kqchan_msgnum_mach_port_modify;
-					reply.header.code = 0;
-
-					kqchanMachPortLog.debug() << *op.owner << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog;
-
-					op.owner->_sendRaw(&reply, sizeof(reply));
-					if (hasMoreEvents) {
-						op.owner->_notify();
-					}
-				}
-				_finishOpAndContinue(state);
-			});
-			return;
-		}
-
-		auto runRead = [&state, &op]() {
-			if (!state->dtapeKqchan) {
-				return;
-			}
-			dserver_kqchan_reply_mach_port_read_t reply{};
-			reply.header.code = 0;
-			reply.header.number = dserver_kqchan_msgnum_mach_port_read;
-			if (!dtape_kqchan_mach_port_fill(state->dtapeKqchan, &reply, op.arg0, op.arg1)) {
-				kqchanMachPortLog.debug() << *op.owner << ": no events to read" << kqchanMachPortLog.endLog;
-				reply.header.code = 0xdead;
-			}
+			runner->impersonate(op.thread);
+			dtape_kqchan_mach_port_modify(state->dtapeKqchan, op.arg0, op.arg1, op.arg2);
+			runner->impersonate(nullptr);
 			const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(state->dtapeKqchan);
-
+			dserver_kqchan_reply_mach_port_modify_t reply{};
+			reply.header.number = dserver_kqchan_msgnum_mach_port_modify;
 			op.owner->_sendRaw(&reply, sizeof(reply));
 			if (hasMoreEvents) {
 				op.owner->_notify();
 			}
-			op.owner->_sendDeferredNotification();
-		};
-
-		if (state->dtapeKqchan &&
-		    dtape_kqchan_mach_port_can_fill_inline(state->dtapeKqchan) &&
-		    Thread::runInlineKernelOp(op.thread, runRead)) {
 			continue;
 		}
 
-		Thread::kernelAsync([state, op = std::move(op)]() {
-			if (state->dtapeKqchan) {
-				kqchanMachPortLog.debug() << *op.owner << ": handling read request in microthread" << kqchanMachPortLog.endLog;
-				dserver_kqchan_reply_mach_port_read_t reply{};
-				reply.header.code = 0;
-				reply.header.number = dserver_kqchan_msgnum_mach_port_read;
+		dserver_kqchan_reply_mach_port_read_t reply{};
+		reply.header.code = 0;
+		reply.header.number = dserver_kqchan_msgnum_mach_port_read;
+		runner->impersonate(op.thread);
+		if (!dtape_kqchan_mach_port_fill(state->dtapeKqchan, &reply, op.arg0, op.arg1)) {
+			kqchanMachPortLog.debug() << *op.owner << ": no events to read" << kqchanMachPortLog.endLog;
+			reply.header.code = 0xdead;
+		}
+		runner->impersonate(nullptr);
+		const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(state->dtapeKqchan);
 
-				Thread::currentThread()->impersonate(op.thread);
-				if (!dtape_kqchan_mach_port_fill(state->dtapeKqchan, &reply, op.arg0, op.arg1)) {
-					kqchanMachPortLog.debug() << *op.owner << ": no events to read" << kqchanMachPortLog.endLog;
-					reply.header.code = 0xdead;
-				}
-				Thread::currentThread()->impersonate(nullptr);
-				const bool hasMoreEvents = dtape_kqchan_mach_port_has_events(state->dtapeKqchan);
-
-				op.owner->_sendRaw(&reply, sizeof(reply));
-				if (hasMoreEvents) {
-					op.owner->_notify();
-				}
-				op.owner->_sendDeferredNotification();
-			}
-			_finishOpAndContinue(state);
-		});
-		return;
+		op.owner->_sendRaw(&reply, sizeof(reply));
+		if (hasMoreEvents) {
+			op.owner->_notify();
+		}
+		op.owner->_sendDeferredNotification();
 	}
 };
 

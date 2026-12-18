@@ -72,8 +72,6 @@ namespace DarlingServer {
         std::weak_ptr<Process> _authenticatedProcess;
         bool _descriptorShapeValid = false;
         bool _requestShapeValid = false;
-        uint32_t _semaphoreWaitName = 0;
-        bool _nonExecCheckout = false;
 		bool _transparentInterrupt = false;
 		Address _replyAddress;
 		dserver_rpc_callhdr_t _header;
@@ -96,7 +94,6 @@ namespace DarlingServer {
 		static void recordInlineMachSendHit();
 		static void recordInlineMachRecvHit();
 		static void recordInlineMachRecvFlush();
-		static bool canRunMachMsgInline(const Call* call, struct dtape_task* task) noexcept;
 
 		virtual Number number() const = 0;
         // Diagnostic-only immutable metadata: never participates in call routing.
@@ -114,8 +111,6 @@ namespace DarlingServer {
 
 		virtual bool isXNUTrap() const;
 		virtual bool isBSDTrap() const;
-		uint32_t semaphoreWaitName() const noexcept { return _semaphoreWaitName; }
-		bool isNonExecCheckout() const noexcept { return _nonExecCheckout; }
 
 		DSERVER_CLASS_DECLS;
 	};

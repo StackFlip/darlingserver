@@ -1540,6 +1540,10 @@ kern_return_t thread_abort_safely(thread_t thread) {
 	return KERN_SUCCESS;
 };
 
+bool dtape_thread_needs_return_cleanup(dtape_thread_t* thread) {
+	return (__atomic_load_n(&thread->xnu_thread.sched_flags, __ATOMIC_ACQUIRE) & TH_SFLAG_ABORTED_MASK) != 0;
+}
+
 void dtape_thread_returning_to_user(dtape_thread_t* thread) {
 	thread_t xthread = &thread->xnu_thread;
 
@@ -2557,38 +2561,6 @@ bool dtape_thread_is_waiting(dtape_thread_t* thread) {
 		return false;
 	}
 	return (__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) != 0;
-}
-
-bool dtape_thread_mach_msg_cont_can_run_inline(dtape_thread_t* thread) {
-	if (!thread) {
-		return false;
-	}
-	if ((__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) != 0) {
-		return false;
-	}
-	if (thread->xnu_thread.wait_result == THREAD_RESTART) {
-		return false;
-	}
-	if (thread->xnu_thread.wait_result == THREAD_AWAKENED) {
-		if (thread->xnu_thread.ith_state == MACH_PEEK_READY) {
-			return true;
-		}
-		if (thread->xnu_thread.ith_state != MACH_MSG_SUCCESS) {
-			return false;
-		}
-		ipc_kmsg_t kmsg = thread->xnu_thread.ith_kmsg;
-		if (!dtape_kmsg_is_port_only(kmsg)) {
-			return false;
-		}
-	}
-	return true;
-}
-
-bool dtape_thread_sema_cont_can_run_inline(dtape_thread_t* thread) {
-	return thread != NULL &&
-	       (__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_WAIT) == 0 &&
-	       thread->xnu_thread.sth_waitsemaphore != SEMAPHORE_NULL &&
-	       thread->xnu_thread.sth_continuation != NULL;
 }
 
 // </copied>

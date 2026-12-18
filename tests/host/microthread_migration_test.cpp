@@ -1,8 +1,3 @@
-#ifdef DSERVER_ASAN
-#undef DSERVER_ASAN
-#endif
-// This test exercises optimized migration without ASan's separate fiber protocol.
-#define DSERVER_ASAN 0
 #include "microthread_stubs.hpp"
 #include <atomic>
 #include <chrono>

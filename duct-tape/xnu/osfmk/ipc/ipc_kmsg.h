@@ -431,6 +431,4 @@ extern void ipc_kmsg_trace_send(ipc_kmsg_t kmsg,
 extern mach_msg_header_t *
     ipc_kmsg_msg_header(ipc_kmsg_t);
 
-extern bool dtape_kmsg_is_port_only(ipc_kmsg_t kmsg);
-
 #endif  /* _IPC_IPC_KMSG_H_ */

@@ -115,7 +115,6 @@ int dtape_task_make_named_copy_arena(
 	uint64_t data_offset,
 	uint32_t protections,
 	uint32_t* out_port_name);
-bool dtape_task_named_vm_unlocked(dtape_task_t* task);
 int dtape_workloop_sync_ipc_validate(dtape_task_t*, uint32_t, uint64_t*);
 void dtape_sync_ipc_init(void);
 void dtape_sync_ipc_task_dying(dtape_task_t*);
@@ -150,6 +149,7 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread);
 void dtape_thread_retain(dtape_thread_t* thread);
 void dtape_thread_release(dtape_thread_t* thread);
 void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent);
+bool dtape_thread_needs_return_cleanup(dtape_thread_t* thread);
 void dtape_thread_returning_to_user(dtape_thread_t* thread);
 void dtape_thread_sigexc_exit(dtape_thread_t* thread);
 void dtape_thread_sigexc_enter2(dtape_thread_t* thread);
@@ -194,18 +194,12 @@ void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t re
 void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan);
 bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size);
 bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
-bool dtape_kqchan_mach_port_can_destroy_inline(dtape_kqchan_mach_port_t* kqchan);
-bool dtape_kqchan_mach_port_can_fill_inline(dtape_kqchan_mach_port_t* kqchan);
-bool dtape_mach_msg_can_run_inline(dtape_task_t* task, uint32_t option, uint32_t send_size, uint32_t timeout, uint32_t rcv_name, const void* send_inline_buf, uint16_t send_inline_len);
 bool dtape_thread_is_waiting(dtape_thread_t* thread);
-bool dtape_thread_mach_msg_cont_can_run_inline(dtape_thread_t* thread);
-bool dtape_thread_sema_cont_can_run_inline(dtape_thread_t* thread);
 
 void dtape_semaphore_up(dtape_semaphore_t* semaphore);
 dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore);
 dtape_semaphore_wait_result_t dtape_semaphore_down_timeout_ms(dtape_semaphore_t* semaphore, uint32_t timeout_ms);
 bool dtape_semaphore_down_simple(dtape_semaphore_t* semaphore);
-int dtape_semaphore_trywait_inline(uint32_t name, int* out_kr);
 
 uint64_t dtape_debug_task_port_count(dtape_task_t* task);
 uint64_t dtape_debug_task_list_ports(dtape_task_t* task, dtape_debug_task_list_ports_iterator_f iterator, void* context);

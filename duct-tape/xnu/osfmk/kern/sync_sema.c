@@ -904,39 +904,6 @@ semaphore_wait_trap_internal(
 	return kr;
 }
 
-int
-dtape_semaphore_trywait_inline(
-	mach_port_name_t name,
-	kern_return_t *out_kr)
-{
-	semaphore_t semaphore = SEMAPHORE_NULL;
-	kern_return_t kr = port_name_to_semaphore(name, &semaphore);
-	if (kr != KERN_SUCCESS) {
-		*out_kr = kr;
-		return 1;
-	}
-
-	spl_t spl_level = splsched();
-	if (!waitq_lock_try(&semaphore->waitq)) {
-		splx(spl_level);
-		semaphore_dereference(semaphore);
-		return 0;
-	}
-	int handled = 0;
-	if (!semaphore->active) {
-		*out_kr = KERN_TERMINATED;
-		handled = 1;
-	} else if (semaphore->count > 0) {
-		semaphore->count--;
-		*out_kr = KERN_SUCCESS;
-		handled = 1;
-	}
-	semaphore_unlock(semaphore);
-	splx(spl_level);
-	semaphore_dereference(semaphore);
-	return handled;
-}
-
 /*
  *	Routine:	semaphore_timedwait
  *

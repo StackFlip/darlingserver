@@ -2,7 +2,8 @@
 # Usage: tests/run-host.sh <test> [source-root]
 #
 # Builds tests/host/<test>_test.cpp and runs it. No darlingserver build is needed.
-#   inline_mig checks kernel message admission against a task and port fixture.
+#   inline_mig checks Mach and semaphore continuation re-parking.
+#   inline_suspend exercises real contended mutex waits on calls and continuations.
 #   sync_ipc   checks special reply workloop handoff and destination teardown.
 #   sq_state   exercises task counters, batch framing and the real deallocation loop.
 #   message_*  links <source-root>/src/message.cpp, compiled unchanged (real sockets, real MessageQueue).
@@ -70,14 +71,11 @@ arg=$work
 trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
+fiber_asan=0
+case ,${SANITIZE:-address,undefined}, in
+	*,address,*) fiber_asan=1 ;;
+esac
 case $test in
-	inline_mig)
-		src="$root/duct-tape/xnu/osfmk/ipc/mach_msg.c"
-		sed -n '/^dtape_mach_msg_body_is_port_only(/,/^}/p; /^dtape_mig_id_can_run_inline(/,/^}/p; /^dtape_mach_msg_can_run_inline(/,/^}/p' "$src" |
-			sed '/^dtape_/i static bool' > "$work/inline.inc"
-		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
-			-fno-sanitize-recover=undefined -I"$work" -o "$work/t" "$here/host/inline_mig_test.c"
-		;;
 	sync_ipc)
 		sh "$here/host/sync-ipc-inc.sh" "$root" > "$work/sync-ipc.inc"
 		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
@@ -181,19 +179,23 @@ case $test in
 		$cxx $flags -Wall -Wextra -Werror -pthread -DKERNEL_SYNC_INC="\"$work/kernel_sync.inc\"" \
 			-o "$work/t" "$here/host/kernel_sync_test.cpp"
 		;;
-	microthread_migration)
+	inline_mig|inline_suspend|microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
-		# Optimized ucontext migration is the contract; ASan requires a different fiber protocol.
-		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
+		fiber_opt=
+		if [ "$test" = microthread_migration ]; then
+			fiber_opt=-O2
+		elif [ "$test" = inline_suspend ]; then
+			"$here/host/extract-static.sh" "$root/duct-tape/src/locks.c" dtape_mutex_lock dtape_mutex_unlock > "$work/mutex.inc"
+		fi
+		$cxx $flags $fiber_opt -pthread -I"$work" -DDSERVER_ASAN=$fiber_asan -DMICROTHREAD_INC='"microthread.inc"' \
 			-o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	blocking_offload)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
 		sh "$here/host/extract-static.sh" "$root/src/thread.cpp" blockingWorkQueue \
-			DarlingServer::Thread::runBlocking DarlingServer::Thread::resume >> "$work/microthread.inc"
+			DarlingServer::Thread::runBlocking >> "$work/microthread.inc"
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
-		# no sanitizers, as for microthread_migration; BENCH="<seconds> [calls]" also runs the benchmark
-		$cxx -std=c++17 -O2 -g -pthread -I"$root/internal-include" -I"$work" -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} \
+		$cxx $flags -pthread -DDSERVER_ASAN=$fiber_asan -I"$work" -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} \
 			-DMICROTHREAD_INC="\"$work/microthread.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		"$work/t" ${BENCH:+bench $BENCH}
 		exit
