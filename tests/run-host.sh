@@ -185,6 +185,8 @@ case $test in
 		if [ "$test" = microthread_migration ]; then
 			fiber_opt=-O2
 		elif [ "$test" = inline_suspend ]; then
+			"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::_deactivateCallLocked \
+				DarlingServer::Thread::pushCallReplyRaw > "$work/reply.inc"
 			"$here/host/extract-static.sh" "$root/duct-tape/src/locks.c" dtape_mutex_lock dtape_mutex_unlock > "$work/mutex.inc"
 		fi
 		$cxx $flags $fiber_opt -pthread -I"$work" -DDSERVER_ASAN=$fiber_asan -DMICROTHREAD_INC='"microthread.inc"' \

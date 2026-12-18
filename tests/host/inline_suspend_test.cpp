@@ -5,6 +5,43 @@
 #include MICROTHREAD_INC
 
 using namespace DarlingServer;
+static bool aborted;
+static bool dtape_thread_needs_return_cleanup(void*) { return aborted; }
+static void dtape_thread_returning_to_user(void* context) {
+	check(aborted && !inlineCallActive, "abort cleanup has a resumable stack");
+	static_cast<Thread*>(context)->suspend();
+}
+#include "reply.inc"
+
+static void hostReply(bool abortPending) {
+	auto thread = std::make_shared<Thread>();
+	auto call = std::make_shared<Call>();
+	call->kind = Call::Number::TaskIs64Bit;
+	thread->_pendingCall = call;
+	unsigned calls = 0, replies = 0;
+	aborted = abortPending;
+	call->body = [&] {
+		++calls;
+		check(inlineCallActive && !thread->_stack.isValid(), "host-only query starts inline");
+		int result = 42;
+		thread->pushCallReplyRaw(call, 7, &result, sizeof(result));
+	};
+	Server::sharedInstance().sendRawReply = [&](Address address, const void* data, size_t size) {
+		int result = 42;
+		check(address == 7 && size == sizeof(result) && !std::memcmp(data, &result, size),
+			"deferred reply preserves its address and bytes");
+		++replies;
+	};
+	thread->doWork();
+	if (aborted) {
+		check(thread->_suspended && thread->_activeCall == call && replies == 0,
+			"abort cleanup parks before sending");
+		thread->doWork();
+	}
+	check(!thread->_activeCall && calls == 1 && replies == 1, "reply once without replay");
+	Server::sharedInstance().sendRawReply = nullptr;
+}
+
 struct Waiter {
 	void* thread_context;
 	bool queued;
@@ -91,6 +128,8 @@ int main() {
 		contend(kind, false);
 	for (auto kind : {N::MachMsgOverwrite, N::SemaphoreWait, N::SemaphoreTimedwait})
 		contend(kind, true);
-	check(isInlineSafeCall(N::TaskIs64Bit), "a host-only query still runs inline");
+	hostReply(false);
+	hostReply(true);
+	std::puts("PASS inline reply and stackful abort cleanup send once");
 	std::puts("PASS contended calls and resumed continuations retain their mutex waiter");
 }

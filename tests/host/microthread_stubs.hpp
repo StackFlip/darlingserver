@@ -29,6 +29,7 @@ using dtape_task_t = void;
 #include <sys/types.h>
 #include <ucontext.h>
 #include <utility>
+#include <vector>
 
 inline void check(bool ok, const char* message) {
 	if (!ok) {
@@ -122,6 +123,14 @@ struct Process {
 	bool hasPendingReplacement() const { return false; }
 	static std::shared_ptr<Process> kernelProcess() { static auto kernel = std::make_shared<Process>(); return kernel; }
 };
+using Address = int;
+struct Message {
+	std::vector<char> bytes;
+	Message(size_t size = 0, int = 0): bytes(size) {}
+	auto& data() { return bytes; }
+	void setAddress(Address) {}
+};
+struct SavedReplyCapture { static bool enabled() { return false; } };
 struct Thread: std::enable_shared_from_this<Thread> {
 	enum class DeferralState { NotDeferred, DeferredNotPending, DeferredPending };
 	struct InterruptContext {
@@ -136,7 +145,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 		void* interruptFakeStack = nullptr;
 #endif
 		std::function<void()> continuation;
-		std::deque<int> savedReplies;
+		std::deque<Message> savedReplies;
 		std::shared_ptr<Call> interruptedCall;
 	};
 	int _tid = 1, _nstid = 1;
@@ -153,7 +162,11 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::weak_ptr<Thread> _impersonator;
 	std::shared_ptr<Thread> _impersonating;
 	static void _syncDtapeCurrentCache(Thread*);
-	void _recordReply(const char*, const int* = nullptr) {}
+	void _recordReply(const char*, const Message* = nullptr) {}
+	bool _deferReplyForS2C = false;
+	Message _deferredReply;
+	void _deactivateCallLocked(std::shared_ptr<Call> expectedCall);
+	void pushCallReplyRaw(std::shared_ptr<Call>, const Address&, const void*, size_t);
 	std::function<void()> _continuationCallback, _currentContinuation;
 	std::function<void()> _interruptedContinuation;
 	libsimple_lock_t* _unlockMeWhenSuspending = nullptr;
@@ -167,7 +180,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::shared_ptr<Call> _pendingCall, _activeCall;
 	std::queue<std::shared_ptr<Call>> _pendingInterrupts;
 	std::stack<InterruptContext> _interrupts;
-	std::deque<int> _pendingSavedReplies;
+	std::deque<Message> _pendingSavedReplies;
 	std::condition_variable_any _runningCondvar;
 	DeferralState _deferralState = DeferralState::NotDeferred;
 	void* _dtapeThread = this;
@@ -191,6 +204,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void _scheduleRelease() { std::abort(); }
 };
 struct Server {
+	std::function<void(Address, const void*, size_t)> sendRawReply;
 	// tests that resume microthreads set this; the others never schedule one
 	std::function<void(std::shared_ptr<Thread>)> scheduler;
 	static Server& sharedInstance() { static Server server; return server; }
