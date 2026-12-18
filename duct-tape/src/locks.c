@@ -42,7 +42,8 @@ void dtape_mutex_init(dtape_mutex_t* mutex) {
 };
 
 void dtape_mutex_assert(dtape_mutex_t* mutex, bool should_be_owned) {
-	bool owned = mutex->dtape_owner == (uintptr_t)current_thread();
+	uintptr_t owner = (uintptr_t)current_thread();
+	bool owned = __atomic_load_n(&mutex->dtape_owner, __ATOMIC_RELAXED) == (owner ? owner : 2);
 
 	if (should_be_owned && !owned) {
 		panic("Lock assertion failed (not owned but expected to be owned)");
@@ -51,22 +52,29 @@ void dtape_mutex_assert(dtape_mutex_t* mutex, bool should_be_owned) {
 	}
 };
 
+// The head is also sampled outside the queue lock by unlock. Use atomic
+// stores even when the first link changes via the TAILQ back-pointer.
+static inline void dtape_mutex_unlink(dtape_mutex_t* mutex, dtape_mutex_link_t* waiter) {
+	if (waiter->link.tqe_next) {
+		waiter->link.tqe_next->link.tqe_prev = waiter->link.tqe_prev;
+	} else {
+		mutex->dtape_queue_head.tqh_last = waiter->link.tqe_prev;
+	}
+	__atomic_store_n(waiter->link.tqe_prev, waiter->link.tqe_next, __ATOMIC_RELEASE);
+	waiter->queued = false;
+};
+
 void dtape_mutex_lock(dtape_mutex_t* mutex) {
 	thread_t xthread = current_thread();
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
-
+	uintptr_t expected = 0;
 	if (!thread) {
-		dtape_log_debug("Trying to lock mutex without an active thread!");
-		// if we don't have an active thread, we fall back to using the queue lock (which is a native lock).
-		// note that this means that any microthreads that want to lock the lock will sleep for real!
-		// therefore, callers that try to do this must only lock the lock for short periods
-		while (true) {
-			// FIXME: we really should be using a condvar here; right now, we're just spinning until the owner drops the lock.
-			//        we'd need to implement condvars in libsimple first, though.
+		// Keep the native gate until unlock and exclude lock-free entrants.
+		for (;;) {
 			libsimple_lock_lock(&mutex->dtape_queue_lock);
-			if (mutex->dtape_owner == 0) {
-				return;
-			}
+			expected = 0;
+			if (__atomic_compare_exchange_n(&mutex->dtape_owner, &expected, (uintptr_t)2,
+			    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
 			libsimple_lock_unlock(&mutex->dtape_queue_lock);
 #if __x86_64__ || __i386__
 			__builtin_ia32_pause();
@@ -75,114 +83,63 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 #endif
 		}
 	}
-
-	if (mutex->dtape_owner == (uintptr_t)xthread) {
+	if (__atomic_compare_exchange_n(&mutex->dtape_owner, &expected, (uintptr_t)xthread,
+	    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+	if (expected == (uintptr_t)xthread) {
 		panic("Lock assertion failed (owned but expected not to be owned)");
 	}
 
-	dtape_mutex_link_t waiter = {
-		.thread_context = thread->context,
-		.queued = false,
-	};
-
-	while (true) {
+	dtape_mutex_link_t waiter = { .thread_context = thread->context, .queued = false };
+	for (;;) {
 		libsimple_lock_lock(&mutex->dtape_queue_lock);
-
-		// unlink cleanly if resumed spuriously before dtape_mutex_unlock removed us
-		if (waiter.queued) {
-			TAILQ_REMOVE(&mutex->dtape_queue_head, &waiter, link);
-			waiter.queued = false;
+		if (!waiter.queued) {
+			waiter.link.tqe_next = NULL;
+			waiter.link.tqe_prev = mutex->dtape_queue_head.tqh_last;
+			__atomic_store_n(waiter.link.tqe_prev, &waiter, __ATOMIC_RELEASE);
+			mutex->dtape_queue_head.tqh_last = &waiter.link.tqe_next;
+			waiter.queued = true;
 		}
 
-		if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
-			// lock successfully acquired
-			mutex->dtape_owner = (uintptr_t)xthread;
+		// Pair publication with unlock's exchange-before-head-load. Either
+		// we observe the release or the unlocker sees a published waiter.
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		expected = 0;
+		if (__atomic_compare_exchange_n(&mutex->dtape_owner, &expected, (uintptr_t)xthread,
+		    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			dtape_mutex_unlink(mutex, &waiter);
 			libsimple_lock_unlock(&mutex->dtape_queue_lock);
-			__atomic_thread_fence(__ATOMIC_ACQUIRE);
 			return;
 		}
-
-		// lock not acquired; let's wait
-		TAILQ_INSERT_TAIL(&mutex->dtape_queue_head, &waiter, link);
-		waiter.queued = true;
-
-		// this call drops the lock
 		dtape_hooks->thread_suspend(thread->context, NULL, NULL, &mutex->dtape_queue_lock);
 	}
 };
 
 bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
-	thread_t xthread = current_thread();
-	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
-
-	if (!thread) {
-		dtape_log_debug("Trying to lock mutex without an active thread!");
-		// see lck_mtx_lock()
-		if (libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
-			if (mutex->dtape_owner == 0) {
-				return TRUE;
-			}
-			libsimple_lock_unlock(&mutex->dtape_queue_lock);
-		}
-		return FALSE;
-	}
-
-	dtape_mutex_assert(mutex, false);
-
-	// the owner may only be examined with the queue lock held: a holder without an active thread
-	// (see lck_mtx_lock()) owns the mutex by holding the queue lock, while the owner field stays 0
-	if (!libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
-		return FALSE;
-	}
-
-	if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
-		// lock successfully acquired
-		mutex->dtape_owner = (uintptr_t)xthread;
-		libsimple_lock_unlock(&mutex->dtape_queue_lock);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		return TRUE;
-	}
-
-	// lock not acquired
-	libsimple_lock_unlock(&mutex->dtape_queue_lock);
-	return FALSE;
+	uintptr_t owner = (uintptr_t)current_thread();
+	if (!owner && !libsimple_lock_try_lock(&mutex->dtape_queue_lock)) return false;
+	uintptr_t expected = 0;
+	if (__atomic_compare_exchange_n(&mutex->dtape_owner, &expected, owner ? owner : 2,
+	    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+	if (!owner) libsimple_lock_unlock(&mutex->dtape_queue_lock);
+	return false;
 };
 
 void dtape_mutex_unlock(dtape_mutex_t* mutex) {
-	thread_t xcurr_thread = current_thread();
-	dtape_thread_t* curr_thread = dtape_thread_for_xnu_thread(xcurr_thread);
-
-	if (!curr_thread) {
-		dtape_log_debug("Trying to unlock mutex without an active thread!");
-		// see lck_mtx_lock()
-		return libsimple_lock_unlock(&mutex->dtape_queue_lock);
-	}
-
-	if (mutex->dtape_owner != (uintptr_t)xcurr_thread) {
+	uintptr_t owner = (uintptr_t)current_thread();
+	uintptr_t previous = __atomic_exchange_n(&mutex->dtape_owner, 0, __ATOMIC_SEQ_CST);
+	if (previous != (owner ? owner : 2)) {
 		panic("Lock assertion failed (not owned but expected to be owned)");
 	}
-
-	libsimple_lock_lock(&mutex->dtape_queue_lock);
-	mutex->dtape_owner = 0;
-
-	dtape_mutex_link_t* waiter = TAILQ_FIRST(&mutex->dtape_queue_head);
-
-	if (!waiter) {
-		// uncontended case
-		// no one is waiting for the lock, so we don't need to wake anyone up.
-		goto out;
+	if (owner) {
+		if (!__atomic_load_n(&mutex->dtape_queue_head.tqh_first, __ATOMIC_ACQUIRE)) return;
+		libsimple_lock_lock(&mutex->dtape_queue_lock);
 	}
-
-	// contended case
-	// one or more microthreads are waiting; wake the oldest waiter (the one at the head of queue).
-	TAILQ_REMOVE(&mutex->dtape_queue_head, waiter, link);
-	waiter->queued = false;
-	dtape_hooks->thread_resume(waiter->thread_context);
-
-out:
+	dtape_mutex_link_t* waiter = TAILQ_FIRST(&mutex->dtape_queue_head);
+	if (waiter) {
+		dtape_mutex_unlink(mutex, waiter);
+		dtape_hooks->thread_resume(waiter->thread_context);
+	}
 	libsimple_lock_unlock(&mutex->dtape_queue_lock);
-	__atomic_thread_fence(__ATOMIC_RELEASE);
-	return;
 };
 
 void lck_mtx_init(lck_mtx_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
@@ -190,7 +147,7 @@ void lck_mtx_init(lck_mtx_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
 };
 
 void lck_mtx_destroy(lck_mtx_t* lock, lck_grp_t* grp) {
-	if (lock->dtape_mutex.dtape_owner != 0) {
+	if (__atomic_load_n(&lock->dtape_mutex.dtape_owner, __ATOMIC_RELAXED) != 0) {
 		panic("Attempt to destroy lock while being held");
 	}
 };

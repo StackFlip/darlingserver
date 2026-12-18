@@ -125,7 +125,8 @@ void Assert(const char* file, int line, const char* expression) {
 };
 
 unsigned int waitq_held(struct waitq* wq) {
-	return wq->dtape_waitq_interlock.dtape_interlock.dtape_interlock.dtape_mutex.dtape_owner == (uintptr_t)current_thread();
+	uintptr_t owner = (uintptr_t)current_thread();
+	return __atomic_load_n(&wq->dtape_waitq_interlock.dtape_interlock.dtape_interlock.dtape_mutex.dtape_owner, __ATOMIC_RELAXED) == (owner ? owner : 2);
 };
 
 #if __x86_64__

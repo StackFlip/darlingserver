@@ -23,7 +23,7 @@
 
 // On ARM64, arm/cpu_data.h defines current_thread() as a macro expanding to
 // current_thread_fast(). We need to undef it because Darling defines its own
-// current_thread() function and uses dtape_hooks->current_thread().
+// current_thread() function and uses dtape_tls_current_thread.
 #ifdef current_thread
 #undef current_thread
 #endif
@@ -622,8 +622,10 @@ void dtape_thread_abort_wait(dtape_thread_t* thread) {
 	thread_unlock(&thread->xnu_thread);
 };
 
+_Thread_local dtape_thread_t* dtape_tls_current_thread;
+
 thread_t current_thread(void) {
-	dtape_thread_t* thread = dtape_hooks->current_thread();
+	dtape_thread_t* thread = dtape_tls_current_thread;
 	return thread ? &thread->xnu_thread : NULL;
 };
 
@@ -667,7 +669,7 @@ static void thread_continuation_callback(void* context) {
 };
 
 wait_result_t thread_block_parameter(thread_continue_t continuation, void* parameter) {
-	dtape_thread_t* thread = dtape_hooks->current_thread();
+	dtape_thread_t* thread = dtape_tls_current_thread;
 
 	thread_lock(&thread->xnu_thread);
 

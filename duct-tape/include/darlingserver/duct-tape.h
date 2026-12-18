@@ -17,6 +17,12 @@
 extern "C" {
 #endif
 
+#ifdef __cplusplus
+extern thread_local dtape_thread_t* dtape_tls_current_thread;
+#else
+extern _Thread_local dtape_thread_t* dtape_tls_current_thread;
+#endif
+
 void dtape_init(const dtape_hooks_t* hooks);
 void dtape_init_in_thread(void);
 void dtape_deinit(void);

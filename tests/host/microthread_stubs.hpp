@@ -10,6 +10,7 @@
 #include <sanitizer/asan_interface.h>
 #endif
 using dtape_thread_t = void;
+inline thread_local dtape_thread_t* dtape_tls_current_thread = nullptr;
 using dtape_task_t = void;
 #include <condition_variable>
 #include <cstdio>

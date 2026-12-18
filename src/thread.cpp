@@ -67,7 +67,6 @@
 #define IDLE_THREAD_STACK_COUNT 1024
 
 static thread_local std::shared_ptr<DarlingServer::Thread> currentThreadVar = nullptr;
-static thread_local dtape_thread_t* xsimCachedDtapeThread = nullptr;
 static thread_local dtape_task_t* xsimCachedDtapeTask = nullptr;
 static thread_local bool returningToThreadTop = false;
 static thread_local bool inlineCallActive = false;
@@ -208,12 +207,12 @@ static DarlingServer::Log threadLog("thread");
 
 inline void DarlingServer::Thread::_syncDtapeCurrentCache(Thread* th) {
 	if (!th) {
-		xsimCachedDtapeThread = nullptr;
+		dtape_tls_current_thread = nullptr;
 		xsimCachedDtapeTask = nullptr;
 		return;
 	}
 	Thread* effective = th->_impersonating ? th->_impersonating.get() : th;
-	xsimCachedDtapeThread = effective->_dtapeThread;
+	dtape_tls_current_thread = effective->_dtapeThread;
 	xsimCachedDtapeTask = effective->_process ? effective->_process->_dtapeTask : nullptr;
 };
 
@@ -1115,14 +1114,14 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::currentThread() {
 };
 
 dtape_thread_t* DarlingServer::Thread::currentDtapeThread() {
-	return xsimCachedDtapeThread;
+	return dtape_tls_current_thread;
 };
 
 dtape_task_t* DarlingServer::Thread::currentDtapeTask() {
 	if (xsimCachedDtapeTask) {
 		return xsimCachedDtapeTask;
 	}
-	if (!xsimCachedDtapeThread) {
+	if (!dtape_tls_current_thread) {
 		return nullptr;
 	}
 	if (auto th = currentThreadVar) {

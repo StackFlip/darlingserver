@@ -76,6 +76,10 @@ case ,${SANITIZE:-address,undefined}, in
 	*,address,*) fiber_asan=1 ;;
 esac
 case $test in
+	dtape_mutex)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/locks.c" dtape_mutex_unlink dtape_mutex_lock dtape_mutex_try_lock dtape_mutex_unlock > "$work/mutex.inc"
+		$cxx $flags -pthread -I"$work" -o "$work/t" "$here/host/dtape_mutex_test.cpp"
+		;;
 	sync_ipc)
 		sh "$here/host/sync-ipc-inc.sh" "$root" > "$work/sync-ipc.inc"
 		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
@@ -192,7 +196,7 @@ case $test in
 		elif [ "$test" = inline_suspend ]; then
 			"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::_deactivateCallLocked \
 				DarlingServer::Thread::pushCallReplyRaw > "$work/reply.inc"
-			"$here/host/extract-static.sh" "$root/duct-tape/src/locks.c" dtape_mutex_lock dtape_mutex_unlock > "$work/mutex.inc"
+			"$here/host/extract-static.sh" "$root/duct-tape/src/locks.c" dtape_mutex_unlink dtape_mutex_lock dtape_mutex_unlock > "$work/mutex.inc"
 		fi
 		$cxx $flags $fiber_opt -pthread -I"$work" -DDSERVER_ASAN=$fiber_asan -DMICROTHREAD_INC='"microthread.inc"' \
 			-o "$work/t" "$here/host/${test}_test.cpp"
