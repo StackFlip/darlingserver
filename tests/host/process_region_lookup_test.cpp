@@ -2,7 +2,7 @@
 // answered by PROCMAP_QUERY alone, without reading the `/proc/<pid>/maps` text: that read costs time in proportion
 // to the number of mappings and is paid on the server's call loop.
 //
-// Process::_queryRegion() and Process::memoryRegionInfo() are the real ones, cut out of src/process.cpp by
+// Process::getNextRegion() and Process::memoryRegionInfo() are the real ones, cut out of src/process.cpp by
 // tests/host/extract-static.sh into the file named by REGION_LOOKUP_INC; the helpers they call come from the same
 // file (PROCESS_MAPS_INC), and Process itself and the log are stand-ins. The process looked up is this one.
 // The bytes the lookups read from procfs are taken from `rchar` in /proc/self/io.
@@ -28,11 +28,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "procmap-query.h"
-
-static std::atomic<bool> procmapQueryUnsupported(false);
-#include REGION_CONSTS_INC
-#include PROCESS_MAPS_INC
+#include "procmap_query.hpp"
 
 struct NullBuf : std::streambuf { int overflow(int c) override { return c; } };
 static NullBuf nullBuf;
@@ -61,32 +57,34 @@ namespace DarlingServer {
 			uint64_t pageCount;
 			int protection;
 			uint64_t mapOffset;
-			uint64_t device;
+			uint32_t devMajor, devMinor;
 			uint64_t inode;
 			bool shared;
 		};
 
 		Process(): _pid(getpid()) {}
-		~Process() {
-			if (_mapsFd >= 0) {
-				close(_mapsFd);
-			}
+		struct MapsFile {
+			int descriptor = Xsim::openProcMapsFd(getpid());
+			int fd() const { return descriptor; }
+			~MapsFile() { if (descriptor >= 0) close(descriptor); }
+		};
+		std::shared_ptr<MapsFile> cachedProcMapsFd() const {
+			if (!_mapsFd) _mapsFd = std::make_shared<MapsFile>();
+			return _mapsFd;
 		}
-
+		void invalidateProcMapsFd(const std::shared_ptr<MapsFile>&) const { _mapsFd.reset(); }
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 		uintptr_t getNextRegion(uintptr_t address) const;
 
 	private:
 		pid_t _pid;
-		mutable std::mutex _mapsMutex;
-		mutable int _mapsFd = -1;
+		mutable std::shared_ptr<MapsFile> _mapsFd;
 		bool isDead() const { return false; }
-		enum class RegionQuery { found, absent, unavailable };
-		RegionQuery _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
 		friend std::ostream& operator<<(std::ostream& out, const Process&) { return out << "process"; }
 	};
 }
 
+#include PROCESS_MAPS_INC
 #include REGION_LOOKUP_INC
 
 static int fails;
@@ -111,12 +109,13 @@ struct Region {
 
 static std::vector<Region> ownRegions() {
 	std::vector<Region> regions;
+	// Growing this vector while reading /proc/self/maps changes ASan's own VMAs.
+	regions.reserve(16384);
 	std::ifstream file("/proc/self/maps");
 	std::string line;
 	while (std::getline(file, line)) {
-		uintptr_t start = 0, end = 0, offset = 0;
-		char perms[8];
-		if (parseMapsLine(line, start, end, perms, offset) && line.find("[vsyscall]") == std::string::npos) {
+		uintptr_t start = 0, end = 0;
+		if (parseMapsLineSlice(line.data(), line.data()+line.size(), start, end) && line.find("[vsyscall]") == std::string::npos) {
 			regions.push_back({start, end});
 		}
 	}
@@ -157,10 +156,10 @@ int main() {
 	using DarlingServer::Thread;
 	{
 		int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-		struct procmap_query query;
-		int error = procmapQuery(fd, (uintptr_t)area, 0, query);
+		Xsim::xsim_procmap_query query;
+		auto result = Xsim::procmapQueryFd(fd, (uintptr_t)area, 0, query);
 		close(fd);
-		if (error == ENOTTY || error == EINVAL) {
+		if (result == Xsim::ProcmapQueryResult::Unsupported) {
 			std::printf("SKIP the running kernel has no PROCMAP_QUERY\n");
 			return 0;
 		}
@@ -210,7 +209,7 @@ int main() {
 	}
 
 	// where PROCMAP_QUERY is not available, the text still answers (found and not found)
-	procmapQueryUnsupported = true;
+	Xsim::procmapQuerySupported() = false;
 	int runsBefore = Thread::blockingRuns;
 	bool textSame = true;
 	for (size_t i = 0; i < regions.size(); i += 97) {
@@ -220,7 +219,7 @@ int main() {
 	CHECK(textSame, "without PROCMAP_QUERY a mapped address is still found in the text");
 	CHECK(Thread::blockingRuns > runsBefore, "the maps text is read through runBlocking()");
 	CHECK(isEfault(process, holes[1]), "without PROCMAP_QUERY a hole is still EFAULT");
-	procmapQueryUnsupported = false;
+	Xsim::procmapQuerySupported() = true;
 
 	// an address in the top half of the address space is looked up in the text too (the gate area is only there)
 	{
@@ -240,9 +239,8 @@ int main() {
 		std::ifstream file("/proc/self/maps");
 		std::string line;
 		while (std::getline(file, line)) {
-			uintptr_t start = 0, end = 0, offset = 0;
-			char perms[8];
-			if (parseMapsLine(line, start, end, perms, offset) && start > regions.back().start) {
+			uintptr_t start = 0, end = 0;
+			if (parseMapsLineSlice(line.data(), line.data()+line.size(), start, end) && start > regions.back().start) {
 				textNext = start;
 				break;
 			}

@@ -2270,49 +2270,54 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 		info.inode = q.inode;
 		return info;
 	}
-	if (qres == Xsim::ProcmapQueryResult::NotFound) {
+	// The gate area (e.g. x86 vsyscall) is present only in maps text.
+	if (qres == Xsim::ProcmapQueryResult::NotFound && address < (UINT64_C(1) << 63)) {
 		processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
 		throw std::system_error(EFAULT, std::generic_category());
 	}
 
-	bool found = false;
-
-	scanProcessMaps(_pid, [&](const char* lineStart, const char* lineEnd) {
-		uintptr_t startAddr = 0;
-		uintptr_t endAddr = 0;
-		if (!parseMapsLineSlice(lineStart, lineEnd, startAddr, endAddr)) {
-			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
-			return true;
-		}
-		if (startAddr > address) {
+	// Only heap-owned output crosses the suspension boundary. A discarded
+	// fiber must not leave the blocking worker with a dangling reference.
+	auto result = std::make_shared<std::optional<MemoryRegionInfo>>();
+	Thread::runBlocking([pid = _pid, address, result] {
+		scanProcessMaps(pid, [&](const char* lineStart, const char* lineEnd) {
+			uintptr_t startAddr = 0;
+			uintptr_t endAddr = 0;
+			if (!parseMapsLineSlice(lineStart, lineEnd, startAddr, endAddr)) {
+				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+				return true;
+			}
+			if (startAddr > address) {
+				return false;
+			}
+			if (endAddr <= address) {
+				return true;
+			}
+			MemoryRegionInfo info{};
+			std::string_view perms;
+			if (!parseMapsLineSlice(lineStart, lineEnd, info.startAddress, endAddr, &perms, &info.mapOffset, &info.devMajor, &info.devMinor, &info.inode)) {
+				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+				return true;
+			}
+			info.pageCount = (endAddr - info.startAddress) / sysconf(_SC_PAGESIZE);
+			info.protection = 0;
+			if (perms.find('r') != std::string_view::npos) {
+				info.protection |= PROT_READ;
+			}
+			if (perms.find('w') != std::string_view::npos) {
+				info.protection |= PROT_WRITE;
+			}
+			if (perms.find('x') != std::string_view::npos) {
+				info.protection |= PROT_EXEC;
+			}
+			info.shared = perms.find('s') != std::string_view::npos;
+			*result = info;
 			return false;
-		}
-		if (endAddr <= address) {
-			return true;
-		}
-		std::string_view perms;
-		if (!parseMapsLineSlice(lineStart, lineEnd, info.startAddress, endAddr, &perms, &info.mapOffset, &info.devMajor, &info.devMinor, &info.inode)) {
-			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
-			return true;
-		}
-		info.pageCount = (endAddr - info.startAddress) / sysconf(_SC_PAGESIZE);
-		info.protection = 0;
-		if (perms.find('r') != std::string_view::npos) {
-			info.protection |= PROT_READ;
-		}
-		if (perms.find('w') != std::string_view::npos) {
-			info.protection |= PROT_WRITE;
-		}
-		if (perms.find('x') != std::string_view::npos) {
-			info.protection |= PROT_EXEC;
-		}
-		info.shared = perms.find('s') != std::string_view::npos;
-		found = true;
-		return false;
+		});
 	});
 
-	if (found) {
-		return info;
+	if (*result) {
+		return **result;
 	}
 
 	processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
@@ -2494,7 +2499,6 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call getNextRegion");
 	}
 
-	uintptr_t nextAddress = 0;
 	if (address < UINT64_MAX && Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
 		auto mapsFd = cachedProcMapsFd();
 		if (!mapsFd) {
@@ -2516,25 +2520,26 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 		if (qres == Xsim::ProcmapQueryResult::Found) {
 			return q.vma_start > static_cast<uint64_t>(address) ? static_cast<uintptr_t>(q.vma_start) : 0;
 		}
-		if (qres == Xsim::ProcmapQueryResult::NotFound) {
-			return 0;
-		}
+		// A final gate mapping may only be visible in the text.
 	}
-	scanProcessMaps(_pid, [&](const char* lineStart, const char* lineEnd) {
-		uintptr_t startAddress = 0;
-		uintptr_t endAddress = 0;
-		if (!parseMapsLineSlice(lineStart, lineEnd, startAddress, endAddress)) {
-			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
-			return true;
-		}
-		if (startAddress <= address) {
-			return true;
-		}
-		nextAddress = startAddress;
-		return false;
+	auto nextAddress = std::make_shared<uintptr_t>(0);
+	Thread::runBlocking([pid = _pid, address, nextAddress] {
+		scanProcessMaps(pid, [&](const char* lineStart, const char* lineEnd) {
+			uintptr_t startAddress = 0;
+			uintptr_t endAddress = 0;
+			if (!parseMapsLineSlice(lineStart, lineEnd, startAddress, endAddress)) {
+				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+				return true;
+			}
+			if (startAddress <= address) {
+				return true;
+			}
+			*nextAddress = startAddress;
+			return false;
+		});
 	});
 
-	return nextAddress;
+	return *nextAddress;
 };
 
 void DarlingServer::Process::notifyDead() {
