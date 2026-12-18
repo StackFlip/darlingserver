@@ -1213,6 +1213,12 @@ for call in calls:
 			internal_header.write("\t\t\t_sendReply(resultCode); \\\n")
 			internal_header.write("\t\t}; \\\n")
 
+	else:
+		# A refused call still needs its exact reply shape, with no descriptors.
+		defaults = ", ".join("-1" if is_fd(param) else "{}" for param in reply_parameters)
+		internal_header.write("\tpublic: \\\n")
+		internal_header.write("\t\tvoid sendBasicReply(int code) override { _sendReply(code, " + defaults + "); } \\\n")
+
 	if (flags & XNU_TRAP_CALL) != 0:
 		internal_header.write("\t\tbool isXNUTrap() const override { \\\n")
 		internal_header.write("\t\t\treturn true; \\\n")

@@ -54,17 +54,17 @@ extern int xsim_linux_initial_credentials(pid_t, struct xsim_credentials*);
 static DarlingServer::Log processLog("process");
 std::atomic<uint64_t> DarlingServer::Process::_watchBirthCounter{0};
 
-DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int pipe):
+DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
 	_architecture(architecture)
 {
-	int pidfd = (pipe >= 0) ? pipe : syscall(SYS_pidfd_open, _pid, 0);
-	if (pidfd < 0) {
+	FD pidfd(pipe ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
+	if (!pidfd) {
 		throw std::system_error(errno, std::generic_category(), "Failed to open pidfd for process");
 	}
 
-	_pidfd = std::make_shared<FD>(pidfd);
+	_pidfd = std::make_shared<FD>(std::move(pidfd));
     // _pidfd can be a lifetime pipe. This separately owns a real Linux pidfd.
     if (int error = _execWitness.initialize(id))
         throw std::system_error(error, std::generic_category(), "Cannot retain actual process lifetime");
@@ -99,6 +99,12 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 
 	if (parentProcess) {
 		std::shared_lock parentLock(parentProcess->_rwlock);
+
+		// A client-supplied parent hint cannot select another task's
+		// credentials. Use only the kernel-identified parent on fork.
+		if (forkChild && (!forkParentNSID || parentProcess->nsid() == forkParentNSID)) {
+			_architecture = parentProcess->_architecture;
+		}
 
 		// inherit vchroot from parent process
 		_vchrootDescriptor = parentProcess->_vchrootDescriptor;
@@ -1051,7 +1057,7 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
     return rawResult;
 }
 
-int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainThread) {
+int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainThread, bool forkChild) {
 	std::unique_lock lock(_rwlock);
 	if (_dead) {
 		return -ESRCH;
@@ -1182,13 +1188,11 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 
 		// create a new fork-wait semaphore for the new task
 		_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-	} else {
-		// fork case
-
-		if (architecture != _architecture) {
-			throw std::runtime_error("Impossible: parent process architecture != child process architecture on fork");
-		}
+	} else if (!forkChild && architecture != _architecture) {
+		return -EINVAL;
 	}
+	// A fork child can report the loader's architecture. Only exec
+	// replaces the architecture inherited at task creation.
 
     if (didExec) {
         _execWitness.finish(_execTransaction);

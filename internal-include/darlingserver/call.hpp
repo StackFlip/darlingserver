@@ -103,6 +103,7 @@ namespace DarlingServer {
 
 		virtual void processCall() = 0;
 
+		void markArmingRefused() { _thread.reset(); }
 		virtual void sendBasicReply(int resultCode);
 		// FIXME: this should actually be in a "BSD" subclass with BSD traps inheriting from it
 		virtual void sendBSDReply(int resultCode, uint32_t returnValue);

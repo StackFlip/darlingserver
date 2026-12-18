@@ -2204,12 +2204,31 @@ void DarlingServer::Call::recordCallExecStats(
 	}
 }
 
+// Some check-in headers carry the forker's namespace PID. Never read
+// padding as a PID when building against the compact client ABI.
+template<class Body>
+static auto checkinParent(const Body& body, int) -> decltype(body.parent_pid) {
+	return body.parent_pid;
+}
+template<class Body>
+static pid_t checkinParent(const Body&, long) {
+	return 0;
+}
+
 std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
 	if (requestMessage.data().size() < sizeof(dserver_rpc_callhdr_t)) {
 		throw std::invalid_argument("Message buffer was too small for call header");
 	}
 
+	static const uid_t serverUid = getuid();
+	if (requestMessage.uid() != serverUid) {
+		throw std::runtime_error("System-reported message UID != darlingserver UID");
+	}
+
 	dserver_rpc_callhdr_t* header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+	if (header->number == dserver_callnum_checkin && requestMessage.data().size() < sizeof(dserver_rpc_call_checkin_t)) {
+		throw std::invalid_argument("Truncated check-in");
+	}
 	recordCallStat(header->number);
 	if (header->number == XSIM_DSERVER_CALLNUM_MACH_PORT_DEALLOCATE_BATCH)
 		return handleMachPortDeallocateBatch(std::move(requestMessage));
@@ -2264,18 +2283,22 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		process = processRegistry().registerIfAbsent(header->pid, [&]() {
 			std::shared_ptr<Process> tmp = nullptr;
 
-			int lifetimePipe = -1;
+			FD lifetimePipe;
+			bool forkChild = false;
+			pid_t parent = 0;
 
 			if (header->number == dserver_callnum_checkin) {
 				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
 				if (checkinCall->body.lifetime_listener_pipe != -1) {
-					lifetimePipe = requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe);
+					lifetimePipe = FD(requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe));
 					checkinCall->body.lifetime_listener_pipe = -1;
 				}
+				forkChild = checkinCall->body.is_fork;
+				if (forkChild) parent = checkinParent(checkinCall->body, 0);
 			}
 
 			try {
-				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), lifetimePipe);
+				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, parent);
 			} catch (std::system_error e) {
 				return tmp;
 			}
@@ -2290,6 +2313,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			// ignore this call
 			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
 			return nullptr;
+		}
+
+		if (process->id() != requestMessage.pid()) {
+			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
 		}
 
 		thread = threadRegistry().registerIfAbsent(header->tid, [&]() {
@@ -2321,11 +2348,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			return nullptr;
 		}
 
-		thread->setAddress(requestMessage.address());
-
-		if (process->id() != requestMessage.pid()) {
-			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
+		if (thread->process() != process) {
+			throw std::runtime_error("Message thread belongs to a different process");
 		}
+		thread->setAddress(requestMessage.address());
 	}
 
     // Startup commit never creates a Process/Thread from caller-controlled IDs.
@@ -2540,6 +2566,15 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		return nullptr;
 	}
 
+	// Older signal messages end at float_state. Only this exact prefix
+	// can omit the optional exception state in extended headers.
+	constexpr size_t signalPrefix = offsetof(dserver_rpc_call_sigprocess_t, body.float_state) + sizeof(uint64_t);
+	if (header->number == dserver_callnum_sigprocess && requestMessage.data().size() == signalPrefix &&
+	    signalPrefix < sizeof(dserver_rpc_call_sigprocess_t)) {
+		requestMessage.data().resize(sizeof(dserver_rpc_call_sigprocess_t), 0);
+		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+	}
+
 	// finally, let's construct the call class
 
     const bool isCsopsStatus = header->number == dserver_callnum_csops_status;
@@ -2634,7 +2669,15 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
         result->_descriptorShapeValid = mainDescriptorShape;
     }
 	if (thread) {
-		thread->setPendingCall(result);
+		try {
+			thread->setPendingCall(result);
+		} catch (const std::runtime_error&) {
+			// No slot belongs to this request. Reply directly without
+			// deactivating the RPC that is actually running.
+			result->markArmingRefused();
+			result->sendBasicReply(-EAGAIN);
+			return nullptr;
+		}
 		return result;
 	} else {
 		Thread::kernelAsync([result]() {
@@ -2802,7 +2845,7 @@ void DarlingServer::Call::Checkin::processCall() {
         if (process && thread->process() == process && _header.pid == process->nsid()) {
             // Only the SCM-authenticated owner can retire its old policy.
             code = process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture),
-                _header.tid == _header.pid && thread->id() == process->id());
+                _header.tid == _header.pid && thread->id() == process->id(), _body.is_fork);
 		} else {
 			code = -ESRCH;
 		}

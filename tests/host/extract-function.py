@@ -6,7 +6,8 @@ import sys
 src, out = sys.argv[1], sys.argv[2]
 lines = open(src).read().splitlines()
 start = next(i for i, l in enumerate(lines) if l.startswith("std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage("))
-depth, block, opened = 0, [], False
+helpers = next((i - 1 for i, l in enumerate(lines) if l.startswith("static auto checkinParent(")), start)
+depth, block, opened = 0, lines[helpers:start], False
 for l in lines[start:]:
     block.append(l)
     depth += l.count("{") - l.count("}")

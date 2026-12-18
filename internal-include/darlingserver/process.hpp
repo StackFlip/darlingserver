@@ -263,7 +263,7 @@ namespace DarlingServer {
 		using ID = pid_t;
 		using NSID = ID;
 
-		Process(ID id, NSID nsid, Architecture architecture, int pipe = -1);
+		Process(ID id, NSID nsid, Architecture architecture, FD pipe = -1, bool forkChild = false, NSID forkParentNSID = 0);
 		Process(KernelProcessConstructorTag tag);
 		~Process();
 
@@ -297,7 +297,7 @@ namespace DarlingServer {
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 
-		int notifyCheckin(Architecture architecture, bool mainThread);
+		int notifyCheckin(Architecture architecture, bool mainThread, bool forkChild);
         int prepareExec(bool darling, uint64_t& transaction, std::shared_ptr<FD> listener,
                         const struct xsim_credentials* execCredential);
         void execListenerResult(uint64_t transaction);
