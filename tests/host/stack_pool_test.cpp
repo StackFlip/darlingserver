@@ -2,6 +2,8 @@
 // stack return and reuse. Child exit releases mappings retained by the pool.
 #include <darlingserver/stack-pool.hpp>
 #include <array>
+#include <cassert>
+#include <thread>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -88,7 +90,32 @@ static bool isolated(unsigned capacity, bool guards) {
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+// A second worker must not consume any of the eight local mappings.
+static void localReuse() {
+	DarlingServer::StackPool pool(64, 8192, true);
+	DarlingServer::StackPool::Stack stacks[8];
+	void* bases[8];
+	for (unsigned i = 0; i < 8; ++i) {
+		pool.allocate(stacks[i]);
+		bases[i] = stacks[i].base;
+	}
+	for (auto& stack : stacks) pool.free(stack);
+	std::thread peer([&] {
+		DarlingServer::StackPool::Stack other;
+		pool.allocate(other);
+		for (auto base : bases) assert(other.base != base);
+		pool.free(other);
+	});
+	peer.join();
+	for (unsigned i = 0; i < 8; ++i) {
+		pool.allocate(stacks[i]);
+		assert(stacks[i].base == bases[7 - i]);
+	}
+	for (auto& stack : stacks) pool.free(stack);
+}
+
 int main() {
+	std::thread(localReuse).join();
 	unsigned failures = 0;
 	for (unsigned capacity : {0u, 1u, 8u}) {
 		for (bool guards : {false, true}) {

@@ -25,7 +25,6 @@
 #include <sys/types.h>
 #include <mutex>
 #include <atomic>
-#include <shared_mutex>
 #include <condition_variable>
 #include <stack>
 #include <queue>
@@ -108,7 +107,7 @@ namespace DarlingServer {
 		std::shared_ptr<Process> _process;
 		std::shared_ptr<Call> _pendingCall;
 		Address _address;
-		mutable std::shared_mutex _rwlock;
+		mutable std::mutex _rwlock;
 		StackPool::Stack _stack;
 #if DSERVER_ASAN
 		void* _asanFakeStack = nullptr;
@@ -189,8 +188,8 @@ namespace DarlingServer {
 		int _mprotect(uintptr_t address, size_t length, int protection, int& outErrno);
 		int _msync(uintptr_t address, size_t size, int sync_flags, int& outErrno);
 
-		void _deferLocked(bool wait, std::unique_lock<std::shared_mutex>& lock);
-		void _undeferLocked(std::unique_lock<std::shared_mutex>& lock);
+		void _deferLocked(bool wait, std::unique_lock<std::mutex>& lock);
+		void _undeferLocked(std::unique_lock<std::mutex>& lock);
 
 		void _deactivateCallLocked(std::shared_ptr<Call> expectedCall);
 
@@ -230,7 +229,6 @@ namespace DarlingServer {
 		bool trySetInlineCall(std::shared_ptr<Call> newPendingCall);
 
 		std::shared_ptr<Call> activeCall() const;
-		void makePendingCallActive();
 		void deactivateCall(std::shared_ptr<Call> expectedCall);
 		std::shared_ptr<Call> deactivateCallRaw(const Call* expectedCall);
 

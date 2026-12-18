@@ -39,7 +39,7 @@ namespace {
 		~TlsStackSlot();
 	};
 
-	thread_local TlsStackSlot g_tlsStackSlot;
+	thread_local TlsStackSlot g_tlsStackSlot[8];
 
 	TlsStackSlot::~TlsStackSlot() {
 		if (!base) {
@@ -80,7 +80,7 @@ DarlingServer::StackPool::StackPool(size_t idleStackCount, size_t stackSize, boo
 	_alive(std::make_shared<std::atomic<bool>>(true))
 {
 	_stacks.reserve(_idleStackCount);
-	const size_t initialCount = _idleStackCount < 16 ? _idleStackCount : 16;
+	const size_t initialCount = _idleStackCount < 64 ? _idleStackCount : 64;
 	for (size_t i = 0; i < initialCount; ++i) {
 		_stacks.push_back(_allocate(_stackSize, _useGuardPages));
 	}
@@ -144,13 +144,13 @@ void DarlingServer::StackPool::_free(void* stack, size_t stackSize, bool useGuar
 };
 
 void DarlingServer::StackPool::allocate(Stack& stack) {
-	if (g_tlsStackSlot.base && g_tlsStackSlot.owner == this &&
-	    g_tlsStackSlot.size == _stackSize && g_tlsStackSlot.useGuardPages == _useGuardPages) {
-		stack.base = g_tlsStackSlot.base;
-		stack.size = g_tlsStackSlot.size;
-		stack.usesGuardPages = g_tlsStackSlot.useGuardPages;
-		g_tlsStackSlot.base = nullptr;
-		return;
+	for (size_t i = 8; i > 0; --i) {
+		auto& slot = g_tlsStackSlot[i - 1];
+		if (slot.base && slot.alive == _alive) {
+			stack = {slot.base, slot.size, slot.useGuardPages};
+			slot.base = nullptr;
+			return;
+		}
 	}
 
 	std::scoped_lock lock(_mutex);
@@ -176,17 +176,20 @@ void DarlingServer::StackPool::free(Stack& stack) {
 	assert(stack.size == _stackSize);
 	assert(stack.usesGuardPages == _useGuardPages);
 
-#if !DSERVER_ASAN
-	if (!g_tlsStackSlot.base) {
-		g_tlsStackSlot.owner = this;
-		g_tlsStackSlot.base = stack.base;
-		g_tlsStackSlot.size = stack.size;
-		g_tlsStackSlot.useGuardPages = stack.usesGuardPages;
-		g_tlsStackSlot.alive = _alive;
+#if DSERVER_ASAN
+	__asan_unpoison_memory_region(stack.base, stack.size);
+#endif
+	for (size_t i = 0; i < 8 && _idleStackCount > 8; ++i) {
+		auto& slot = g_tlsStackSlot[i];
+		if (slot.base) continue;
+		slot.owner = this;
+		slot.base = stack.base;
+		slot.size = stack.size;
+		slot.useGuardPages = stack.usesGuardPages;
+		slot.alive = _alive;
 		stack = Stack();
 		return;
 	}
-#endif
 
 	std::scoped_lock lock(_mutex);
 
@@ -198,10 +201,6 @@ void DarlingServer::StackPool::free(Stack& stack) {
 		// let's keep this one around
 		_stacks.push_back(stack.base);
 
-#if DSERVER_ASAN
-		// make sure to unpoison this memory region, since it might be re-used later
-		__asan_unpoison_memory_region(stack.base, stack.size);
-#endif
 	}
 
 	stack = Stack();

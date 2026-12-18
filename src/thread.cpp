@@ -458,7 +458,7 @@ std::shared_ptr<DarlingServer::Process> DarlingServer::Thread::process() const {
 };
 
 std::shared_ptr<DarlingServer::Call> DarlingServer::Thread::pendingCall() const {
-	std::shared_lock lock(_rwlock);
+	std::unique_lock lock(_rwlock);
 	return _pendingCall;
 };
 
@@ -506,14 +506,8 @@ void DarlingServer::Thread::setPendingCall(std::shared_ptr<Call> newPendingCall)
 };
 
 std::shared_ptr<DarlingServer::Call> DarlingServer::Thread::activeCall() const {
-	std::shared_lock lock(_rwlock);
-	return _activeCall;
-};
-
-void DarlingServer::Thread::makePendingCallActive() {
 	std::unique_lock lock(_rwlock);
-	_activeCall = _pendingCall;
-	_pendingCall = nullptr;
+	return _activeCall;
 };
 
 void DarlingServer::Thread::_deactivateCallLocked(std::shared_ptr<Call> expectedCall) {
@@ -549,17 +543,11 @@ bool DarlingServer::Thread::trySetInlineCall(std::shared_ptr<Call> newPendingCal
 };
 
 DarlingServer::Address DarlingServer::Thread::address() const {
-	std::shared_lock lock(_rwlock);
+	std::unique_lock lock(_rwlock);
 	return _address;
 };
 
 void DarlingServer::Thread::setAddress(Address address) {
-	{
-		std::shared_lock shared(_rwlock);
-		if (_address == address) {
-			return;
-		}
-	}
 	std::unique_lock lock(_rwlock);
 	_address = address;
 };
@@ -569,7 +557,7 @@ void DarlingServer::Thread::setThreadHandles(uintptr_t pthreadHandle, uintptr_t 
 };
 
 bool DarlingServer::Thread::waitingForReply() const {
-	std::shared_lock lock(_rwlock);
+	std::unique_lock lock(_rwlock);
 	return !!_activeCall;
 };
 
@@ -612,7 +600,6 @@ void DarlingServer::Thread::microthreadWorker() {
 	__sanitizer_finish_switch_fiber(nullptr, &asanOldStackBottom, &asanOldStackSize);
 #endif
 
-	currentThreadVar->makePendingCallActive();
 	processCallSafely(currentThreadVar.get(), currentThreadVar->_activeCall.get());
 
 #ifdef __x86_64__
@@ -714,6 +701,7 @@ void DarlingServer::Thread::doWork() {
 		return;
 	}
 
+	StackPool::Stack retiredStack{};
 	bool notifyRunning = false;
 	bool runInline = false;
 	if (_terminating) {
@@ -750,27 +738,6 @@ void DarlingServer::Thread::doWork() {
 			tlsWorkCallNum = _activeCall ? static_cast<uint32_t>(_activeCall->number()) : 0U;
 		}
 	}
-	if (runInline) {
-		_activeCall = std::move(_pendingCall);
-	}
-	_rwlock.unlock();
-
-	if (notifyRunning) {
-		_runningCondvar.notify_all();
-	}
-
-	if (runInline) {
-		inlineCallActive = true;
-		processCallSafely(this, _activeCall.get());
-		inlineCallActive = false;
-		_rwlock.lock();
-		if (!_continuationCallback) {
-			goto doneWorking;
-		}
-		// Abort cleanup deferred the reply. Finish it on a real stack.
-		tlsWorkIsInline = false;
-		_rwlock.unlock();
-	}
 
 #ifdef __x86_64__
 	xsim_fiber_save(&backToThreadTopContext);
@@ -793,7 +760,7 @@ void DarlingServer::Thread::doWork() {
 			// we discard the old stack when either:
 			//   * we exit normally (i.e. without suspending); this includes syscall returns.
 			//   * or when we suspend with a continuation callback.
-			stackPool.free(_stack);
+			retiredStack = std::exchange(_stack, StackPool::Stack{});
 			_currentContinuation = nullptr;
 		}
 
@@ -801,8 +768,19 @@ void DarlingServer::Thread::doWork() {
 		goto doneWorking;
 	} else {
 		returningToThreadTop = true;
+		if (notifyRunning) _runningCondvar.notify_all();
 
-		_rwlock.lock();
+		if (runInline) {
+			_activeCall = std::move(_pendingCall);
+			_rwlock.unlock();
+			inlineCallActive = true;
+			processCallSafely(this, _activeCall.get());
+			inlineCallActive = false;
+			_rwlock.lock();
+			if (!_continuationCallback) goto doneWorking;
+			// Abort cleanup deferred the reply. Finish it on a real stack.
+			tlsWorkIsInline = false;
+		}
 
 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
 			_interrupts.emplace();
@@ -882,6 +860,7 @@ void DarlingServer::Thread::doWork() {
 				goto doneWorking;
 			}
 			_suspended = false;
+			_activeCall = std::move(_pendingCall);
 			_rwlock.unlock();
 
 			// we might've had a valid stack if we're overwriting a previous suspension, so handle that.
@@ -984,6 +963,7 @@ doneWorking:
 		libsimple_lock_unlock(unlockMeWhenSuspending);
 		unlockMeWhenSuspending = nullptr;
 	}
+	if (retiredStack.isValid()) stackPool.free(retiredStack);
 	/* A waker can hold the XNU thread lock while awaiting the handed-off
 	 * publication lock. Release that lock before death takes the XNU lock. */
 	if (notifyDeadAfterUnlock) {
@@ -1073,7 +1053,7 @@ void DarlingServer::Thread::resume() {
 	std::shared_ptr<Thread> executor;
 	bool suspended;
 	{
-		std::shared_lock lock(_rwlock);
+		std::unique_lock lock(_rwlock);
 		executor = _impersonator.lock();
 		suspended = _suspended;
 	}
@@ -1222,7 +1202,7 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
 };
 
 std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::impersonatingThread() const {
-	std::shared_lock lock(_rwlock);
+	std::unique_lock lock(_rwlock);
 	return _impersonating;
 };
 
@@ -1500,7 +1480,7 @@ void DarlingServer::Thread::saveStateToUser(uint64_t threadState, uint64_t float
 };
 
 int DarlingServer::Thread::pendingSignal() const {
-	std::shared_lock lock(_rwlock);
+	std::unique_lock lock(_rwlock);
 	return (_interrupts.empty()) ? 0 : _interrupts.top().signal;
 };
 
@@ -1954,7 +1934,7 @@ void DarlingServer::Thread::syncMemory(uintptr_t address, size_t size, int sync_
 };
 
 void DarlingServer::Thread::waitUntilRunning() {
-	std::shared_lock lock(_rwlock);
+	std::unique_lock lock(_rwlock);
 	RunningWaiterGuard guard(_runningWaiters);
 	_runningCondvar.wait(lock, [&]() {
 		return _running;
@@ -1962,14 +1942,14 @@ void DarlingServer::Thread::waitUntilRunning() {
 };
 
 void DarlingServer::Thread::waitUntilNotRunning() {
-	std::shared_lock lock(_rwlock);
+	std::unique_lock lock(_rwlock);
 	RunningWaiterGuard guard(_runningWaiters);
 	_runningCondvar.wait(lock, [&]() {
 		return !_running;
 	});
 };
 
-void DarlingServer::Thread::_deferLocked(bool wait, std::unique_lock<std::shared_mutex>& lock) {
+void DarlingServer::Thread::_deferLocked(bool wait, std::unique_lock<std::mutex>& lock) {
 	if (_deferralState == DeferralState::NotDeferred) {
 		_deferralState = DeferralState::DeferredNotPending;
 	}
@@ -1987,7 +1967,7 @@ void DarlingServer::Thread::defer(bool wait) {
 	_deferLocked(wait, lock);
 };
 
-void DarlingServer::Thread::_undeferLocked(std::unique_lock<std::shared_mutex>& lock) {
+void DarlingServer::Thread::_undeferLocked(std::unique_lock<std::mutex>& lock) {
 	DeferralState previousDeferralState;
 
 	previousDeferralState = _deferralState;
@@ -2230,7 +2210,7 @@ void DarlingServer::Thread::notifyDead() {
 };
 
 bool DarlingServer::Thread::isDead() const {
-	std::shared_lock lock(_rwlock);
+	std::unique_lock lock(_rwlock);
 	return _dead;
 };
 

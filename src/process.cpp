@@ -2378,7 +2378,7 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(vo
 	// Thread object is not evidence that a client can still receive an S2C call.
 	auto eligible = [](const std::shared_ptr<Thread>& thread) {
 		if (!thread) return false;
-		std::shared_lock lock(thread->_rwlock);
+		std::unique_lock lock(thread->_rwlock);
 		return !thread->_dead && !thread->_terminating &&
 			(!thread->_activeCall || thread->_activeCall->number() != Call::Number::Checkout) &&
 			(!thread->_pendingCall || thread->_pendingCall->number() != Call::Number::Checkout);
