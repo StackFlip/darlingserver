@@ -32,6 +32,8 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#include <cstdio>
 
 #define DEFAULT_LOG_CUTOFF DarlingServer::Log::Type::Error
 
@@ -268,7 +270,7 @@ void DarlingServer::Log::Stream::_flushEnabled() {
 	}
 };
 
-std::string DarlingServer::Log::_typeToString(Type type) {
+const char* DarlingServer::Log::_typeToString(Type type) {
 	switch (type) {
 		case Type::Debug:
 			return "Debug";
@@ -300,13 +302,29 @@ void DarlingServer::Log::_log(Type type, std::string message) const {
 	double secs = (double)time.tv_sec + ((double)time.tv_nsec / 1.0e9);
 	auto currentProcess = Process::currentProcess();
 	auto currentThread = Thread::currentThread();
-	std::string pid = currentProcess ? (std::string("[P:") + std::to_string(currentProcess->id()) + "(" + std::to_string(currentProcess->nsid()) + ")]") : "";
-	std::string tid = currentThread ? (std::string("[T:") + std::to_string(currentThread->id()) + "(" + std::to_string(currentThread->nsid()) + ")]") : "";
-	std::string messageToLog = "[" + std::to_string(secs) + "](" + _category + ", " + _typeToString(type) + ")" + pid + tid + " " + message + "\n";
-
-	write(logFile, messageToLog.c_str(), messageToLog.size());
-
-	if (logToStderr) {
-		write(STDERR_FILENO, messageToLog.c_str(), messageToLog.size());
+	char timestamp[64], context[160];
+	const int stampSize = std::snprintf(timestamp, sizeof(timestamp), "[%.6f](", secs);
+	int length = std::snprintf(context, sizeof(context), ", %s)", _typeToString(type));
+	if (currentProcess) {
+		length += std::snprintf(context + length, sizeof(context) - length, "[P:%lld(%lld)]",
+			(long long)currentProcess->id(), (long long)currentProcess->nsid());
 	}
+	if (currentThread) {
+		length += std::snprintf(context + length, sizeof(context) - length, "[T:%lld(%lld)]",
+			(long long)currentThread->id(), (long long)currentThread->nsid());
+	}
+	context[length++] = ' ';
+	char newline = '\n';
+	iovec line[] = {
+		{timestamp, static_cast<size_t>(stampSize)},
+		{const_cast<char*>(_category.data()), _category.size()},
+		{context, static_cast<size_t>(length)},
+		{message.data(), message.size()},
+		{&newline, 1},
+	};
+	auto append = [&](int fd) {
+		while (::writev(fd, line, 5) < 0 && errno == EINTR) {}
+	};
+	append(logFile);
+	if (logToStderr) append(STDERR_FILENO);
 };

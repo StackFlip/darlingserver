@@ -1,8 +1,9 @@
-// Log levels in src/logging.cpp (compiled unchanged against tests/host/logging-stubs): Log::enabled
+// Log levels in src/logging.cpp (compiled unchanged against tests/host/logging-stubs): Log::isEnabled
 // reports the DSERVER_LOG_LEVEL cutoff, and a stream for a dropped level does not format anything,
 // so a Loggable written to it is never asked to describe itself and nothing reaches the log file.
 // Implicit flushing is best effort; explicit flush exceptions and active exceptions still propagate.
 #include <darlingserver/logging.hpp>
+#include <darlingserver/warning-rate.hpp>
 #include <darlingserver/server.hpp>
 #include <cerrno>
 #include <cstdio>
@@ -122,11 +123,25 @@ int main(int, char** argv) {
 	setenv("DSERVER_LOG_LEVEL", "info", 1);
 
 	Log log("test");
+	XsimWarningRate rate;
+	auto process = std::make_shared<int>(1);
+	unsigned reads = 0;
+	for (unsigned i = 0; i < 10001; ++i) {
+		if (log.isEnabled(Log::Type::Warning) && XsimWarningRate::emit(rate.count(process, 0))) ++reads;
+	}
+	CHECK(reads == 6, "warning diagnostics run five times and then once per ten thousand");
+	CHECK(rate.count(process, 1) == 1 && rate.count(std::make_shared<int>(1), 0) == 1,
+		"warning counters isolate message and process lifetimes");
+	std::string longText(8192, 'x');
+	Log longCategory(std::string(512, 'c'));
+	longCategory.warning() << longText << longCategory.endLog;
+	CHECK(logContents().find(std::string(512, 'c') + ", Warning) " + longText + "\n") != std::string::npos,
+		"long category and message survive vectored writes");
 
-	CHECK(!log.enabled(Log::Type::Debug), "debug messages are disabled at level info");
-	CHECK(log.enabled(Log::Type::Info), "info messages are enabled at level info");
-	CHECK(log.enabled(Log::Type::Warning), "warning messages are enabled at level info");
-	CHECK(log.enabled(Log::Type::Error), "error messages are enabled at level info");
+	CHECK(!log.isEnabled(Log::Type::Debug), "debug messages are disabled at level info");
+	CHECK(log.isEnabled(Log::Type::Info), "info messages are enabled at level info");
+	CHECK(log.isEnabled(Log::Type::Warning), "warning messages are enabled at level info");
+	CHECK(log.isEnabled(Log::Type::Error), "error messages are enabled at level info");
 
 	CountingLoggable dropped("dropped-loggable");
 	CountingValue droppedValue;

@@ -45,7 +45,7 @@ namespace DarlingServer {
 		static std::atomic<int> _cachedMinLevel;
 
 		void _log(Type type, std::string message) const;
-		static std::string _typeToString(Type type);
+		static const char* _typeToString(Type type);
 		static Type _minLevel();
 
 	public:
@@ -107,9 +107,10 @@ namespace DarlingServer {
 		};
 
 	public:
-		~Stream() {
+		~Stream() noexcept {
 			if (__builtin_expect(_enabled, 0)) {
-				_flushEnabled();
+				// Implicit diagnostics must not terminate an unwinding caller.
+				try { _flushEnabled(); } catch (...) {}
 			}
 		};
 

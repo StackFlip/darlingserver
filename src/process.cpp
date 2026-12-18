@@ -696,8 +696,8 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
 int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, int32_t pid,
         uint32_t operation, uint64_t output, uint64_t usersize, uint64_t audit, bool withAudit) {
     auto perform = [&]() -> int {
-    if (processLog.isEnabled(Log::Type::Info)) {
-        processLog.info() << "XSIM_CSOPS_REQUEST caller=" << (caller ? caller->id() : -1)
+    if (processLog.isEnabled(Log::Type::Debug)) {
+        processLog.debug() << "XSIM_CSOPS_REQUEST caller=" << (caller ? caller->id() : -1)
             << " target=" << pid << " op=" << operation << " output=" << output << " usersize=" << usersize
             << " audit=" << audit << " with_audit=" << withAudit << processLog.endLog;
     }
@@ -876,8 +876,8 @@ int DarlingServer::Process::codeSigningStatus(std::shared_ptr<Process> caller, i
         if (caller->_execTransaction) caller->_resolveExecLocked();
         callerIdentity = caller->_startupIdentityLocked();
         int currentError = caller->_startupBinding.validateCurrent(callerIdentity, startupLoader);
-        if (processLog.isEnabled(Log::Type::Info)) {
-            processLog.info() << "XSIM_CSOPS_CALLER pid=" << caller->id() << " bound=" << caller->_startupBinding.bound()
+        if (processLog.isEnabled(Log::Type::Debug)) {
+            processLog.debug() << "XSIM_CSOPS_CALLER pid=" << caller->id() << " bound=" << caller->_startupBinding.bound()
                 << " current_error=" << currentError << " bind_stage=" << caller->_startupBinding.stage() << processLog.endLog;
         }
         if (caller->_replacementInProgress || caller->_execTransaction || caller->_pendingReplacement || currentError) {

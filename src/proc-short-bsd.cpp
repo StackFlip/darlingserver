@@ -399,24 +399,13 @@ static int short_bsd_info(void* context,int32_t pid,uint64_t address,int32_t siz
     if(!found)return -3;
     auto process=*found;
     if(process->isDead())return -3;
-    // Only native procfs work leaves the microthread. Credential lookup
-    // below requires the caller's XNU identity and can itself suspend.
-    struct Snapshot {
-        ScopedFd file{-1};
-        linux_stat stat{};
-        bool valid = false;
-    };
-    auto snapshot = std::make_shared<Snapshot>();
-    DarlingServer::Thread::runBlocking([snapshot, target = process->id()] {
-        char path[64];
-        std::snprintf(path,sizeof(path),"/proc/%ld/stat",static_cast<long>(target));
-        snapshot->file.fd = ::open(path,O_RDONLY|O_CLOEXEC);
-        snapshot->valid = snapshot->file.fd >= 0 && read_stat_once_fd(snapshot->file.fd,snapshot->stat);
-    });
-    const auto& first = snapshot->stat;
-    const auto& stat_guard = snapshot->file;
-    linux_stat last{};
-    if(!snapshot->valid||first.pid!=static_cast<uint32_t>(process->id()))return -3;
+    // Keep the descriptor open for the second identity check below.
+    char path[64];
+    std::snprintf(path,sizeof(path),"/proc/%ld/stat",static_cast<long>(process->id()));
+    ScopedFd stat_guard{::open(path,O_RDONLY|O_CLOEXEC)};
+    linux_stat first{},last{};
+    if(stat_guard.fd<0||!read_stat_once_fd(stat_guard.fd,first)||
+       first.pid!=static_cast<uint32_t>(process->id()))return -3;
     constexpr size_t kNsCap=32;
     uint32_t ids[kNsCap],groups[kNsCap];
     size_t ids_len=0,groups_len=0;

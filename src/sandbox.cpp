@@ -278,7 +278,11 @@ void DarlingServer::Call::Sandbox::processCall() {
        <<" generation="<<owner.generation<<" predicted="<<result<<" publish="<<publish
        <<" reason="<<refusal.reason<<(issue?" issuer_count=":" owner_count=")<<refusal.count
        <<" total_count="<<refusal.total<<" occurrences="<<count<<tokenLog.endLog;
-   } else if(result!=0 || authorityBit==0) logToken(tokenLog.warning());
+   } else if(result!=0 || authorityBit==0) {
+    static XsimWarningRate tokenRate;
+    if(tokenLog.isEnabled(Log::Type::Warning) && XsimWarningRate::emit(tokenRate.count(process,_body.request-5)))
+     logToken(tokenLog.warning());
+   }
    else logToken(tokenLog.debug());
    send(publish?result:-78,0);return;
   }
@@ -406,18 +410,21 @@ void DarlingServer::Call::Sandbox::processCall() {
   }
   if((code==-45 || code==-78) && policy=="Sandbox" && _body.request==2) {
    static DarlingServer::Log checkLog("sandbox-check");
-   if(checkedOp.empty() && header.operation>=0x10000ULL) {
-    std::string tmp;if(!string(header.operation,tmp,64,true))checkedOp=tmp;
+   static XsimWarningRate checkRate;
+   if(checkLog.isEnabled(Log::Type::Warning) && XsimWarningRate::emit(checkRate.count(process,code==-45))) {
+    if(checkedOp.empty() && header.operation>=0x10000ULL) {
+     std::string tmp;if(!string(header.operation,tmp,64,true))checkedOp=tmp;
+    }
+    if(checkedArg.empty() && header.argument>=0x10000ULL) {
+     std::string tmp;if(!string(header.argument,tmp,256,true))checkedArg=tmp;
+    }
+    checkLog.warning()<<"XSIM_SANDBOX_CHECK_FAIL pid="<<process->nsid()
+     <<" code="<<code<<" subject="<<header.pid
+     <<" audit="<<(auditSubject?1:0)<<" op="<<checkedOp
+     <<" filter="<<header.filter<<" flags=0x"<<std::hex<<uint32_t(header.flags)
+     <<" control=0x"<<control<<std::dec
+     <<" arg="<<checkedArg<<checkLog.endLog;
    }
-   if(checkedArg.empty() && header.argument>=0x10000ULL) {
-    std::string tmp;if(!string(header.argument,tmp,256,true))checkedArg=tmp;
-   }
-   checkLog.warning()<<"XSIM_SANDBOX_CHECK_FAIL pid="<<process->nsid()
-    <<" code="<<code<<" subject="<<header.pid
-    <<" audit="<<(auditSubject?1:0)<<" op="<<checkedOp
-    <<" filter="<<header.filter<<" flags=0x"<<std::hex<<uint32_t(header.flags)
-    <<" control=0x"<<control<<std::dec
-    <<" arg="<<checkedArg<<checkLog.endLog;
   }
  } else if(_body.operation==1) {
   std::unique_lock lock(process->_rwlock);

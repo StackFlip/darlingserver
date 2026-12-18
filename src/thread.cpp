@@ -374,7 +374,7 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 	// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
 	_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
 
-	threadLog.info() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << (process ? process->id() : -1) << " and NSID " << (process ? process->nsid() : -1);
+	threadLog.debug() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << (process ? process->id() : -1) << " and NSID " << (process ? process->nsid() : -1);
 };
 
 DarlingServer::Thread::Thread(KernelThreadConstructorTag tag):
@@ -400,7 +400,7 @@ void DarlingServer::Thread::registerWithProcess() {
 };
 
 DarlingServer::Thread::~Thread() noexcept(false) {
-	threadLog.info() << *this << ": thread being destroyed" << threadLog.endLog;
+	threadLog.debug() << *this << ": thread being destroyed" << threadLog.endLog;
 
 	if (_stack.isValid()) {
 		stackPool.free(_stack);
@@ -2183,7 +2183,7 @@ void DarlingServer::Thread::notifyDead() {
 			return;
 		}
 
-		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
+		threadLog.debug() << *this << ": thread dying" << threadLog.endLog;
 		_dead = true;
 
 		if (!_activeCall) {
