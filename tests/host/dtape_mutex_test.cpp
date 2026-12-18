@@ -24,6 +24,7 @@ struct dtape_mutex_t {
 };
 struct dtape_thread_t {
 	void* context = this;
+	std::mutex wake_mu;
 	std::condition_variable wake;
 	bool ready = false;
 };
@@ -35,13 +36,17 @@ static thread_t current_thread() { return identity; }
 struct Hooks {
 	void thread_suspend(void* ctx, void*, void*, std::mutex* queue) {
 		auto* self = static_cast<thread_t>(ctx);
-		std::unique_lock lock(*queue, std::adopt_lock);
-		self->wake.wait(lock, [&] { return self->ready; });
+		std::unique_lock wait_lock(self->wake_mu);
+		queue->unlock();
+		self->wake.wait(wait_lock, [&] { return self->ready; });
 		self->ready = false;
 	}
 	void thread_resume(void* ctx) {
 		auto* waiter = static_cast<thread_t>(ctx);
-		waiter->ready = true;
+		{
+			std::lock_guard lock(waiter->wake_mu);
+			waiter->ready = true;
+		}
 		waiter->wake.notify_one();
 	}
 };

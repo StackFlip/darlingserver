@@ -624,6 +624,7 @@ void dtape_thread_abort_wait(dtape_thread_t* thread) {
 
 _Thread_local dtape_thread_t* dtape_tls_current_thread;
 
+__attribute__((noinline))
 thread_t current_thread(void) {
 	dtape_thread_t* thread = dtape_tls_current_thread;
 	return thread ? &thread->xnu_thread : NULL;

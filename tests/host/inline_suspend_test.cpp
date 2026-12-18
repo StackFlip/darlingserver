@@ -101,7 +101,7 @@ static void contend(Call::Number kind, bool continuation) {
 	check(!mutex.dtape_queue_lock.held && !TAILQ_EMPTY(&mutex.dtape_queue_head), "park publishes waiter");
 	hooks.waiting = thread.get();
 	hooks.woken = false;
-	mutex.dtape_owner = reinterpret_cast<uintptr_t>(current_thread());
+	mutex.dtape_owner = reinterpret_cast<uintptr_t>(current_thread()) | (mutex.dtape_owner & 4);
 	dtape_mutex_unlock(&mutex);
 	check(hooks.woken && TAILQ_EMPTY(&mutex.dtape_queue_head), "unlock dequeues waiter");
 	thread->doWork();
