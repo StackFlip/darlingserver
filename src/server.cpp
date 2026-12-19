@@ -779,6 +779,10 @@ void DarlingServer::Server::start() {
 	const bool profiling = Call::callStatsEnabled();
 	std::vector<std::shared_ptr<Call>> profiled;
 	FD profileFD;
+	struct ProfileEventGuard {
+		std::atomic<int>& fd;
+		~ProfileEventGuard() { fd.store(-1, std::memory_order_release); }
+	} profileEventGuard{profileEventFD};
 	if (profiling) {
 		profiled.reserve(receiveBudget);
 		profileFD = FD(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
@@ -788,7 +792,7 @@ void DarlingServer::Server::start() {
 		if (!profileFD || epoll_ctl(_epollFD, EPOLL_CTL_ADD, profileFD.fd(), &event) < 0) {
 			throw std::system_error(errno, std::generic_category(), "Failed to monitor profile requests");
 		}
-		profileEventFD.store(profileFD.fd(), std::memory_order_relaxed);
+		profileEventFD.store(profileFD.fd(), std::memory_order_release);
 	}
 	ProcessRegistrations registrations;
 	epoll_event registrationEvent{};
@@ -811,13 +815,17 @@ void DarlingServer::Server::start() {
 				if (!process->registrationAlive()) {
 					throw std::runtime_error("Process exited during registration");
 				}
-				monitorProcess(process);
 				if (!processRegistry().registerEntry(process)) {
 					throw std::runtime_error("Conflicting process registration");
 				}
+				monitorProcess(process);
 				first = true;
 			} catch (const std::exception& e) {
 				serverLog.error() << "Registration failed for PID " << ready->first.pid() << ": " << e.what() << serverLog.endLog;
+				if (process) process->notifyDead();
+				ready.reset();
+			} catch (...) {
+				serverLog.error() << "Registration failed for PID " << ready->first.pid() << ": unknown exception" << serverLog.endLog;
 				if (process) process->notifyDead();
 				ready.reset();
 			}

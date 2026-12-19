@@ -103,18 +103,20 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	if (parentProcess) {
 		parentLock = std::shared_lock(parentProcess->_rwlock);
 		if (parentProcess->_dead || !parentProcess->_dtapeTask) {
-			throw std::system_error(ESRCH, std::generic_category(), "Parent task exited during registration");
-		}
+			parentLock.unlock();
+			parentProcess.reset();
+			_parentProcess.reset();
+		} else {
+			// A client-supplied parent hint cannot select another task's
+			// credentials. Use only the kernel-identified parent on fork.
+			if (forkChild && (!forkParentNSID || parentProcess->nsid() == forkParentNSID)) {
+				_architecture = parentProcess->_architecture;
+			}
 
-		// A client-supplied parent hint cannot select another task's
-		// credentials. Use only the kernel-identified parent on fork.
-		if (forkChild && (!forkParentNSID || parentProcess->nsid() == forkParentNSID)) {
-			_architecture = parentProcess->_architecture;
+			// inherit vchroot from parent process
+			_vchrootDescriptor = parentProcess->_vchrootDescriptor;
+			_cachedVchrootPath = parentProcess->_cachedVchrootPath;
 		}
-
-		// inherit vchroot from parent process
-		_vchrootDescriptor = parentProcess->_vchrootDescriptor;
-		_cachedVchrootPath = parentProcess->_cachedVchrootPath;
 	}
 
 	struct xsim_credentials initialCredentials{};
