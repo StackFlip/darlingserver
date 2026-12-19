@@ -3,6 +3,8 @@
 // Descriptor ownership uses the production FD class.
 #pragma once
 #include <darlingserver/utility.hpp>
+#include <darlingserver/registration.hpp>
+#include <poll.h>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -150,11 +152,13 @@ namespace DarlingServer {
 		bool _forkChild;
 		pid_t _forkParentNSID;
 		FD lifetime;
+		inline static std::function<void()> beforeCreate;
 		inline static bool failConstruction = false;
 		inline static bool constructionFailureObserved = false;
 		using NSID = pid_t;
 		Process(pid_t id, pid_t nsid, Architecture, FD pipe, bool forkChild = false, pid_t forkParentNSID = 0):
 			_id(id), _nsid(nsid), _forkChild(forkChild), _forkParentNSID(forkParentNSID), lifetime(std::move(pipe)) {
+			if (beforeCreate) beforeCreate();
 			if (failConstruction) {
 				constructionFailureObserved = true;
 				throw std::system_error(ESRCH, std::generic_category());
@@ -292,7 +296,21 @@ namespace DarlingServer {
 		void markArmingRefused() { armingRefused = true; }
 		void sendBasicReply(int code) { basicReply = code; }
 		struct MachMsgOverwrite;
-		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
+		static std::shared_ptr<Call> callFromMessage(Message&&, ProcessRegistrations&, bool replay = false);
+		static std::shared_ptr<Call> callFromMessage(Message&& message) {
+			ProcessRegistrations pending;
+			auto result = callFromMessage(std::move(message), pending);
+			if (!pending.empty()) {
+				pollfd event{pending.fd(), POLLIN, 0};
+				if (poll(&event, 1, 3000) != 1) throw std::runtime_error("registration timeout");
+				auto job = pending.complete();
+				if (job->error) std::rethrow_exception(job->error);
+				Server::sharedInstance().monitorProcess(job->process);
+				procs.m[job->process->nsid()] = job->process;
+				return callFromMessage(std::move(job->first), pending, true);
+			}
+			return result;
+		}
 	};
 	struct Call::MachMsgOverwrite : Call {
 		InlineMachMsgState st{};

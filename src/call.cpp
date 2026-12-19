@@ -2230,7 +2230,31 @@ static pid_t checkinParent(const Body&, long) {
 	return 0;
 }
 
-std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
+static std::shared_ptr<DarlingServer::Process> createProcess(DarlingServer::Message& requestMessage) {
+	using namespace DarlingServer;
+	auto header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+	// An earlier queued sender may have claimed the namespace ID.
+	if (processRegistry().lookupEntryByNSID(header->pid)) {
+		throw std::runtime_error("Process ID already registered");
+	}
+	FD lifetimePipe;
+	bool forkChild = false;
+	pid_t parent = 0;
+
+	if (header->number == dserver_callnum_checkin) {
+		auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
+		if (checkinCall->body.lifetime_listener_pipe != -1) {
+			lifetimePipe = FD(requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe));
+			checkinCall->body.lifetime_listener_pipe = -1;
+		}
+		forkChild = checkinCall->body.is_fork;
+		if (forkChild) parent = checkinParent(checkinCall->body, 0);
+	}
+
+	return std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, parent);
+}
+
+std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage, ProcessRegistrations& registrations, bool replay) {
 	if (requestMessage.data().size() < sizeof(dserver_rpc_callhdr_t)) {
 		throw std::invalid_argument("Message buffer was too small for call header");
 	}
@@ -2244,7 +2268,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if (header->number == dserver_callnum_checkin && requestMessage.data().size() < sizeof(dserver_rpc_call_checkin_t)) {
 		throw std::invalid_argument("Truncated check-in");
 	}
-	recordCallStat(header->number);
+	if (!replay) recordCallStat(header->number);
 	if (header->number == XSIM_DSERVER_CALLNUM_MACH_PORT_DEALLOCATE_BATCH)
 		return handleMachPortDeallocateBatch(std::move(requestMessage));
 	if (header->number == XSIM_DSERVER_CALLNUM_ADDFILESIGS) {
@@ -2295,38 +2319,12 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0 && header->number != dserver_callnum_main_image_commit && header->number != dserver_callnum_csops_status && header->number != dserver_callnum_filesystem_identity) {
 		// now let's lookup (and possibly create) the process and thread making this call
-		process = processRegistry().registerIfAbsent(header->pid, [&]() {
-			std::shared_ptr<Process> tmp = nullptr;
-
-			FD lifetimePipe;
-			bool forkChild = false;
-			pid_t parent = 0;
-
-			if (header->number == dserver_callnum_checkin) {
-				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
-				if (checkinCall->body.lifetime_listener_pipe != -1) {
-					lifetimePipe = FD(requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe));
-					checkinCall->body.lifetime_listener_pipe = -1;
-				}
-				forkChild = checkinCall->body.is_fork;
-				if (forkChild) parent = checkinParent(checkinCall->body, 0);
-			}
-
-			try {
-				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, parent);
-			} catch (std::system_error e) {
-				return tmp;
-			}
-
-			Server::sharedInstance().monitorProcess(tmp);
-			return tmp;
-		});
-
+		process = processRegistry().lookupEntryByNSID(header->pid).value_or(nullptr);
 		if (!process) {
-			callLog.error() << "Received call from non-existent process?" << callLog.endLog;
-
-			// ignore this call
-			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
+			if (replay || processRegistry().lookupEntryByID(requestMessage.pid())) {
+				throw std::runtime_error("Mismatched process registration");
+			}
+			registrations.begin(std::move(requestMessage), createProcess);
 			return nullptr;
 		}
 

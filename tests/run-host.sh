@@ -133,6 +133,12 @@ case $test in
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
 		;;
+	registration)
+		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
+		echo '#define LIBEXEC_PATH "/usr/local/libexec/darling"' > "$work/darling-config.h"
+		$cxx $flags -I"$work" -pthread -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" \
+			-o "$work/t" "$here/host/registration_test.cpp" "$root/src/utility.cpp"
+		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
 		batch_flags=

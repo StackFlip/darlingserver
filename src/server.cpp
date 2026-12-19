@@ -762,16 +762,57 @@ void DarlingServer::Server::start() {
 	std::vector<WorkItem> workBatch;
 	workBatch.reserve(receiveBudget);
 
-	while (true) {
-		if (_canRead) {
-			_canRead = _inbox.receiveMany(_listenerSocket, receiveBudget);
+	ProcessRegistrations registrations;
+	epoll_event registrationEvent{};
+	registrationEvent.data.ptr = &registrations;
+	registrationEvent.events = EPOLLIN;
+	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, registrations.fd(), &registrationEvent) < 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to monitor process registrations");
+	}
+	std::unique_ptr<ProcessRegistrations::Job> ready;
+	bool registrationReady = false;
 
-			_inbox.drainTo(inboxBatch);
+	while (true) {
+		bool first = false;
+		if (!ready && registrationReady) {
+			registrationReady = false;
+			ready = registrations.complete();
+			auto& process = ready->process;
+			try {
+				if (ready->error) std::rethrow_exception(ready->error);
+				if (!process->registrationAlive()) {
+					throw std::runtime_error("Process exited during registration");
+				}
+				monitorProcess(process);
+				if (!processRegistry().registerEntry(process)) {
+					throw std::runtime_error("Conflicting process registration");
+				}
+				first = true;
+			} catch (const std::exception& e) {
+				serverLog.error() << "Registration failed for PID " << ready->first.pid() << ": " << e.what() << serverLog.endLog;
+				if (process) process->notifyDead();
+				ready.reset();
+			}
+			registrations.published();
+		}
+		if (ready || _canRead) {
+			if (ready) {
+				if (first) inboxBatch.push_back(std::move(ready->first));
+				while (inboxBatch.size() < receiveBudget && !ready->waiting.empty()) {
+					inboxBatch.push_back(std::move(ready->waiting.front()));
+					ready->waiting.pop_front();
+				}
+			} else {
+				_canRead = _inbox.receiveMany(_listenerSocket, receiveBudget);
+				_inbox.drainTo(inboxBatch);
+			}
 			for (auto& msg : inboxBatch) {
 				auto senderPid = msg.pid();
 				std::shared_ptr<DarlingServer::Call> call;
 				try {
-					call = DarlingServer::Call::callFromMessage(std::move(msg));
+					if (!ready && registrations.hold(msg)) continue;
+					if (ready && ready->process->_dead) break;
+					call = Call::callFromMessage(std::move(msg), registrations, first && &msg == inboxBatch.data());
 				} catch (const std::exception& e) {
 					static uint64_t dropped = 0;
 					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
@@ -783,6 +824,7 @@ void DarlingServer::Server::start() {
 			}
 			_inbox.recycleMessages(inboxBatch);
 			_workQueue.pushMany(workBatch);
+			if (ready && (ready->waiting.empty() || ready->process->_dead)) ready.reset();
 		}
 
 		if (_wakeupFired) {
@@ -825,7 +867,7 @@ void DarlingServer::Server::start() {
 		struct epoll_event events[64];
 		// An exhausted receive budget retains the EPOLLET edge. Poll timers
 		// and monitors between batches, but only sleep after draining to EAGAIN.
-		int ret = epoll_wait(_epollFD, events, 64, _canRead ? 0 : -1);
+		int ret = epoll_wait(_epollFD, events, 64, (_canRead || ready || registrationReady) ? 0 : -1);
 
 		if (ret < 0) {
 			if (errno == EINTR) {
@@ -846,6 +888,8 @@ void DarlingServer::Server::start() {
 				if (event->events & EPOLLOUT) {
 					_canWrite = true;
 				}
+			} else if (event->data.ptr == &registrations) {
+				registrationReady = true;
 			} else if (event->data.ptr == &_wakeupFD) {
 				_wakeupFired = true;
 			} else if (event->data.ptr == &_timerFD) {

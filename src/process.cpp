@@ -97,8 +97,14 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 		}
 	}
 
+	// Parent death and exec can now run concurrently with construction.
+	// Keep the authenticated parent's task stable through inheritance.
+	std::shared_lock<std::shared_mutex> parentLock;
 	if (parentProcess) {
-		std::shared_lock parentLock(parentProcess->_rwlock);
+		parentLock = std::shared_lock(parentProcess->_rwlock);
+		if (parentProcess->_dead || !parentProcess->_dtapeTask) {
+			throw std::system_error(ESRCH, std::generic_category(), "Parent task exited during registration");
+		}
 
 		// A client-supplied parent hint cannot select another task's
 		// credentials. Use only the kernel-identified parent on fork.
@@ -118,12 +124,21 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 
 	// NOTE: see thread.cpp for why it's okay to use `this` here
 	_dtapeTask = dtape_task_create(parentProcess ? parentProcess->_dtapeTask : nullptr, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
+	if (parentLock.owns_lock()) parentLock.unlock();
 	if (!parentProcess) dtape_task_initialize_credentials(_dtapeTask, &initialCredentials);
 	_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
 	_initializeSandboxRoot();
 
 	processLog.info() << "New process created with ID " << _pid << " and NSID " << _nspid;
 };
+
+bool DarlingServer::Process::registrationAlive() const {
+	// The lifetime pipe can close independently of the real process lifetime.
+	pollfd lifetime{_pidfd->fd(), POLLIN, 0};
+	int events;
+	do { events = poll(&lifetime, 1, 0); } while (events < 0 && errno == EINTR);
+	return events == 0 && !_execWitness.checkLifetime();
+}
 
 DarlingServer::Process::Process(KernelProcessConstructorTag tag):
 	_pid(-1),

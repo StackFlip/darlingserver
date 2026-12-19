@@ -140,6 +140,7 @@ namespace DarlingServer {
 		pid_t _nspid;
 		EternalID _eid;
 		std::shared_ptr<FD> _pidfd;
+		bool registrationAlive() const;
 		mutable std::mutex _procFdLock;
 		mutable std::shared_ptr<FD> _mapsFd;
 		mutable std::shared_ptr<FD> _linuxPidFd;

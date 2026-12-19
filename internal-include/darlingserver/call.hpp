@@ -24,6 +24,7 @@
 #include <darlingserver/rpc.internal.h>
 
 #include <darlingserver/message.hpp>
+#include <darlingserver/registration.hpp>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/logging.hpp>
 #include <darlingserver/saved_reply_ring.hpp>
@@ -87,7 +88,7 @@ namespace DarlingServer {
 		Call(std::shared_ptr<Thread> thread, Address replyAddress, dserver_rpc_callhdr_t* callHeader);
 		virtual ~Call();
 
-		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
+		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage, ProcessRegistrations& registrations, bool replay = false);
 		static bool callStatsEnabled();
 		static void recordCallExecStats(uint32_t callnum, uint64_t execNs, bool isInline, bool isKernel, bool isResume, int32_t linuxPid, int32_t darwinPid);
 		static void recordInlineMachEligible();
