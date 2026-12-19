@@ -1,6 +1,10 @@
 #!/bin/bash
 # Usage: tests/run-host.sh <test> [source-root]
 #
+#   listener_batch runs the receive, publication and epoll timeout sections with real descriptors.
+#   registration checks delayed construction, sender ordering, conflicting IDs and retry.
+#   mach_profile checks observation-only classification of Mach message shapes.
+#   message_profile checks RPC timestamps and direct and queued send completion.
 # Builds tests/host/<test>_test.cpp and runs it. No darlingserver build is needed.
 #   inline_mig checks Mach and semaphore continuation re-parking.
 #   inline_suspend exercises real contended mutex waits on calls and continuations.
@@ -101,6 +105,12 @@ case $test in
 		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \
 			-I"$root/include" -I"$root/duct-tape/internal-include" -DBATCH_INC="\"$work/batch.inc\"" \
 			-o "$work/t" "$here/host/sq_state_test.c"
+		;;
+	listener_batch)
+		sed -n '/constexpr size_t receiveBudget =/,/if (_wakeupFired)/p' "$root/src/server.cpp" | sed '$d' > "$work/listener.inc"
+		grep "int ret = epoll_wait(_epollFD" "$root/src/server.cpp" > "$work/wait.inc"
+		$cxx $flags -I"$work" -pthread -o "$work/t" "$here/host/listener_batch_test.cpp" \
+			"$root/src/message.cpp" "$root/src/utility.cpp" "$here/host/log_stub.cpp"
 		;;
 	message_*)
 		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/message.cpp" "$here/host/log_stub.cpp"
