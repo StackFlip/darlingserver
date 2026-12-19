@@ -30,6 +30,7 @@
 #include <darlingserver/frame-trace.hpp>
 #include <filesystem-identity.hpp>
 #include <darlingserver/duct-tape.h>
+#include <darlingserver/mach-profile.h>
 #include <darlingserver/config.hpp>
 #include <sys/fcntl.h>
 #include <sys/syscall.h>
@@ -187,6 +188,7 @@ struct xsim_call_stats_t {
 	std::atomic<uint64_t> last_dump_ns{0};
 	PidStatSlot pid_slots[XSIM_CALL_STAT_PID_SLOTS]{};
 	MigStatSlot mig_slots[XSIM_CALL_STAT_MIG_SLOTS]{};
+	std::atomic<uint64_t> mach[DTAPE_MACH_BUCKETS]{};
 	std::atomic<uint64_t> phase_counts[6]{};
 	std::atomic<uint64_t> phase_ns[6]{};
 	std::unordered_map<int32_t, std::string> comm_cache;
@@ -509,7 +511,29 @@ void dumpCallStats() {
 		}
 		out << "\n";
 	}
-	out << "  }\n}\n";
+	static constexpr const char* stages[] = {
+		"receive_decode", "decode_publish", "publish_worker_start", "worker_start_handler_done", "handler_done_reply_send"
+	};
+	out << "  },\n  \"rpc_stages\": {";
+	for (size_t i = 0; i < std::size(stages); ++i) {
+		const auto& stage = DarlingServer::RpcProfile::stages[i];
+		out << (i ? ", " : "") << "\"" << stages[i] << "\": {\"count\": "
+		    << stage.count.load(std::memory_order_relaxed) << ", \"total_ns\": "
+		    << stage.ns.load(std::memory_order_relaxed) << "}";
+	}
+	static constexpr const char* buckets[] = {
+		"total", "empty_receive_timeout_zero", "simple_copy_send", "immediate_receive", "combined", "complex", "kernel"
+	};
+	static_assert(std::size(buckets) == DTAPE_MACH_BUCKETS);
+	out << "},\n  \"mach_msg_overwrite\": {";
+	uint64_t classified = 0;
+	for (size_t i = 1; i < std::size(buckets); ++i) {
+		auto count = stats.mach[i].load(std::memory_order_relaxed);
+		classified += count;
+		out << "\"" << buckets[i] << "\": " << count << ", ";
+	}
+	const auto traps = stats.mach[DTAPE_MACH_TOTAL].load(std::memory_order_relaxed);
+	out << "\"total\": " << traps << ", \"other\": " << (traps > classified ? traps - classified : 0) << "}\n}\n";
 	out.close();
 	if (!out.good()) {
 		return;
@@ -2098,6 +2122,17 @@ auto& getMainImageCommitPool() {
 
 } // namespace
 
+extern "C" bool dserver_profile_mach_msg(void) {
+	if (!DarlingServer::Call::callStatsEnabled()) return false;
+	auto thread = DarlingServer::Thread::currentThread();
+	auto call = thread ? thread->activeCall() : nullptr;
+	return call && call->number() == DarlingServer::Call::Number::MachMsgOverwrite;
+}
+
+extern "C" void dserver_count_mach_msg(dtape_mach_bucket bucket) {
+	getCallStats().mach[bucket].fetch_add(1, std::memory_order_relaxed);
+}
+
 extern "C" int xsim_dserver_mig_stats_enabled(void) {
 	return getCallStats().enabled ? 1 : 0;
 }
@@ -2145,6 +2180,10 @@ extern "C" void xsim_dserver_record_mig_stat(int32_t msgh_id, uint64_t ns) {
 		}
 		idx = (idx + 1U) & mask;
 	}
+}
+
+void DarlingServer::Call::dumpStats() {
+	dumpCallStats();
 }
 
 bool DarlingServer::Call::callStatsEnabled() {
@@ -2683,6 +2722,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
     }
 	if (thread) {
 		try {
+			if (requestMessage.receivedAt) result->profile.decoded(requestMessage.receivedAt, RpcProfile::now());
 			thread->setPendingCall(result);
 		} catch (const std::runtime_error&) {
 			// No slot belongs to this request. Reply directly without

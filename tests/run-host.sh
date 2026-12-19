@@ -76,6 +76,11 @@ case ,${SANITIZE:-address,undefined}, in
 	*,address,*) fiber_asan=1 ;;
 esac
 case $test in
+	mach_profile)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/traps.c" dtape_profile_mach_begin dtape_profile_mach_send dtape_profile_mach_receive > "$work/mach-profile.inc"
+		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+			-I"$root/duct-tape/include" -I"$work" -o "$work/t" "$here/host/mach_profile_test.c"
+		;;
 	inline_ports)
 		"$here/host/extract-static.sh" "$root/duct-tape/src/task.c" try_current_space can_adjust_refs dtape_try_port_batch > "$work/ports.inc"
 		$cc -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=${SANITIZE:-address,undefined} \

@@ -25,6 +25,7 @@
 
 #include <darlingserver/message.hpp>
 #include <darlingserver/registration.hpp>
+#include <darlingserver/rpc-profile.hpp>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/logging.hpp>
 #include <darlingserver/saved_reply_ring.hpp>
@@ -89,7 +90,9 @@ namespace DarlingServer {
 		virtual ~Call();
 
 		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage, ProcessRegistrations& registrations, bool replay = false);
+		RpcProfile profile;
 		static bool callStatsEnabled();
+		static void dumpStats();
 		static void recordCallExecStats(uint32_t callnum, uint64_t execNs, bool isInline, bool isKernel, bool isResume, int32_t linuxPid, int32_t darwinPid);
 		static void recordInlineMachEligible();
 		static void recordInlineMachSendHit();

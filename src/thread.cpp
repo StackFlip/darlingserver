@@ -786,6 +786,7 @@ void DarlingServer::Thread::doWork() {
 
 		if (canProbe) {
 			_activeCall = std::move(_pendingCall);
+			if (_activeCall->profile.decode) _activeCall->profile.start(RpcProfile::now());
 			_rwlock.unlock();
 			inlineCallActive = true;
 			const bool completed = processCallSafely(this, _activeCall.get(), !runInline);
@@ -877,6 +878,7 @@ void DarlingServer::Thread::doWork() {
 			}
 			_suspended = false;
 			_activeCall = std::move(_pendingCall);
+			if (_activeCall->profile.decode) _activeCall->profile.start(RpcProfile::now());
 			_rwlock.unlock();
 
 startNewCall:
@@ -2025,6 +2027,7 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 
 	if (expectedCall) {
 		_deactivateCallLocked(expectedCall);
+		if (expectedCall->profile.worker) reply.profileReply(expectedCall->profile.finish(RpcProfile::now()));
 	}
 
 	if (_interruptedForSignal) {
@@ -2059,13 +2062,16 @@ void DarlingServer::Thread::pushCallReplyRaw(std::shared_ptr<Call> expectedCall,
 	}
 	std::unique_lock lock(_rwlock);
 
+	uint64_t done = 0;
 	if (expectedCall) {
 		_deactivateCallLocked(expectedCall);
+		if (expectedCall->profile.worker) done = expectedCall->profile.finish(RpcProfile::now());
 	}
 
 	if (_interruptedForSignal) {
 		Message reply(size, 0);
 		reply.setAddress(address);
+		reply.profileReply(done);
 		if (size > 0 && data != nullptr) {
 			std::memcpy(reply.data().data(), data, size);
 		}
@@ -2074,6 +2080,7 @@ void DarlingServer::Thread::pushCallReplyRaw(std::shared_ptr<Call> expectedCall,
 	} else if (_deferReplyForS2C) {
 		Message reply(size, 0);
 		reply.setAddress(address);
+		reply.profileReply(done);
 		if (size > 0 && data != nullptr) {
 			std::memcpy(reply.data().data(), data, size);
 		}
@@ -2088,7 +2095,7 @@ void DarlingServer::Thread::pushCallReplyRaw(std::shared_ptr<Call> expectedCall,
 			_recordReply("send", &reply);
 		}
 		lock.unlock();
-		Server::sharedInstance().sendRawReply(address, data, size);
+		Server::sharedInstance().sendRawReply(address, data, size, done);
 	}
 };
 

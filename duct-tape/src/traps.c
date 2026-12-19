@@ -1,6 +1,33 @@
 #include <darlingserver/duct-tape.h>
 
 #include <mach/mach_traps.h>
+#include <darlingserver/mach-profile.h>
+
+// Count only observations already made by the normal trap. A blocked
+// receive leaves by continuation and stays in the residual "other" bucket.
+bool dtape_profile_mach_begin(uint32_t option) {
+	if (!dserver_profile_mach_msg()) return false;
+	dserver_count_mach_msg(DTAPE_MACH_TOTAL);
+	const uint32_t direction = option & (MACH_SEND_MSG | MACH_RCV_MSG);
+	if (direction == (MACH_SEND_MSG | MACH_RCV_MSG)) {
+		dserver_count_mach_msg(DTAPE_MACH_COMBINED);
+		return false;
+	}
+	return direction != 0;
+}
+
+void dtape_profile_mach_send(uint32_t bits, bool kernel) {
+	if (bits & MACH_MSGH_BITS_COMPLEX) dserver_count_mach_msg(DTAPE_MACH_COMPLEX);
+	else if (kernel) dserver_count_mach_msg(DTAPE_MACH_KERNEL);
+	else if (bits == MACH_MSG_TYPE_COPY_SEND) dserver_count_mach_msg(DTAPE_MACH_COPY_SEND);
+}
+
+void dtape_profile_mach_receive(uint32_t option, uint32_t timeout, int result, bool complex_message) {
+	if (result == MACH_RCV_TIMED_OUT && (option & MACH_RCV_TIMEOUT) && timeout == 0)
+		dserver_count_mach_msg(DTAPE_MACH_EMPTY_POLL);
+	else if (result == MACH_MSG_SUCCESS)
+		dserver_count_mach_msg(complex_message ? DTAPE_MACH_COMPLEX : DTAPE_MACH_IMMEDIATE);
+}
 
 uint32_t dtape_task_self_trap(void) {
 	return task_self_trap(NULL);

@@ -724,6 +724,20 @@ DarlingServer::Server::~Server() {
 
 extern "C" int dtape_min_log_level;
 
+static std::atomic<int> profileEventFD{-1};
+static_assert(std::atomic<int>::is_always_lock_free);
+
+// SIGUSR1 can interrupt a stats writer. Only wake the listener here.
+void DarlingServer::Server::requestProfileDump() {
+	const int saved = errno;
+	const int fd = profileEventFD.load(std::memory_order_relaxed);
+	const uint64_t one = 1;
+	if (fd >= 0) {
+		while (write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+	}
+	errno = saved;
+}
+
 void DarlingServer::Server::start() {
 	Log::ensureInitialized();
 	{
@@ -762,6 +776,20 @@ void DarlingServer::Server::start() {
 	std::vector<WorkItem> workBatch;
 	workBatch.reserve(receiveBudget);
 
+	const bool profiling = Call::callStatsEnabled();
+	std::vector<std::shared_ptr<Call>> profiled;
+	FD profileFD;
+	if (profiling) {
+		profiled.reserve(receiveBudget);
+		profileFD = FD(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+		epoll_event event{};
+		event.data.ptr = &profileFD;
+		event.events = EPOLLIN;
+		if (!profileFD || epoll_ctl(_epollFD, EPOLL_CTL_ADD, profileFD.fd(), &event) < 0) {
+			throw std::system_error(errno, std::generic_category(), "Failed to monitor profile requests");
+		}
+		profileEventFD.store(profileFD.fd(), std::memory_order_relaxed);
+	}
 	ProcessRegistrations registrations;
 	epoll_event registrationEvent{};
 	registrationEvent.data.ptr = &registrations;
@@ -804,7 +832,9 @@ void DarlingServer::Server::start() {
 				}
 			} else {
 				_canRead = _inbox.receiveMany(_listenerSocket, receiveBudget);
+				const auto received = profiling ? RpcProfile::now() : 0;
 				_inbox.drainTo(inboxBatch);
+				if (profiling) for (auto& msg : inboxBatch) msg.receivedAt = received;
 			}
 			for (auto& msg : inboxBatch) {
 				auto senderPid = msg.pid();
@@ -820,9 +850,15 @@ void DarlingServer::Server::start() {
 				}
 				if (call) {
 					workBatch.push_back(call->thread());
+					if (profiling && call->profile.decode) profiled.push_back(call);
 				}
 			}
 			_inbox.recycleMessages(inboxBatch);
+			if (!profiled.empty()) {
+				const auto published = RpcProfile::now();
+				for (auto& call : profiled) call->profile.publish(published);
+				profiled.clear();
+			}
 			_workQueue.pushMany(workBatch);
 			if (ready && (ready->waiting.empty() || ready->process->_dead)) ready.reset();
 		}
@@ -888,6 +924,9 @@ void DarlingServer::Server::start() {
 				if (event->events & EPOLLOUT) {
 					_canWrite = true;
 				}
+			} else if (event->data.ptr == &profileFD) {
+				eventfd_t count;
+				if (eventfd_read(profileFD.fd(), &count) == 0) Call::dumpStats();
 			} else if (event->data.ptr == &registrations) {
 				registrationReady = true;
 			} else if (event->data.ptr == &_wakeupFD) {
@@ -1157,7 +1196,7 @@ void DarlingServer::Server::sendMessage(Message&& message) {
 	_outbox.push(std::move(message));
 };
 
-void DarlingServer::Server::sendRawReply(const Address& address, const void* data, size_t size) {
+void DarlingServer::Server::sendRawReply(const Address& address, const void* data, size_t size, uint64_t done) {
 	if (!_outbox.hasQueuedFast()) {
 		struct sockaddr_un addr = address.raw();
 		struct iovec iov = { const_cast<void*>(data), size };
@@ -1173,6 +1212,7 @@ void DarlingServer::Server::sendRawReply(const Address& address, const void* dat
 		for (;;) {
 			ssize_t ret = ::sendmsg(_listenerSocket, &hdr, MSG_DONTWAIT | MSG_NOSIGNAL);
 			if (ret >= 0) {
+				if (done) RpcProfile::sent(done);
 				return;
 			}
 			if (errno == EINTR) {
@@ -1190,6 +1230,7 @@ void DarlingServer::Server::sendRawReply(const Address& address, const void* dat
 
 	Message fallback(size, 0);
 	fallback.setAddress(address);
+	fallback.profileReply(done);
 	if (size > 0 && data != nullptr) {
 		std::memcpy(fallback.data().data(), data, size);
 	}

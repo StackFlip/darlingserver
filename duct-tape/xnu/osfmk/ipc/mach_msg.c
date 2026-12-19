@@ -112,6 +112,7 @@
 #include <security/mac_mach_internal.h>
 
 #include <sys/kdebug.h>
+#include <darlingserver/mach-profile.h>
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/thread.h>
 
@@ -564,6 +565,9 @@ mach_msg_overwrite_trap(
 
 	/* Only accept options allowed by the user */
 	option &= MACH_MSG_OPTION_USER;
+#ifdef __DARLING__
+	const bool profile = dtape_profile_mach_begin(option);
+#endif
 
 	if (option & MACH_SEND_MSG) {
 		ipc_space_t space = current_space();
@@ -579,6 +583,9 @@ mach_msg_overwrite_trap(
 		}
 
 #ifdef __DARLING__
+		// Copyin translates COPY_SEND into a port right. Observe the user
+		// disposition now and the resolved destination only after success.
+		const mach_msg_bits_t user_bits = profile ? kmsg->ikm_header->msgh_bits : 0;
 		mr = dtape_kmsg_copyin_auxiliary(kmsg, args->send_auxiliary, args->send_auxiliary_size);
 		if (mr != MACH_MSG_SUCCESS) {
 			ipc_kmsg_free(kmsg);
@@ -601,6 +608,12 @@ mach_msg_overwrite_trap(
 			goto end;
 		}
 
+#ifdef __DARLING__
+		if (profile) {
+			ipc_port_t dest = kmsg->ikm_header->msgh_remote_port;
+			if (IP_VALID(dest)) dtape_profile_mach_send(user_bits, ip_is_kobject(dest));
+		}
+#endif
 		mr = ipc_kmsg_send(kmsg, option, msg_timeout);
 
 		if (mr != MACH_MSG_SUCCESS) {
@@ -671,6 +684,13 @@ mach_msg_overwrite_trap(
 #endif
 
 		ipc_mqueue_receive(mqueue, option, rcv_size, msg_timeout, THREAD_ABORTSAFE);
+#ifdef __DARLING__
+		if (profile && !imq_is_set(mqueue)) {
+			bool complex_message = self->ith_state == MACH_MSG_SUCCESS && self->ith_kmsg &&
+			    (self->ith_kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX);
+			dtape_profile_mach_receive(option, msg_timeout, self->ith_state, complex_message);
+		}
+#endif
 		if ((option & MACH_RCV_TIMEOUT) && msg_timeout == 0) {
 			thread_poll_yield(self);
 		}

@@ -26,7 +26,7 @@ static void hostReply(bool abortPending) {
 		int result = 42;
 		thread->pushCallReplyRaw(call, 7, &result, sizeof(result));
 	};
-	Server::sharedInstance().sendRawReply = [&](Address address, const void* data, size_t size) {
+	Server::sharedInstance().sendRawReply = [&](Address address, const void* data, size_t size, uint64_t) {
 		int result = 42;
 		check(address == 7 && size == sizeof(result) && !std::memcmp(data, &result, size),
 			"deferred reply preserves its address and bytes");

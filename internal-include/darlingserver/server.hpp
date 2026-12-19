@@ -78,6 +78,7 @@ namespace DarlingServer {
 		Server& operator=(Server&&) = delete;
 
 		void start();
+		static void requestProfileDump();
 
 		void monitorProcess(std::shared_ptr<Process> process);
 
@@ -92,7 +93,7 @@ namespace DarlingServer {
 		void removeMonitor(std::shared_ptr<Monitor> monitor);
 
 		void sendMessage(Message&& message);
-		void sendRawReply(const Address& address, const void* data, size_t size);
+		void sendRawReply(const Address& address, const void* data, size_t size, uint64_t done = 0);
 		void sendRawReplyWithFd(const Address& address, const void* data, size_t size, int fd);
 	};
 };

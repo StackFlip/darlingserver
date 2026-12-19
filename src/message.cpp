@@ -18,6 +18,7 @@
  */
 
 #include <darlingserver/message.hpp>
+#include <darlingserver/rpc-profile.hpp>
 #include <unistd.h>
 #include <cstdlib>
 #include <stdexcept>
@@ -167,6 +168,7 @@ void DarlingServer::Message::resetForRecv(size_t bufferSpace, size_t descriptorS
 	}
 
 	_isRecvUnfilled = true;
+	receivedAt = 0;
 	_sendNotificationCallback = nullptr;
 	_buffer.resize(bufferSpace);
 
@@ -183,6 +185,7 @@ void DarlingServer::Message::resetForRecv(size_t bufferSpace, size_t descriptorS
 };
 
 void DarlingServer::Message::_initWithOther(Message&& other) {
+	receivedAt = other.receivedAt;
 	_sendNotificationCallback = std::move(other._sendNotificationCallback);
 	other._sendNotificationCallback = nullptr;
 	_isRecvUnfilled = other._isRecvUnfilled;
@@ -633,6 +636,14 @@ void DarlingServer::Message::setGID(gid_t gid) {
 	creds.gid = gid;
 	copyCredentialsIn(creds);
 };
+
+void DarlingServer::Message::profileReply(uint64_t done) {
+	if (!done) return;
+	_sendNotificationCallback = [done, previous = std::move(_sendNotificationCallback)] {
+		RpcProfile::sent(done);
+		if (previous) previous();
+	};
+}
 
 std::function<void()> DarlingServer::Message::sendNotificationCallback() const {
 	return _sendNotificationCallback;

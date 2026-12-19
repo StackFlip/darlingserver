@@ -5,6 +5,7 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/registration.hpp>
 #include <poll.h>
+#include <darlingserver/rpc-profile.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -110,6 +111,7 @@ namespace DarlingServer {
 		inline static std::function<void(int)> afterDescriptorExtract;
 		std::vector<char> bytes;
 		std::vector<int> fds;
+		uint64_t receivedAt = 0;
 		pid_t kernelPid = -1;
 		uid_t kernelUid = getuid();
 		Address addr;
@@ -277,6 +279,7 @@ namespace DarlingServer {
 	};
 
 	struct Call {
+		RpcProfile profile;
 		enum class Number { InterruptEnter, Other };
 		virtual ~Call() = default;
 		virtual Number number() const { return Number::Other; }

@@ -103,6 +103,8 @@ namespace DarlingServer {
 
 		static Message createRecvBuffer(size_t bufferSpace, size_t descriptorSpace = 4);
 		void resetForRecv(size_t bufferSpace, size_t descriptorSpace = 4);
+		uint64_t receivedAt = 0;
+		void profileReply(uint64_t done);
 		void markRecvFilled() noexcept { _isRecvUnfilled = false; };
 
 		Message(Message&&);

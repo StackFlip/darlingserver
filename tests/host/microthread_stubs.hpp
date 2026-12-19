@@ -1,6 +1,7 @@
 // Only the surrounding services are stand-ins. The scheduler, continuation,
 // suspend and return functions are compiled verbatim from src/thread.cpp.
 #pragma once
+#include <darlingserver/rpc-profile.hpp>
 #include <atomic>
 #include <cassert>
 #include <ctime>
@@ -90,6 +91,7 @@ struct StackPool {
 };
 struct Thread;
 struct Call {
+	RpcProfile profile;
 	std::function<bool()> probe;
 	static bool tryProcessCallInline(Thread*, Call* call) { return call->probe && call->probe(); }
 	enum class Number : uint32_t { Other, InterruptEnter, MachMsgOverwrite, SemaphoreWait, SemaphoreTimedwait,
@@ -133,6 +135,7 @@ struct Message {
 	Message(size_t size = 0, int = 0): bytes(size) {}
 	auto& data() { return bytes; }
 	void setAddress(Address) {}
+	void profileReply(uint64_t) {}
 };
 struct SavedReplyCapture { static bool enabled() { return false; } };
 struct Thread: std::enable_shared_from_this<Thread> {
@@ -208,7 +211,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void _scheduleRelease() { std::abort(); }
 };
 struct Server {
-	std::function<void(Address, const void*, size_t)> sendRawReply;
+	std::function<void(Address, const void*, size_t, uint64_t)> sendRawReply;
 	// tests that resume microthreads set this; the others never schedule one
 	std::function<void(std::shared_ptr<Thread>)> scheduler;
 	static Server& sharedInstance() { static Server server; return server; }

@@ -550,11 +550,12 @@ static void regain_privileges() {
 	}
 };
 
-#if DSERVER_ASAN
 static void handle_sigusr1(int signum) {
+	DarlingServer::Server::requestProfileDump();
+#if DSERVER_ASAN
 	__lsan_do_recoverable_leak_check();
-};
 #endif
+}
 
 int main(int argc, char** argv) {
 	const char* prefix = NULL;
@@ -832,14 +833,13 @@ int main(int argc, char** argv) {
 		(void)Xsim::SignatureCatalog::get();
 	}).detach();
 
-#if DSERVER_ASAN
-	// set up a signal handler to print leak info
-	struct sigaction leak_info_action;
-	leak_info_action.sa_handler = handle_sigusr1;
-	leak_info_action.sa_flags = SA_RESTART;
-	sigemptyset(&leak_info_action.sa_mask);
-	sigaction(SIGUSR1, &leak_info_action, NULL);
-#endif
+	if (DSERVER_ASAN || DarlingServer::Call::callStatsEnabled()) {
+		struct sigaction action{};
+		action.sa_handler = handle_sigusr1;
+		action.sa_flags = SA_RESTART;
+		sigemptyset(&action.sa_mask);
+		sigaction(SIGUSR1, &action, NULL);
+	}
 
 	// Retain the actual created child before it can execute or send a call.
 	DarlingServer::Process::seedSandboxRoot(launchdGlobalPID);
