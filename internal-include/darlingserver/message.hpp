@@ -203,7 +203,8 @@ namespace DarlingServer {
 		bool hasQueuedFast() const { return _hasQueued.load(std::memory_order_acquire); };
 		bool trySendDirect(int socket, Message& message);
 		bool sendMany(int socket);
-		bool receiveMany(int socket);
+		// True means the budget expired before EAGAIN. Continue without waiting for another edge.
+		bool receiveMany(int socket, size_t budget = SIZE_MAX);
 
 		bool empty() const;
 	};

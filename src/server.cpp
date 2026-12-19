@@ -756,14 +756,15 @@ void DarlingServer::Server::start() {
 	xsimIOKitPowerStart();
 	catalogInitThread.join();
 
+	constexpr size_t receiveBudget = 32;
 	std::vector<Message> inboxBatch;
-	inboxBatch.reserve(64);
+	inboxBatch.reserve(receiveBudget);
 	std::vector<WorkItem> workBatch;
-	workBatch.reserve(64);
+	workBatch.reserve(receiveBudget);
 
 	while (true) {
 		if (_canRead) {
-			_canRead = _inbox.receiveMany(_listenerSocket);
+			_canRead = _inbox.receiveMany(_listenerSocket, receiveBudget);
 
 			_inbox.drainTo(inboxBatch);
 			for (auto& msg : inboxBatch) {
@@ -822,7 +823,9 @@ void DarlingServer::Server::start() {
 		}
 
 		struct epoll_event events[64];
-		int ret = epoll_wait(_epollFD, events, 64, -1);
+		// An exhausted receive budget retains the EPOLLET edge. Poll timers
+		// and monitors between batches, but only sleep after draining to EAGAIN.
+		int ret = epoll_wait(_epollFD, events, 64, _canRead ? 0 : -1);
 
 		if (ret < 0) {
 			if (errno == EINTR) {

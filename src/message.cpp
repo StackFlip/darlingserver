@@ -788,7 +788,8 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 	return canSendMore;
 };
 
-bool DarlingServer::MessageQueue::receiveMany(int socket) {
+bool DarlingServer::MessageQueue::receiveMany(int socket, size_t budget) {
+	if (!budget) throw std::invalid_argument("Empty receive budget");
 	bool canReadMore = true;
 	std::unique_lock lock(_lock);
 	static constexpr size_t kBatchSize = 64;
@@ -813,7 +814,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 		}
 		_recvDirty = 0;
 
-		ret = recvmmsg(socket, _recvMmsgs.data(), kBatchSize, MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
+		ret = recvmmsg(socket, _recvMmsgs.data(), std::min(kBatchSize, budget), MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
 
 		if (ret < 0) {
 			if (errno == EAGAIN) {
@@ -850,6 +851,8 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 		}
 
 		_recvDirty = static_cast<size_t>(ret) < kBatchSize ? static_cast<size_t>(ret) + 1 : kBatchSize;
+		budget -= ret;
+		if (!budget) break;
 	}
 
 	if (_messages.size() > 0) {
