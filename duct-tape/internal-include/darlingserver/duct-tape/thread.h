@@ -5,6 +5,7 @@
 #include <darlingserver/duct-tape/locks.h>
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/condvar.h>
+#include <darlingserver/duct-tape/thread-state.h>
 
 #include <sys/event.h>
 
@@ -18,13 +19,17 @@ struct dtape_opaque_ksyn_waitq_element {
 typedef struct dtape_thread_user_state {
 	LIST_ENTRY(dtape_thread_user_state) link;
 
-#if __x86_64__
-	x86_thread_state_t thread_state;
-	x86_float_state_t float_state;
-#elif __aarch64__
-	arm_unified_thread_state_t thread_state;
-	arm_neon_state64_t float_state;
-#endif
+	// the state in the layout of the task's architecture
+	union {
+		struct {
+			x86_thread_state_t thread_state;
+			x86_float_state_t float_state;
+		};
+		struct {
+			dtape_arm64_thread_state_t arm_thread_state;
+			dtape_arm64_float_state_t arm_float_state;
+		};
+	};
 } dtape_thread_user_state_t;
 
 typedef LIST_HEAD(dtape_thread_user_state_head, dtape_thread_user_state) dtape_thread_user_state_head_t;

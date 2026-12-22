@@ -139,6 +139,11 @@
  * platform. The macro must be manually updated to include all of the valid
  * exception flavors as defined above.
  */
+#ifdef __DARLING__
+/* the flavors of the calling task's architecture, which an emulated program's task has other than the server's */
+extern boolean_t dtape_current_thread_state_flavor_is_valid(int flavor);
+#define VALID_THREAD_STATE_FLAVOR(x) dtape_current_thread_state_flavor_is_valid(x)
+#else
 #define VALID_THREAD_STATE_FLAVOR(x)            \
 	 ((x == x86_THREAD_STATE32)		|| \
 	  (x == x86_FLOAT_STATE32)		|| \
@@ -163,6 +168,7 @@
 	  (x == x86_INSTRUCTION_STATE)		|| \
 	  (x == x86_LAST_BRANCH_STATE)		|| \
 	  (x == THREAD_STATE_NONE))
+#endif /* __DARLING__ */
 
 struct x86_state_hdr {
 	uint32_t        flavor;

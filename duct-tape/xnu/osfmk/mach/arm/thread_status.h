@@ -82,6 +82,11 @@
 
 #define ARM_PAGEIN_STATE         27
 
+#ifdef __DARLING__
+/* the flavors of the calling task's architecture, which an emulated program's task has other than the server's */
+extern boolean_t dtape_current_thread_state_flavor_is_valid(int flavor);
+#define VALID_THREAD_STATE_FLAVOR(x) dtape_current_thread_state_flavor_is_valid(x)
+#else
 #define VALID_THREAD_STATE_FLAVOR(x) \
 	((x == ARM_THREAD_STATE) ||           \
 	 (x == ARM_VFP_STATE) ||              \
@@ -97,6 +102,7 @@
 	 (x == ARM_DEBUG_STATE64) ||          \
 	 (x == ARM_PAGEIN_STATE) ||           \
 	 (ARM_STATE_FLAVOR_IS_OTHER_VALID(x)))
+#endif /* __DARLING__ */
 
 struct arm_state_hdr {
 	uint32_t flavor;

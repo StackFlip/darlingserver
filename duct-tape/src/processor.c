@@ -7,6 +7,7 @@
 #include <kern/machine.h>
 
 #include <darlingserver/duct-tape/processor.h>
+#include <darlingserver/duct-tape/thread-state.h>
 #include <darlingserver/duct-tape/task.h>
 
 processor_t processor_array[MAX_SCHED_CPUS] = {0};
@@ -220,19 +221,7 @@ kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, h
 				return KERN_FAILURE;
 			}
 
-#if __x86_64__ || __i386__
-			info->cpu_type = CPU_TYPE_X86;
-#if __x86_64__
-			info->cpu_subtype = CPU_SUBTYPE_X86_64_ALL;
-#else
-			info->cpu_subtype = CPU_SUBTYPE_I386_ALL;
-#endif
-#elif __aarch64__
-			info->cpu_type = CPU_TYPE_ARM64;
-			info->cpu_subtype = CPU_SUBTYPE_ARM64_ALL;
-#else
-			#error Unknown CPU type
-#endif
+			dtape_cpu_type(dtape_current_architecture(), &info->cpu_type, &info->cpu_subtype);
 
 			info->is_master = processor == master_processor;
 			info->running = TRUE;

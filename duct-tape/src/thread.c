@@ -12,10 +12,6 @@
 #include <kern/policy_internal.h>
 #include <ipc/ipc_kmsg.h>
 #include <mach/thread_act.h>
-#if defined(__aarch64__)
-#include <mach/arm/thread_status.h>
-#include <mach/arm/exception.h>
-#endif
 #include <sys/systm.h>
 #include <sys/ux_exception.h>
 
@@ -266,7 +262,6 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 	kern_return_t (*load)(thread_t, int, thread_state_t, mach_msg_type_number_t) =
 		LIST_FIRST(&thread->user_states) == &thread->default_state ? thread_set_state : thread_set_state_internal;
 
-#if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
 		x86_thread_state64_t tstate;
 		x86_float_state64_t fstate;
@@ -287,22 +282,17 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 
 		load(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, x86_THREAD_STATE32_COUNT);
 		load(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
-	} else
-#endif
-#if __aarch64__
-	if (task->architecture == dserver_rpc_architecture_arm64) {
-		arm_thread_state64_t tstate;
-		arm_neon_state64_t fstate;
+	} else if (task->architecture == dserver_rpc_architecture_arm64) {
+		dtape_arm64_thread_state_t tstate;
+		dtape_arm64_float_state_t fstate;
 
 		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 
-		load(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, ARM_THREAD_STATE64_COUNT);
-		load(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, ARM_NEON_STATE64_COUNT);
-	} else
-#endif
-	{
+		load(current_thread(), DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_ARM_THREAD_STATE64_COUNT);
+		load(current_thread(), DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, DTAPE_ARM_NEON_STATE64_COUNT);
+	} else {
 		dtape_log_error("dtape_thread_load_state_from_user() unimplemented for architecture: %d", task->architecture);
 		return -LINUX_ENOSYS;
 	}
@@ -313,7 +303,6 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 int dtape_thread_save_state_to_user(dtape_thread_t* thread, uintptr_t thread_state_address, uintptr_t float_state_address) {
 	dtape_task_t* task = dtape_task_for_thread(thread);
 
-#if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
 		x86_thread_state64_t tstate;
 		x86_float_state64_t fstate;
@@ -342,26 +331,21 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, uintptr_t thread_sta
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
-	} else
-#endif
-#if __aarch64__
-	if (task->architecture == dserver_rpc_architecture_arm64) {
-		arm_thread_state64_t tstate;
-		arm_neon_state64_t fstate;
+	} else if (task->architecture == dserver_rpc_architecture_arm64) {
+		dtape_arm64_thread_state_t tstate;
+		dtape_arm64_float_state_t fstate;
 		mach_msg_type_number_t count;
 
-		count = ARM_THREAD_STATE64_COUNT;
-		thread_get_state(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, &count);
+		count = DTAPE_ARM_THREAD_STATE64_COUNT;
+		thread_get_state(current_thread(), DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, &count);
 
-		count = ARM_NEON_STATE64_COUNT;
-		thread_get_state(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, &count);
+		count = DTAPE_ARM_NEON_STATE64_COUNT;
+		thread_get_state(current_thread(), DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, &count);
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
-	} else
-#endif
-	{
+	} else {
 		dtape_log_error("dtape_thread_save_state_to_user() unimplemented for architecture: %d", task->architecture);
 		return -LINUX_ENOSYS;
 	}
@@ -396,19 +380,11 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 			break;
 		case LINUX_SIGBUS:
 			mach_exception = EXC_BAD_ACCESS;
-#if defined(__aarch64__)
-			codes[0] = EXC_ARM_DA_ALIGN;
-#else
-			codes[0] = EXC_I386_ALIGNFLT;
-#endif
+			codes[0] = dtape_alignment_fault_code(task->architecture);
 			break;
 		case LINUX_SIGILL:
 			mach_exception = EXC_BAD_INSTRUCTION;
-#if defined(__aarch64__)
-			codes[0] = EXC_ARM_UNDEFINED;
-#else
-			codes[0] = EXC_I386_INVOP;
-#endif
+			codes[0] = dtape_undefined_instruction_code(task->architecture);
 			break;
 		case LINUX_SIGFPE:
 			mach_exception = EXC_ARITHMETIC;
@@ -416,11 +392,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 			break;
 		case LINUX_SIGTRAP:
 			mach_exception = EXC_BREAKPOINT;
-#if defined(__aarch64__)
-			codes[0] = EXC_ARM_BREAKPOINT;
-#else
-			codes[0] = (code == LINUX_SI_KERNEL) ? EXC_I386_BPT : EXC_I386_SGL;
-#endif
+			codes[0] = dtape_breakpoint_code(task->architecture, code == LINUX_SI_KERNEL);
 
 			if (code == LINUX_TRAP_HWBKPT) {
 #if 0
@@ -863,8 +835,7 @@ thread_set_state_internal(
 	dtape_task_t* dtask = dtape_task_for_thread(dthread);
 	dtape_thread_user_state_t* user_state = LIST_FIRST(&dthread->user_states);
 
-#if __x86_64__ || __i386__
-	if (dtask->architecture == dserver_rpc_architecture_x86_64 || dtask->architecture == dserver_rpc_architecture_i386) {
+	if (dtape_architecture_is_x86(dtask->architecture)) {
 		switch (flavor)
 		{
 			case x86_THREAD_STATE:
@@ -1093,49 +1064,47 @@ thread_set_state_internal(
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
-#if __aarch64__
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
-			case ARM_THREAD_STATE64:
+			case DTAPE_ARM_THREAD_STATE64:
 			{
-				if (state_count < ARM_THREAD_STATE64_COUNT)
+				if (state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				const arm_thread_state64_t* s = (arm_thread_state64_t*) state;
+				const dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
 
-				memcpy(&user_state->thread_state.ts_64, s, sizeof(*s));
+				memcpy(&user_state->arm_thread_state, s, sizeof(*s));
 				return KERN_SUCCESS;
 			}
-			case ARM_NEON_STATE64:
+			case DTAPE_ARM_NEON_STATE64:
 			{
-				if (state_count < ARM_NEON_STATE64_COUNT)
+				if (state_count < DTAPE_ARM_NEON_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				const arm_neon_state64_t* s = (arm_neon_state64_t*) state;
+				const dtape_arm64_float_state_t* s = (dtape_arm64_float_state_t*) state;
 
-				memcpy(&user_state->float_state, s, sizeof(*s));
+				memcpy(&user_state->arm_float_state, s, sizeof(*s));
 				return KERN_SUCCESS;
 			}
-			case ARM_THREAD_STATE:
+			case DTAPE_ARM_THREAD_STATE:
 			{
 				// Unified thread state: auto-select 64-bit for ARM64 tasks
-				arm_thread_state64_t* s64 = (arm_thread_state64_t*) state;
-				if (state_count < ARM_THREAD_STATE64_COUNT)
+				dtape_arm64_thread_state_t* s64 = (dtape_arm64_thread_state_t*) state;
+				if (state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				memcpy(&user_state->thread_state.ts_64, s64, sizeof(*s64));
+				memcpy(&user_state->arm_thread_state, s64, sizeof(*s64));
 				return KERN_SUCCESS;
 			}
-			case ARM_DEBUG_STATE64:
+			case DTAPE_ARM_DEBUG_STATE64:
 			{
-				if (state_count < ARM_DEBUG_STATE64_COUNT)
+				if (state_count < DTAPE_ARM_DEBUG_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 				// No hardware debug registers can be installed yet. Restoring an
 				// inactive state is valid; retain an explicit error for active ones.
 				const unsigned char* bytes = (const unsigned char*) state;
-				for (size_t i = 0; i < sizeof(arm_debug_state64_t); ++i)
+				for (size_t i = 0; i < sizeof(dtape_arm64_debug_state_t); ++i)
 					if (bytes[i] != 0)
 						return KERN_NOT_SUPPORTED;
 				return KERN_SUCCESS;
@@ -1144,7 +1113,6 @@ thread_set_state_internal(
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
 	return KERN_FAILURE;
 }
 
@@ -1168,8 +1136,7 @@ thread_get_state_internal(
 	// it currently only does something on ARM64 when the authenticated pointers (`ptrauth_calls`) feature is enabled,
 	// so i think it's safe to say we can ignore it in Darling (even when we get ARM support)
 
-#if __x86_64__ || __i386__
-	if (dtask->architecture == dserver_rpc_architecture_x86_64 || dtask->architecture == dserver_rpc_architecture_i386) {
+	if (dtape_architecture_is_x86(dtask->architecture)) {
 		switch (flavor)
 		{
 			// The following flavors automatically select 32 or 64-bit state
@@ -1402,63 +1369,70 @@ thread_get_state_internal(
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
-#if __aarch64__
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
-			case ARM_THREAD_STATE64:
+			case DTAPE_ARM_THREAD_STATE64:
 			{
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
+				if (*state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				*state_count = ARM_THREAD_STATE64_COUNT;
+				dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
+				*state_count = DTAPE_ARM_THREAD_STATE64_COUNT;
 
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
+				memcpy(s, &user_state->arm_thread_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
-			case ARM_NEON_STATE64:
+			case DTAPE_ARM_NEON_STATE64:
 			{
-				if (*state_count < ARM_NEON_STATE64_COUNT)
+				if (*state_count < DTAPE_ARM_NEON_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				arm_neon_state64_t* s = (arm_neon_state64_t*) state;
-				*state_count = ARM_NEON_STATE64_COUNT;
+				dtape_arm64_float_state_t* s = (dtape_arm64_float_state_t*) state;
+				*state_count = DTAPE_ARM_NEON_STATE64_COUNT;
 
-				memcpy(s, &user_state->float_state, sizeof(*s));
+				memcpy(s, &user_state->arm_float_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
-			case ARM_THREAD_STATE:
+			case DTAPE_ARM_THREAD_STATE:
 			{
 				// Unified thread state: return 64-bit for ARM64 tasks
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
+				dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
+				if (*state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				*state_count = ARM_THREAD_STATE64_COUNT;
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
+				*state_count = DTAPE_ARM_THREAD_STATE64_COUNT;
+				memcpy(s, &user_state->arm_thread_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
-			case ARM_DEBUG_STATE64:
+			case DTAPE_ARM_DEBUG_STATE64:
 			{
-				if (*state_count < ARM_DEBUG_STATE64_COUNT)
+				if (*state_count < DTAPE_ARM_DEBUG_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 				// XNU returns a zero debug state for threads with no DebugData.
 				// Darling currently cannot install active ARM64 debug registers.
-				memset(state, 0, sizeof(arm_debug_state64_t));
-				*state_count = ARM_DEBUG_STATE64_COUNT;
+				memset(state, 0, sizeof(dtape_arm64_debug_state_t));
+				*state_count = DTAPE_ARM_DEBUG_STATE64_COUNT;
 				return KERN_SUCCESS;
 			}
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
 	return KERN_FAILURE;
+}
+
+dserver_rpc_architecture_t dtape_current_architecture(void) {
+	thread_t thread = current_thread();
+	return dtape_task_for_xnu_task(thread ? thread->task : kernel_task)->architecture;
+}
+
+// VALID_THREAD_STATE_FLAVOR of <mach/machine/thread_status.h>, for the architecture of the calling task
+boolean_t dtape_current_thread_state_flavor_is_valid(int flavor) {
+	return dtape_thread_state_flavor_is_valid(dtape_current_architecture(), flavor);
 }
 
 kern_return_t
