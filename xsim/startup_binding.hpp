@@ -37,6 +37,11 @@ inline int readExact(int fd, void* bytes, size_t size, uint64_t offset) {
     return 0;
 }
 class LoaderPin {
+#if __aarch64__
+    static constexpr Elf64_Half hostMachine = EM_AARCH64;
+#else
+    static constexpr Elf64_Half hostMachine = EM_X86_64;
+#endif
     std::unique_ptr<OwnedDescriptor> file_;
     struct stat identity_{}, hashedIdentity_{};
     std::array<unsigned char, 32> hash_{};
@@ -83,7 +88,7 @@ public:
         Elf64_Ehdr header{};
         if ((error = readExact(file->value, &header, sizeof(header), 0))) return error;
         if (std::memcmp(header.e_ident, ELFMAG, SELFMAG) || header.e_ident[EI_CLASS] != ELFCLASS64 ||
-                header.e_ident[EI_DATA] != ELFDATA2LSB || header.e_machine != EM_X86_64 ||
+                header.e_ident[EI_DATA] != ELFDATA2LSB || header.e_machine != hostMachine ||
                 header.e_type != ET_EXEC || header.e_phentsize != sizeof(Elf64_Phdr) ||
                 !header.e_phnum || header.e_phnum > 128) return ENOEXEC;
         if (::fstat(file->value, &identity_)) return errno;
