@@ -26,6 +26,8 @@
 #include <new>
 #include <mutex>
 #include <system_error>
+#include <thread>
+#include <chrono>
 
 static DarlingServer::Log messageLog("message");
 
@@ -863,6 +865,14 @@ bool DarlingServer::MessageQueue::receiveMany(int socket, size_t budget) {
 			} else if (errno == EINTR) {
 				_recvDirty = 1;
 				continue;
+			} else if (errno == ENOMEM || errno == ENOBUFS) {
+				// Nothing was taken from the socket. The caller asks again, since it may still be readable.
+				messageLog.warning() << "The kernel is short of memory for incoming messages" << messageLog.endLog;
+				_recvDirty = 1;
+				lock.unlock();
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				lock.lock();
+				break;
 			} else {
 				throw std::system_error(errno, std::generic_category(), "Failed to receive messages through socket");
 			}
@@ -877,6 +887,13 @@ bool DarlingServer::MessageQueue::receiveMany(int socket, size_t budget) {
 		for (size_t i = 0; i < static_cast<size_t>(ret); ++i) {
 			_recvScratch[i].markRecvFilled();
 			_recvScratch[i].rawHeader() = _recvMmsgs[i].msg_hdr;
+			if (_recvMmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+				// The body or the descriptors did not fit, or this process has no free descriptor. The descriptors
+				// that did arrive would be taken for others, so they close with the replaced buffer.
+				messageLog.warning() << "Dropping an incoming message that did not fit (flags " << _recvMmsgs[i].msg_hdr.msg_flags << ")" << messageLog.endLog;
+				_recvScratch[i] = Message::createRecvBuffer(_recvBufSize, 4);
+				continue;
+			}
 			_recvScratch[i].data().resize(_recvMmsgs[i].msg_len);
 			_recvScratch[i].setAddress(Address(*(const struct sockaddr_un*)_recvMmsgs[i].msg_hdr.msg_name, _recvMmsgs[i].msg_hdr.msg_namelen));
 			_messages.push_back(std::move(_recvScratch[i]));
