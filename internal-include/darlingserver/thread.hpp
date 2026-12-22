@@ -174,6 +174,8 @@ namespace DarlingServer {
 		std::deque<Message> _pendingSavedReplies;
 		bool _dead = false;
 		std::shared_ptr<Thread> _selfReference = nullptr;
+		// Duct-taped threads whose context is this object. Exec adds one while others can still hold the previous one.
+		std::atomic<uint32_t> _dtapeThreadCount{1};
 
 		static void microthreadWorker();
 		static void microthreadContinuation();

@@ -219,6 +219,8 @@ namespace DarlingServer {
 		std::string _executablePath;
 		std::atomic<bool> _dead{false};
 		std::shared_ptr<Process> _selfReference = nullptr;
+		// Duct-taped tasks whose context is this object. Exec adds one while others can still hold the previous one.
+		std::atomic<uint32_t> _dtapeTaskCount{1};
 
   static std::atomic<uint64_t> _watchBirthCounter;
   uint64_t _watchBirthSequence = ++_watchBirthCounter;

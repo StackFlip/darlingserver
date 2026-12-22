@@ -1153,6 +1153,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 
 		// replace the old task with a new task that inherits from it
 		auto oldTask = _dtapeTask;
+		++_dtapeTaskCount;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 		{ std::lock_guard publication(_taskPublicationLock); _dtapeTask = newTask; }
 		Thread::refreshCurrentDtapeCache();
@@ -1161,6 +1162,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 
 		// now replace the main thread's duct-taped thread with a new one
 		auto oldThread = mainThread->_dtapeThread;
+		++mainThread->_dtapeThreadCount;
 		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
 		mainThread->_dtapeThread = newThread;
 		Thread::refreshCurrentDtapeCache();
@@ -2686,7 +2688,10 @@ void DarlingServer::Process::notifyDead() {
 };
 
 void DarlingServer::Process::_dispose() {
-	_selfReference = nullptr;
+	// The last duct-taped task to go releases us, whether it is the current one or one that exec replaced.
+	if (--_dtapeTaskCount == 0) {
+		_selfReference = nullptr;
+	}
 };
 
 bool DarlingServer::Process::isDead() const {

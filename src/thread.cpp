@@ -2262,7 +2262,10 @@ bool DarlingServer::Thread::isDead() const {
 
 void DarlingServer::Thread::_dispose() {
 	threadLog.debug() << *this << ": dispose thread context" << threadLog.endLog;
-	_selfReference = nullptr;
+	// The last duct-taped thread to go releases us, whether it is the current one or one that exec replaced.
+	if (--_dtapeThreadCount == 0) {
+		_selfReference = nullptr;
+	}
 };
 
 void DarlingServer::Thread::_scheduleRelease() {
