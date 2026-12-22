@@ -253,6 +253,19 @@ void dtape_task_init(void) {
 	}
 };
 
+// The end of the addresses a 64-bit task can have memory at. XNU's MACH_VM_MAX_ADDRESS is that of the server's own
+// architecture, and for ARM64 the 64 GiB of an iOS device, but programs live where the Linux host places them.
+static mach_vm_offset_t dtape_task_max_address(dserver_rpc_architecture_t architecture) {
+	if (architecture == dserver_rpc_architecture_x86_64) {
+		return 0x00007FFFFFE00000ULL; // VM_MAX_PAGE_ADDRESS in mach/i386/vm_param.h
+	}
+#if __aarch64__
+	return 1ULL << 48; // user space of an ARM64 Linux with 48-bit addresses
+#else
+	return MACH_VM_MAX_ADDRESS;
+#endif
+};
+
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture) {
 	if (parent_task == NULL && nsid == 0 && kernel_task) {
 		dtape_task_t* task = dtape_task_for_xnu_task(kernel_task);
@@ -457,6 +470,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
 		task_set_64Bit_addr(&task->xnu_task);
 		task_set_64Bit_data(&task->xnu_task);
+		task->xnu_task.map->max_offset = dtape_task_max_address(architecture);
 	} else {
 		// the IPC code tells a 32-bit task from a 64-bit one by the size of its map,
 		// and lays out out-of-line message descriptors (and their user-space size) to match
