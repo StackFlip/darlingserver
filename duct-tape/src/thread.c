@@ -755,6 +755,13 @@ wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interrup
 		return thread->wait_result = THREAD_INTERRUPTED;
 	}
 
+	// XNU's thread_terminate_internal() aborts a thread for good, so a terminated thread never waits interruptibly
+	// again. Whoever marked this one as dying could only end a wait that had begun by then.
+	if (!thread->active && interruptible != THREAD_UNINT) {
+		thread->pending_block_hint = kThreadWaitNone;
+		return thread->wait_result = THREAD_INTERRUPTED;
+	}
+
 	if (interruptible == THREAD_UNINT ||
 	    !(thread->sched_flags & TH_SFLAG_ABORT) ||
 	    (!at_safe_point && (thread->sched_flags & TH_SFLAG_ABORTSAFELY))) {
@@ -776,6 +783,28 @@ wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interrup
 
 kern_return_t thread_terminate(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+
+	if (xthread->task != kernel_task) {
+		// The hook can only end the server's own kernel threads; it throws for any other.
+		if (xthread != current_thread()) {
+			dtape_log_error("thread_terminate of thread %llu of process %d is not supported",
+			    (unsigned long long)xthread->thread_id, dtape_task_for_thread(thread)->saved_pid);
+			return KERN_NOT_SUPPORTED;
+		}
+
+		// XNU's call does not return to a thread that ends itself. Only the Linux thread could end itself, and it is
+		// waiting for our reply: keep it there until its process ends. Signals are still handled meanwhile.
+		while (xthread->active) {
+			// An abort only ends one wait here; left set, it would end every following one at once.
+			thread_lock(xthread);
+			xthread->sched_flags &= ~TH_SFLAG_ABORTED_MASK;
+			thread_unlock(xthread);
+			assert_wait((event_t)&thread->waiting_suspended, THREAD_INTERRUPTIBLE);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		return KERN_TERMINATED;
+	}
+
 	dtape_hooks->thread_terminate(thread->context);
 	return KERN_SUCCESS;
 };
