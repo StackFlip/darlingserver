@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <unistd.h>
@@ -38,6 +39,15 @@ static bool run() {
 	});
 	return calls == 1 && result == 42 && onWorker;
 }
+
+static bool throws() {
+	try {
+		DarlingServer::Thread::kernelSync([] { throw std::runtime_error("work failed"); });
+	} catch (const std::runtime_error&) {
+		return true;
+	}
+	return false;
+}
 }
 
 namespace ControlledCompletion {
@@ -49,6 +59,9 @@ static std::thread worker;
 namespace Types {
 using ::std::function;
 using ::std::unique_lock;
+using ::std::exception_ptr;
+using ::std::current_exception;
+using ::std::rethrow_exception;
 class mutex {
 	std::mutex native;
 public:
@@ -111,8 +124,10 @@ int main() {
 	alarm(5);
 	const bool native = NativeCompletion::run();
 	std::printf("%s native completion before the caller waits runs once and publishes its result\n", native ? "PASS" : "FAIL");
+	const bool thrown = NativeCompletion::throws();
+	std::printf("%s an exception of the work reaches the caller\n", thrown ? "PASS" : "FAIL");
 	std::fflush(stdout);
 	const bool controlled = ControlledCompletion::run();
 	std::printf("%s notification completes before the caller destroys its completion state\n", controlled ? "PASS" : "FAIL");
-	return native && controlled ? 0 : 1;
+	return native && thrown && controlled ? 0 : 1;
 }

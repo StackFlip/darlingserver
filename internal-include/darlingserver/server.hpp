@@ -64,6 +64,8 @@ namespace DarlingServer {
 		std::atomic<bool> _hasMonitorsWaitingToDie{false};
 		std::mutex _monitorsLock;
 
+		void _dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what);
+
 		void _worker(WorkItem item);
 
 		friend struct ::DTapeHooks;

@@ -646,7 +646,13 @@ void DarlingServer::Thread::microthreadContinuation() {
 	auto* self = currentThreadVar.get();
 	self->_currentContinuation = std::move(self->_continuationCallback);
 	if (self->_currentContinuation) {
-		self->_currentContinuation();
+		try {
+			self->_currentContinuation();
+		} catch (const std::exception& e) {
+			callThrew(self, e.what());
+		} catch (...) {
+			callThrew(self, "(not a std::exception)");
+		}
 	}
 
 #ifdef __x86_64__
@@ -1340,8 +1346,14 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 
 		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
 
-		// perform the work
-		func();
+		// perform the work. Nothing above would catch an exception, and std::terminate() would end the server.
+		try {
+			func();
+		} catch (const std::exception& e) {
+			threadLog.error() << "Kernel work threw (" << e.what() << "); dropped" << threadLog.endLog;
+		} catch (...) {
+			threadLog.error() << "Kernel work threw (not a std::exception); dropped" << threadLog.endLog;
+		}
 	} while (permanent);
 
 	self = nullptr;
@@ -1388,9 +1400,15 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 	std::mutex mutex;
 	std::condition_variable condvar;
 	bool done = false;
+	std::exception_ptr error;
 
 	kernelAsync([&]() {
-		fn();
+		// The caller waits for the end of the work, so it also gets its exception.
+		try {
+			fn();
+		} catch (...) {
+			error = std::current_exception();
+		}
 
 		// The caller owns both objects and may destroy them upon seeing done.
 		std::unique_lock lock2(mutex);
@@ -1403,6 +1421,10 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 		condvar.wait(lock, [&]() {
 			return done;
 		});
+	}
+
+	if (error) {
+		std::rethrow_exception(error);
 	}
 };
 
@@ -1505,13 +1527,13 @@ int DarlingServer::Thread::pendingSignal() const {
 
 int DarlingServer::Thread::setPendingSignal(int signal) {
 	std::unique_lock lock(_rwlock);
-	int pendingSignal;
 	if (_interrupts.empty()) {
-		throw std::runtime_error("Can't set pending signal with no active interrupts");
-	} else {
-		pendingSignal = _interrupts.top().signal;
-		_interrupts.top().signal = signal;
+		// The thread has no signal to replace, as pendingSignal() answers too.
+		threadLog.warning() << *this << ": cannot set pending signal " << signal << " without an active interrupt" << threadLog.endLog;
+		return 0;
 	}
+	int pendingSignal = _interrupts.top().signal;
+	_interrupts.top().signal = signal;
 	return pendingSignal;
 };
 

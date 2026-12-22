@@ -738,6 +738,18 @@ void DarlingServer::Server::requestProfileDump() {
 	errno = saved;
 }
 
+// A callback can throw for what a guest sends, such as a short message on a kqueue channel. The exception
+// would leave the main loop and end the server, so only the monitor goes.
+void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what) {
+	serverLog.error() << "The callback of a monitor threw (" << what << "); the monitor is dropped" << serverLog.endLog;
+	try {
+		removeMonitor(monitor);
+	} catch (const std::exception& e) {
+		// The callback may have closed its descriptor already.
+		serverLog.error() << "The monitor could not be removed (" << e.what() << ")" << serverLog.endLog;
+	}
+};
+
 void DarlingServer::Server::start() {
 	Log::ensureInitialized();
 	{
@@ -991,7 +1003,13 @@ void DarlingServer::Server::start() {
 					continue;
 				}
 
-				aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				try {
+					aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				} catch (const std::exception& e) {
+					_dropMonitorThatThrew(aliveMonitor, e.what());
+				} catch (...) {
+					_dropMonitorThatThrew(aliveMonitor, "not a std::exception");
+				}
 			}
 		}
 
