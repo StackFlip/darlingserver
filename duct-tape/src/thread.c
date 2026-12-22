@@ -182,7 +182,11 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 		if (current_thread() != NULL && current_thread() != &thread->xnu_thread) {
 			mutex_pause(timer_wait_collisions++);
 		} else {
+#if __x86_64__ || __i386__
 			__builtin_ia32_pause();
+#elif __aarch64__
+			__asm__ volatile("yield");
+#endif
 		}
 		thread_lock(&thread->xnu_thread);
 	}
