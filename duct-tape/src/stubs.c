@@ -55,10 +55,6 @@ void dtape_stub_log(const char* function_name, int safety, const char* subsectio
 		do_abort = false;
 #endif
 		kind_info = "";
-	} else if (safety < 0) {
-		log_level = dtape_log_level_error;
-		do_abort = true;
-		kind_info = " (unsafe)";
 	} else {
 		if (!log_safe_stubs) {
 			return;
