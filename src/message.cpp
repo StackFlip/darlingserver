@@ -17,6 +17,7 @@
  * along with Darling.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <darlingserver/logging.hpp>
 #include <darlingserver/message.hpp>
 #include <darlingserver/rpc-profile.hpp>
 #include <unistd.h>
@@ -25,6 +26,8 @@
 #include <new>
 #include <mutex>
 #include <system_error>
+
+static DarlingServer::Log messageLog("message");
 
 // First used after main's clone and permanent credential drop. The serving
 // parent never changes credentials or forks again; the clone child execs mldr.
@@ -694,6 +697,33 @@ void DarlingServer::MessageQueue::drainTo(std::vector<Message>& out) {
 	_hasQueued.store(false, std::memory_order_release);
 };
 
+bool DarlingServer::MessageQueue::waitsAfter(int error) {
+	switch (error) {
+		case EAGAIN:
+		case ENOBUFS:
+		case ENOMEM:
+			return true;
+		case EBADF:
+		case ENOTSOCK:
+		case EFAULT:
+			throw std::system_error(error, std::generic_category(), "Failed to send messages through socket");
+		case EPIPE:
+		case ENOENT:
+		case ECONNREFUSED:
+			// The client is gone. Nobody waits for this message.
+			return false;
+		default:
+			messageLog.error() << "Dropping outgoing message (its client gets no reply): " << strerror(error) << messageLog.endLog;
+			return false;
+	}
+};
+
+int DarlingServer::MessageQueue::retryTimeoutMs() const {
+	static constexpr int outOfMemoryMs = 2;
+	std::scoped_lock lock(_lock);
+	return (_outOfMemory && !_messages.empty()) ? outOfMemoryMs : -1;
+};
+
 bool DarlingServer::MessageQueue::trySendDirect(int socket, Message& message) {
 	if (hasQueuedFast()) {
 		return false;
@@ -725,19 +755,15 @@ bool DarlingServer::MessageQueue::trySendDirect(int socket, Message& message) {
 		if (errno == EINTR) {
 			continue;
 		}
-		if (errno == EAGAIN || errno == EWOULDBLOCK) {
-			return false;
-		}
-		if (errno == EPIPE || errno == ECONNREFUSED) {
-			return true;
-		}
-		throw std::system_error(errno, std::generic_category(), "Failed to send message directly through socket");
+		return !waitsAfter(errno);
 	}
 };
 
 bool DarlingServer::MessageQueue::sendMany(int socket) {
 	bool canSendMore = true;
 	std::scoped_lock lock(_lock);
+	const bool wasOutOfMemory = _outOfMemory;
+	_outOfMemory = false;
 	struct mmsghdr mmsgs[16];
 	size_t len = 0;
 	int ret = 0;
@@ -771,19 +797,21 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 		ret = sendmmsg(socket, mmsgs, len, MSG_DONTWAIT);
 
 		if (ret < 0) {
-			if (errno == EAGAIN) {
-				canSendMore = false;
-				break;
-			} else if (errno == EINTR) {
-				ret = 0;
-			} else if (errno == EPIPE || errno == ECONNREFUSED) {
-				// this means that peer of the first message we tried to send has died.
-				// we'll just drop that message and try the others.
+			const int err = errno;
+			if (err != EINTR) {
+				if (waitsAfter(err)) {
+					_outOfMemory = err != EAGAIN;
+					// Logged once per stall, not at every retry.
+					if (_outOfMemory && !wasOutOfMemory) {
+						messageLog.error() << "Cannot send messages (" << strerror(err) << "); retrying shortly" << messageLog.endLog;
+					}
+					canSendMore = false;
+					break;
+				}
+				// sendmmsg() reports an error only for the first message. Drop it and send the others.
 				_messages.pop_front();
-				ret = 0;
-			} else {
-				throw std::system_error(errno, std::generic_category(), "Failed to send messages through socket");
 			}
+			ret = 0;
 		}
 
 		for (size_t i = 0; i < ret; ++i) {

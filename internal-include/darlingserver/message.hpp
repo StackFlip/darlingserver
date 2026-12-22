@@ -192,6 +192,8 @@ namespace DarlingServer {
 		size_t _recvBufSize = 256;
 		size_t _recvDirty = 0;
 		std::atomic<bool> _hasQueued{false};
+		// The last sendMany() stopped with messages left because the kernel was out of memory (ENOBUFS, ENOMEM).
+		bool _outOfMemory = false;
 
 	public:
 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
@@ -203,8 +205,25 @@ namespace DarlingServer {
 		void drainTo(std::vector<Message>& out);
 
 		bool hasQueuedFast() const { return _hasQueued.load(std::memory_order_acquire); };
+		/**
+		 * Whether a message that failed to send with @p error has to wait in the queue: its destination is full
+		 * (EAGAIN) or the kernel is short of memory (ENOBUFS, ENOMEM). Throws when our own socket is unusable.
+		 * Any other error belongs to the destination, and the message is dropped.
+		 */
+		static bool waitsAfter(int error);
 		bool trySendDirect(int socket, Message& message);
+		/**
+		 * Sends queued messages from the head until the queue is empty or the socket refuses one. Returns false when
+		 * it stopped with messages left. After EAGAIN the owner waits for the socket to become writable; after ENOBUFS
+		 * or ENOMEM it must retry on a timer, see retryTimeoutMs().
+		 */
 		bool sendMany(int socket);
+		/**
+		 * How soon the owner has to call sendMany() again: a few milliseconds when the last call stopped on ENOBUFS or
+		 * ENOMEM, otherwise -1 (no limit). Nothing promises that the socket becomes writable again after those errors,
+		 * and a client waits for its reply with no time limit.
+		 */
+		int retryTimeoutMs() const;
 		// True means the budget expired before EAGAIN. Continue without waiting for another edge.
 		bool receiveMany(int socket, size_t budget = SIZE_MAX);
 

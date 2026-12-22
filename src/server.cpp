@@ -882,7 +882,10 @@ void DarlingServer::Server::start() {
 			_canWrite = _outbox.sendMany(_listenerSocket);
 		}
 
-		const bool wantListenerOut = !_canWrite;
+		// The socket itself stays writable while the kernel is short of memory. Asking for
+		// EPOLLOUT then would wake the loop at once, over and over, so a timeout retries instead.
+		const int sendRetryMs = _outbox.retryTimeoutMs();
+		const bool wantListenerOut = !_canWrite && sendRetryMs < 0;
 		if (wantListenerOut != _listenerOutArmed) {
 			struct epoll_event lsettings;
 			lsettings.data.ptr = this;
@@ -911,7 +914,12 @@ void DarlingServer::Server::start() {
 		struct epoll_event events[64];
 		// An exhausted receive budget retains the EPOLLET edge. Poll timers
 		// and monitors between batches, but only sleep after draining to EAGAIN.
-		int ret = epoll_wait(_epollFD, events, 64, (_canRead || ready || registrationReady) ? 0 : -1);
+		int ret = epoll_wait(_epollFD, events, 64, (_canRead || ready || registrationReady) ? 0 : sendRetryMs);
+
+		if (sendRetryMs >= 0) {
+			// Retry on every wakeup: other events can come more often than the timeout.
+			_canWrite = true;
+		}
 
 		if (ret < 0) {
 			if (errno == EINTR) {
@@ -1226,13 +1234,10 @@ void DarlingServer::Server::sendRawReply(const Address& address, const void* dat
 			if (errno == EINTR) {
 				continue;
 			}
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			if (MessageQueue::waitsAfter(errno)) {
 				break;
 			}
-			if (errno == EPIPE || errno == ECONNREFUSED) {
-				return;
-			}
-			throw std::system_error(errno, std::generic_category(), "Failed to send raw reply through socket");
+			return;
 		}
 	}
 
@@ -1281,13 +1286,10 @@ void DarlingServer::Server::sendRawReplyWithFd(const Address& address, const voi
 			if (errno == EINTR) {
 				continue;
 			}
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			if (MessageQueue::waitsAfter(errno)) {
 				break;
 			}
-			if (errno == EPIPE || errno == ECONNREFUSED) {
-				return;
-			}
-			throw std::system_error(errno, std::generic_category(), "Failed to send raw reply with fd through socket");
+			return;
 		}
 	}
 

@@ -78,6 +78,7 @@ struct Listener {
 			}
 			if (!_canRead && !ready && registrations.empty() && edges) break;
 			epoll_event events[64];
+			const int sendRetryMs = -1;
 #include "wait.inc"
 			assert(ret >= 0);
 			for (int i = 0; i < ret; ++i) {

@@ -45,6 +45,11 @@ namespace DarlingServer {
 		std::optional<Message> _deferredNotification = std::nullopt;
 		std::mutex _sendingMutex;
 		uint64_t _notificationCount = 0;
+		// Sends the outbox again after ENOBUFS or ENOMEM, see MessageQueue::retryTimeoutMs().
+		// Made the first time it is needed; guarded by _sendingMutex.
+		std::shared_ptr<FD> _retryTimer;
+		std::shared_ptr<Monitor> _retryMonitor;
+		bool _monitoringStopped = false;
 
 		Kqchan(std::shared_ptr<DarlingServer::Process> process);
 
@@ -57,6 +62,9 @@ namespace DarlingServer {
 		void _sendNotification();
 		void _sendDeferredNotification();
 		void _flushOutboxLocked();
+		void _armSendRetry(int milliseconds);
+		// The peer is gone: stop watching the socket and the retry timer.
+		void _stopMonitoring(std::shared_ptr<Monitor> socketMonitor);
 		void _sendMessage(Message&& msg);
 		void _sendRaw(const void* data, size_t size);
 
