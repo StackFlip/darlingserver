@@ -29,6 +29,7 @@
 #include <darlingserver/logging.hpp>
 #include <darlingserver/frame-trace.hpp>
 #include <filesystem-identity.hpp>
+#include "../xsim/fatal_frame.hpp"
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/mach-profile.h>
 #include <darlingserver/config.hpp>
@@ -3453,11 +3454,13 @@ static void logFatalSignalForensics(
 		if (!process) {
 			return;
 		}
-		uint64_t regs[21] = {};
-		if (!threadStateAddr || !process->readMemory(threadStateAddr, regs, sizeof(regs))) {
+		const bool arm64 = process->architecture() == DarlingServer::Process::Architecture::ARM64;
+		uint64_t regs[Xsim::FatalFrame::kWords] = {};
+		if (!threadStateAddr || !process->readMemory(threadStateAddr, regs, Xsim::FatalFrame::bytes(arm64))) {
 			return;
 		}
-		uint64_t rip = regs[16];
+		const auto registers = Xsim::FatalFrame::fromThreadState(regs, arm64);
+		uint64_t rip = registers.pc;
 		uint8_t insn[8] = {};
 		size_t insnLen = 0;
 		if (rip >= 4096) {
@@ -3477,11 +3480,11 @@ static void logFatalSignalForensics(
 			bytesHex << "unreadable";
 		}
 		std::string mapDesc = describeHostMapping(process->id(), rip);
-		/* Walk the System V frame-pointer chain: each frame is {saved rbp,
-		 * return address}. Bounded, and stops at the first unreadable frame,
+		/* Walk the frame-pointer chain, which has one layout on x86_64 and arm64:
+		 * each frame is {caller's frame pointer, return address}. Bounded, and stops at the first unreadable frame,
 		 * so the walk never invents a caller. */
 		std::ostringstream backtrace;
-		uint64_t frame = regs[6];
+		uint64_t frame = registers.fp;
 		for (unsigned depth = 0; depth < 8 && frame >= 4096 && (frame & 7) == 0; ++depth) {
 			uint64_t pair[2] = {};
 			if (!process->readMemory(frame, pair, sizeof(pair)) || pair[1] < 4096) {
@@ -3500,14 +3503,7 @@ static void logFatalSignalForensics(
 		    << " linux=" << linuxSignal
 		    << " code=" << sigCode
 		    << " addr=0x" << std::hex << static_cast<uint64_t>(signalAddress)
-		    << " rip=0x" << rip
-		    << " rsp=0x" << regs[7]
-		    << " rbp=0x" << regs[6]
-		    << " rax=0x" << regs[0]
-		    << " rcx=0x" << regs[2]
-		    << " rdx=0x" << regs[3]
-		    << " rdi=0x" << regs[4]
-		    << " rsi=0x" << regs[5]
+		    << registers.registers(regs)
 		    << " bytes=" << bytesHex.str()
 		    << " map=" << mapDesc
 		    << " fault_maps=" << describeFaultNeighbours(process->id(), static_cast<uint64_t>(signalAddress))
