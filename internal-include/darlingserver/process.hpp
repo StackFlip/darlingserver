@@ -191,6 +191,7 @@ namespace DarlingServer {
         void _openStartupLocked(bool witnessedExec);
         Xsim::ExecWitness _execWitness;
         uint64_t _execTransaction = 0;
+        uint64_t _execCount = 0;
         // The exec'ing thread's override, if any, becomes the new image's
         // process credential (xnu kern_fork.c:1047-1053).
         bool _execCredentialSet = false;
@@ -244,7 +245,8 @@ namespace DarlingServer {
 
 		bool _readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode, bool alreadyLocked = false, bool quiet = false) const;
 
-		void _notifyListeningKqchannels(uint32_t event, int64_t data);
+		// execCount numbers a NOTE_EXEC event, see Kqchan::Process::_execsBeforeAttach.
+		void _notifyListeningKqchannels(uint32_t event, int64_t data, uint64_t execCount = 0);
 
 #if DSERVER_EXTENDED_DEBUG
 		void _registerName(uint32_t name, uintptr_t pointer);
@@ -306,7 +308,10 @@ namespace DarlingServer {
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
 
-		void registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan);
+		/**
+		 * @param sinceFork The channel follows a tracked child (NOTE_TRACK) and sees every exec since its fork.
+		 */
+		void registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan, bool sinceFork = false);
 		void unregisterListeningKqchan(uintptr_t kqchanID);
 
 		bool waitForChildAfterFork();

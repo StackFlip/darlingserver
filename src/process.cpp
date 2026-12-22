@@ -1212,6 +1212,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 	// replaces the architecture inherited at task creation.
 
     if (didExec) {
+        ++_execCount;
         _execWitness.finish(_execTransaction);
         _execTransaction = 0;
         _execListener.reset();
@@ -1229,12 +1230,13 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 	_pendingReplacement = false;
 	_publishSandbox();
 	_wakeExecWaitersLocked();
+	const uint64_t execCount = _execCount;
 
 	lock.unlock();
 
 	if (didExec) {
 		// notify listeners that we have exec'd (i.e. been replaced)
-		_notifyListeningKqchannels(NOTE_EXEC, 0);
+		_notifyListeningKqchannels(NOTE_EXEC, 0, execCount);
 	} else {
 		// notify the parent process (if we have one) that we've arrived
 		if (auto parent = _parentProcess.lock()) {
@@ -1441,8 +1443,14 @@ dtape_task_t* DarlingServer::Process::lookupTask(bool retain, bool waitForExec) 
 	return _dtapeTask;
 }
 
-void DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {
+void DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan, bool sinceFork) {
 	std::unique_lock lock(_rwlock);
+	// Linux replaces the image at execve(), but the new image checks in later. A parent that
+	// attaches right after posix_spawn() must not see the exec that started its child as a new one.
+	if (!sinceFork) {
+		if (_execTransaction) _resolveExecLocked();
+		kqchan->_execsBeforeAttach = _execCount + ((_pendingReplacement || _replacementInProgress) ? 1 : 0);
+	}
 	uintptr_t id = static_cast<std::shared_ptr<Kqchan>>(kqchan)->_idForProcess();
 	_listeningKqchannels[id] = kqchan;
 };
@@ -1452,7 +1460,7 @@ void DarlingServer::Process::unregisterListeningKqchan(uintptr_t kqchanID) {
 	_listeningKqchannels.erase(kqchanID);
 };
 
-void DarlingServer::Process::_notifyListeningKqchannels(uint32_t event, int64_t data) {
+void DarlingServer::Process::_notifyListeningKqchannels(uint32_t event, int64_t data, uint64_t execCount) {
 	decltype(_listeningKqchannels) listeningKqchannels;
 
 	// we do NOT want to be holding our rwlock when we notify the kqchannels; that can lead to deadlocks
@@ -1465,6 +1473,10 @@ void DarlingServer::Process::_notifyListeningKqchannels(uint32_t event, int64_t 
 		auto kqchan = maybeKqchan.lock();
 
 		if (!kqchan) {
+			continue;
+		}
+
+		if (event == NOTE_EXEC && kqchan->_execsBeforeAttach >= execCount) {
 			continue;
 		}
 

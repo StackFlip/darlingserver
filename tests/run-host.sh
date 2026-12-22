@@ -44,6 +44,8 @@
 #              children that make their own user namespaces, and the libexec override rule.
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
+#   exec_event  includes registerListeningKqchan() and _notifyListeningKqchannels() cut out of
+#              <source-root>/src/process.cpp; checks which execs a kqueue reports.
 #   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
 #              checks native early completion and controlled notification lifetime ordering.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
@@ -212,6 +214,11 @@ case $test in
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"
 		$cxx $flags -pthread -DTHREAD_DISCOVERY_INC="\"$work/thread_discovery.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	exec_event)
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::registerListeningKqchan \
+			DarlingServer::Process::_notifyListeningKqchannels > "$work/exec_event.inc"
+		$cxx $flags -Wall -Wextra -Werror -DEXEC_EVENT_INC="\"$work/exec_event.inc\"" -o "$work/t" "$here/host/exec_event_test.cpp"
 		;;
 	kernel_sync)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$work/kernel_sync.inc"

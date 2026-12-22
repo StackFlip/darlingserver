@@ -879,7 +879,7 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
 
 			auto newKqchan = std::make_shared<Process>(listeningProcess, data & NOTE_PDATAMASK, _flags);
 
-			child->registerListeningKqchan(newKqchan);
+			child->registerListeningKqchan(newKqchan, true);
 			{
 				std::unique_lock newLock(newKqchan->_mutex);
 				newKqchan->_targetProcess = child;

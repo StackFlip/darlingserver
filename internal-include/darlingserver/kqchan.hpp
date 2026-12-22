@@ -138,6 +138,8 @@ namespace DarlingServer {
 		std::deque<Event> _events;
 		std::weak_ptr<DarlingServer::Process> _targetProcess;
 		bool _attached = false;
+		// Execs of the target up to this one happened before the attachment.
+		uint64_t _execsBeforeAttach = 0;
 
 		void _modify(uint32_t flags);
 		void _read();
