@@ -1553,7 +1553,8 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 	// Server sends were published at generation, even if delivery was blocked
 	// or coalesced. External Linux senders retain the handler-time fallback.
 	// Thread-directed SI_TKILL is excluded as in XNU PSIG_THREAD.
-	if (Xsim::signalNeedsHandlerPublication(code, senderPid, getpid()) && bsdSignalNumber > 0 && bsdSignalNumber < 32) {
+	if (bsdSignalNumber > 0 && bsdSignalNumber < 32 &&
+	    Xsim::signalNeedsHandlerPublication(code, bsdSignalNumber, senderPid, getpid(), _process->_sentSignals)) {
 		_process->_notifyListeningKqchannels(NOTE_SIGNAL, bsdSignalNumber);
 	}
 

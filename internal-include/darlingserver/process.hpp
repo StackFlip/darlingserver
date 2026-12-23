@@ -28,6 +28,7 @@
 #include <springboard_load_validity.hpp>
 #include <xsim-credentials.h>
 #include <proc_dirty_state.h>
+#include <process_signal.hpp>
 #include <mutex>
 #include <memory>
 #include <atomic>
@@ -400,6 +401,7 @@ namespace DarlingServer {
             const struct xsim_credential_subject*);
     private:
         std::mutex _dirtyMutex;
+        Xsim::SentSignals _sentSignals;
         struct xsim_dirty_state _dirtyState{};
 
 	};

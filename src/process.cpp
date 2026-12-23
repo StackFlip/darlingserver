@@ -2772,6 +2772,8 @@ int DarlingServer::Process::terminateRegistered(void* context, int32_t pid,
     const bool targetIsSB = target->_signedSpringBoardMain.valid() ||
         target->_executablePath.find("SpringBoard") != std::string::npos;
     std::unique_lock dirtyLock(target->_dirtyMutex);
+    // It sends SIGTERM or SIGKILL; the latter has no handler.
+    target->_sentSignals.add(SIGTERM);
     result = xsim_terminate_task(target->_dtapeTask,
         xsim_dirty_signal(&target->_dirtyState), terminate_pidfd, &fd);
     if (result > 0) target->_dirtyState.terminated = 1;
@@ -2859,10 +2861,14 @@ int DarlingServer::Process::lifecycleRegistered(void* context, int32_t pid,
             if (rawFd >= 0) ::close(rawFd);
             return lifetime == ESRCH ? -3 : -45;
         }
+        target->_sentSignals.add(signal);
         const int sent = Xsim::sendProcessSignal(fd, signal,
             xsim_linux_signal(signal), [](int) {});
         if (rawFd >= 0) ::close(rawFd);
-        if (sent) return sent;
+        if (sent) {
+            target->_sentSignals.take(signal);
+            return sent;
+        }
     }
     if (operation != 0x100) target->_dirtyState = candidate;
     const bool targetIsSB = target->_signedSpringBoardMain.valid() ||
