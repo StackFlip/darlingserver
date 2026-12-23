@@ -1589,8 +1589,20 @@ kern_return_t mach_memory_entry_access_tracking(ipc_port_t entry_port, int* acce
 	return KERN_NOT_SUPPORTED;
 };
 
+// Moves memory to the account of a task (vm_user.c). Accounts are Linux's here, so only the arguments are checked.
 kern_return_t mach_memory_entry_ownership(ipc_port_t entry_port, task_t owner, int ledger_tag, int ledger_flags) {
-	return KERN_NOT_SUPPORTED;
+	if (owner != current_task() || (ledger_flags & VM_LEDGER_FLAG_NO_FOOTPRINT) || ledger_tag == VM_LEDGER_TAG_NETWORK) {
+		// this needs an entitlement
+		return KERN_NO_ACCESS;
+	}
+	if ((ledger_flags & ~VM_LEDGER_FLAGS) || ledger_tag <= 0 || ledger_tag > VM_LEDGER_TAG_MAX) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (!IP_VALID(entry_port) || ip_kotype(entry_port) != IKOT_NAMED_ENTRY) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	vm_named_entry_t entry = (vm_named_entry_t) ip_get_kobject(entry_port);
+	return entry && !entry->is_sub_map && !entry->is_copy ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
 };
 
 kern_return_t mach_memory_entry_purgable_control(ipc_port_t entry_port, vm_purgable_t control, int* state) {

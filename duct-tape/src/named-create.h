@@ -11,6 +11,9 @@ static kern_return_t dtape_named_create(memory_object_size_t requested,
     vm_prot_t protection = permission & VM_PROT_ALL;
     *size = 0;
     *object_handle = IPC_PORT_NULL;
+    /* A ledger tag only says on whose account the memory is. Linux counts it
+     * for each process that uses it. */
+    permission &= ~MAP_MEM_LEDGER_TAGGED;
     if ((permission & ~(VM_PROT_ALL | MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE)) ||
         !(permission & MAP_MEM_NAMED_CREATE)) return KERN_NOT_SUPPORTED;
     if (!requested) return KERN_SUCCESS;
