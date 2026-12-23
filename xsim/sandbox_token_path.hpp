@@ -21,8 +21,11 @@ inline int pathPermission(const XsimSandboxCall12::OperatingCredential& c,const 
  unsigned bits=(st.st_mode>>(c.uid[3]==st.st_uid?6:group?3:0))&7;
  return (bits&needed)==unsigned(needed)?0:-13;
 }
-inline int authorizePath(long pid,long tid,const std::string& vroot,const std::string& path,std::string& normalized,bool needWrite=false) {
+inline int authorizePath(long pid,long tid,const std::string& vroot,const std::string& given,std::string& normalized,bool needWrite=false) {
  using namespace XsimSandboxCall12;
+ // "/.nofollow/<path>" is <path> without following links, as this walk does.
+ const std::string prefix="/.nofollow/";
+ const std::string path=given.compare(0,prefix.size(),prefix)==0?given.substr(prefix.size()-1):given;
  OperatingCredential before{},after{};
  if(captureOperating(pid,tid,before))return -45;
  std::string host;
@@ -75,5 +78,12 @@ inline int authorizePath(long pid,long tid,const std::string& vroot,const std::s
  close(fd);
  if(captureOperating(pid,tid,after)||!sameOperating(before,after))return -35;
  return code;
+}
+// The SANDBOX_CHECK_POSIX_READABLE and _WRITEABLE questions: may this process
+// use the file by its permission bits? 0 yes, 1 no, negative without an answer.
+inline int checkPathPermission(long pid,long tid,const std::string& vroot,const std::string& path,bool needWrite) {
+ std::string normalized;
+ int code=authorizePath(pid,tid,vroot,path,normalized,needWrite);
+ return code==-EACCES || code==-ENOENT || code==-ENOTDIR ? 1 : code;
 }
 }

@@ -244,7 +244,7 @@ bool DarlingServer::Call::processSandbox(Sandbox& call,bool tryOnly) {
      }
      // This checks the verified record, independently of its publication selector.
      // Replace this authority rule with authenticated entitlement policy later.
-     bool authority=process->_catalogMain.current(process->_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation)!=nullptr;
+     bool authority=anyoneMayIssue(klass) || process->_catalogMain.current(process->_startupIdentityLocked(),Xsim::SignatureCatalog::get().generation)!=nullptr;
      authorityBit=authority;
      if(!result)result=Service::get().issue(owner,target,targeted,klass,normalized,flags,now(),authority,
        [&](const std::string& token){return !publish || copy(w.output,token.c_str(),token.size()+1);},&refusal);
@@ -310,6 +310,9 @@ bool DarlingServer::Call::processSandbox(Sandbox& call,bool tryOnly) {
    * PID variant writes only the flags byte there and never writes +0x30, so
    * its wire contract is unchanged and nothing past the 48 copied bytes is
    * read for it. */
+  // SANDBOX_CHECK_POSIX_READABLE and _WRITEABLE also ask for the permission bits
+  // of a file. nsurlsessiond checks with it that an app may have its download.
+  constexpr uint8_t posixReadable=0x20,posixWriteable=0x40,posixFlags=posixReadable|posixWriteable;
   uint32_t control=0;
   uint32_t subjectVersion=0;
   bool auditSubject=false;
@@ -319,7 +322,7 @@ bool DarlingServer::Call::processSandbox(Sandbox& call,bool tryOnly) {
    const uint32_t trailing=uint32_t(header.reserved[3])|(uint32_t(header.reserved[4])<<8)|
     (uint32_t(header.reserved[5])<<16)|(uint32_t(header.reserved[6])<<24);
    const uint32_t subjectType=control&0xffffff00u;
-   if(trailing || (header.flags&~0x1fu))code=-78;
+   if(trailing || (header.flags&~(0x1fu|posixFlags)))code=-78;
    else if(subjectType==0) {
     if(header.pid==0 || header.pid>INT32_MAX)code=-78;
    } else if(subjectType==0x40000000u) {
@@ -412,14 +415,25 @@ bool DarlingServer::Call::processSandbox(Sandbox& call,bool tryOnly) {
     }
    }
   }
+  bool denied=false;
+  if(!code && (header.flags&posixFlags)) {
+   if(tryOnly)return false; // reads directories
+   if(header.filter!=1 || checkedOp.compare(0,5,"file-"))code=-78;
+   else {
+    const int answer=XsimTokens::checkPathPermission(subjectProcess->id(),subjectProcess->id(),subjectProcess->_cachedVchrootPath,
+     checkedArg,header.flags&posixWriteable);
+    if(answer<0)code=-78;
+    else denied=answer!=0;
+   }
+  }
   // Restrict this first backend to aligned scalar copyout, which cannot span
   // a page. Invalid addresses use the same exact-copy primitive as fileports.
   if(!code && (!header.result || header.result>UINT64_MAX-7))code=-14;
   if(!code && (header.result&7))code=-45;
   if(!code) {
-   uint64_t result=0;
+   uint64_t result=denied;
    if(!process->_readOrWriteMemory(true,header.result,&result,sizeof(result),nullptr,true))code=-14;
-   else value=1;
+   else value=!denied;
   }
   if((code==-45 || code==-78) && policy=="Sandbox" && _body.request==2) {
    static DarlingServer::Log checkLog("sandbox-check");

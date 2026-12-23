@@ -3,6 +3,7 @@
 #include "sandbox_token_path.hpp"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 
 using namespace XsimTokens;
@@ -201,7 +202,60 @@ static void testGroups() {
     assert(authorizePath(getpid(),getpid(),"","/..",normalized)==-35 && opens==2);
 }
 
+// A file check asks two questions: the sandbox's, and with these flags also
+// the one of the file's permission bits.
+static void testFilePermissions() {
+    using namespace Fixture;
+    char dir[]="/tmp/xsim-sandbox-XXXXXX";
+    assert(mkdtemp(dir));
+    const std::string root=dir, file=root+"/file", locked=root+"/locked", link=root+"/link";
+    for(auto& path: {file,locked}) {
+        int fd=open(path.c_str(),O_CREAT|O_WRONLY|O_CLOEXEC,0600);
+        assert(fd>=0 && !close(fd));
+    }
+    assert(!chmod(locked.c_str(),0400) && !symlink("file",link.c_str()));
+    const std::string uid=std::to_string(geteuid()), gid=std::to_string(getegid());
+    auto as=[&](const std::string& u) {
+        status="Uid:\t"+u+" "+u+" "+u+" "+u+"\nGid:\t"+gid+" "+gid+" "+gid+" "+gid+"\nCapEff:\t0000000000000000\nGroups:\t\n";
+        recheck.clear();
+    };
+    auto check=[&](const std::string& path,bool write) {
+        return checkPathPermission(getpid(),getpid(),"",path,write);
+    };
+    as(uid);
+    assert(check(file,false)==0 && check(file,true)==0 && check(root,true)==0);
+    assert(check(locked,false)==0);
+    if(geteuid()) assert(check(locked,true)==1);
+    // Missing below a file, and missing for reading, are denials. A link is no
+    // canonical path, so there is no answer.
+    assert(check(file+"/x",true)==1 && check(root+"/none",false)==1);
+    assert(check(link,true)<0 && check("relative",true)==1);
+    // The prefix is a request about links and no directory of its own.
+    assert(check("/.nofollow"+file,true)==0 && check("/.nofollow",false)==1);
+    std::string normalized;
+    assert(authorizePath(getpid(),getpid(),"","/.nofollow"+file,normalized,true)==0 && normalized==file);
+    assert(authorizePath(getpid(),getpid(),root,"/.nofollow/file",normalized)==0 && normalized==file);
+    // Another user has no access to a directory with mode 0700.
+    as(std::to_string(geteuid()+1));
+    status.replace(status.find("Gid:"),std::string::npos,"Gid:\t1 1 1 "+std::to_string(getegid()+1)+"\nCapEff:\t0\nGroups:\t\n");
+    assert(check(file,false)==1);
+    for(auto& path: {file,locked,link}) assert(!unlink(path.c_str()));
+    assert(!rmdir(dir));
+}
+
+static void testIssuingClasses() {
+    // An app hands its own files to Apple's services. The path check already
+    // limits these classes to files that the issuer can use itself.
+    assert(anyoneMayIssue("com.apple.app-sandbox.read") && anyoneMayIssue("com.apple.app-sandbox.read-write"));
+    for(auto klass: {"com.apple.sandbox.container","com.apple.sandbox.system-container","com.apple.webkit.extension.mach",
+                     "com.apple.webkit.extension.iokit","com.apple.tcc.kTCCServiceCamera","com.apple.app-sandbox.executable",""})
+        assert(!anyoneMayIssue(klass));
+    assert(supportedClass("com.apple.Pasteboard-readonly") && !anyoneMayIssue("com.apple.Pasteboard-readonly"));
+}
+
 int main() {
+    testFilePermissions();
+    testIssuingClasses();
     testCopyoutAndBinding();
     testThrowingCopyout();
     testExpiryAndRetirement();

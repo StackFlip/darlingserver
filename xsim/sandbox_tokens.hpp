@@ -54,13 +54,18 @@ inline bool isTccServiceClass(const std::string& klass) {
  }
  return true;
 }
+// Classes for files of the issuer. The path check limits them to files that the
+// issuer can use itself, so an app may issue them too, as on a Mac.
+inline bool anyoneMayIssue(const std::string& klass) {
+ return klass=="com.apple.app-sandbox.read" || klass=="com.apple.app-sandbox.read-write";
+}
 inline bool supportedClass(const std::string& klass) {
- return klass=="com.apple.sandbox.system-group" ||
+ return anyoneMayIssue(klass) ||
+        klass=="com.apple.Pasteboard-readonly" ||
+        klass=="com.apple.sandbox.system-group" ||
         klass=="com.apple.sandbox.system-container" ||
         klass=="com.apple.sandbox.application-group" ||
         klass=="com.apple.sandbox.container" ||
-        klass=="com.apple.app-sandbox.read" ||
-        klass=="com.apple.app-sandbox.read-write" ||
         isMachServiceClass(klass) ||
         isIokitClass(klass) ||
         isTccServiceClass(klass);
