@@ -40,6 +40,7 @@ typedef void (*dtape_hook_thread_set_pending_call_override_f)(void* thread_conte
 typedef dtape_thread_t* (*dtape_hook_thread_lookup_f)(int id, bool id_is_nsid, bool retain);
 typedef dtape_thread_t* (*dtape_hook_thread_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
 typedef dtape_thread_state_t (*dtape_hook_thread_get_state_f)(void* thread_context);
+typedef bool (*dtape_hook_thread_get_cpu_times_f)(void* thread_context, dtape_cpu_times_t* times);
 typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
 typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
 typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
@@ -54,6 +55,7 @@ typedef bool (*dtape_hook_task_write_memory_f)(void* task_context, uintptr_t rem
 typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool retain);
 typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
 typedef void (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
+typedef bool (*dtape_hook_task_get_cpu_times_f)(void* task_context, dtape_cpu_times_t* times);
 typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
 typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags);
 typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
@@ -93,6 +95,7 @@ typedef struct dtape_hooks {
 	dtape_hook_thread_lookup_f thread_lookup;
 	dtape_hook_thread_lookup_eternal_f thread_lookup_eternal;
 	dtape_hook_thread_get_state_f thread_get_state;
+	dtape_hook_thread_get_cpu_times_f thread_get_cpu_times;
 	dtape_hook_thread_send_signal_f thread_send_signal;
 	dtape_hook_thread_context_dispose_f thread_context_dispose;
 	dtape_hook_thread_eternal_id_f thread_eternal_id;
@@ -107,6 +110,7 @@ typedef struct dtape_hooks {
 	dtape_hook_task_lookup_f task_lookup;
 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
 	dtape_hook_task_get_memory_info_f task_get_memory_info;
+	dtape_hook_task_get_cpu_times_f task_get_cpu_times;
 	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
 	dtape_hook_task_allocate_pages_f task_allocate_pages;
 	dtape_hook_task_free_pages_f task_free_pages;

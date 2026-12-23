@@ -81,6 +81,13 @@ namespace DarlingServer {
 		struct MemoryInfo {
 			uint64_t virtualSize;
 			uint64_t residentSize;
+			uint64_t residentPeak;
+			/** Resident memory without a file behind it, private or shared. */
+			uint64_t internalSize;
+			/** Resident memory read from files. */
+			uint64_t externalSize;
+			/** Memory without a file behind it that was moved to swap. */
+			uint64_t swappedSize;
 			uint64_t pageSize;
 			uint64_t regionCount;
 		};

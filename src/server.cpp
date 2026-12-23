@@ -42,6 +42,9 @@
 #include <linux/futex.h>
 
 #include <darlingserver/logging.hpp>
+#include <fstream>
+#include <sstream>
+#include <string>
 
 #include "remap_linux.hpp"
 #include "region_backing.hpp"
@@ -227,6 +230,52 @@ struct DTapeHooks {
 		return static_cast<dtape_thread_state_t>(static_cast<DarlingServer::Thread*>(thread_context)->getRunState());
 	};
 
+	// Reads the CPU times in a /proc/<pid>/stat or /proc/<pid>/task/<tid>/stat file.
+	static bool readCpuTimes(const std::string& path, dtape_cpu_times_t* times) {
+		std::ifstream file(path);
+		std::string line;
+		if (!std::getline(file, line)) {
+			return false;
+		}
+		// The name, in parentheses, may contain anything. The state after it is field 3.
+		auto nameEnd = line.rfind(')');
+		if (nameEnd == std::string::npos) {
+			return false;
+		}
+		std::istringstream fields(line.substr(nameEnd + 1));
+		std::string skipped;
+		for (int field = 3; field < 14; ++field) {
+			fields >> skipped;
+		}
+		uint64_t user = 0, system = 0, started = 0;
+		fields >> user >> system;
+		for (int field = 16; field < 22; ++field) {
+			fields >> skipped;
+		}
+		if (!(fields >> started)) {
+			return false;
+		}
+
+		const uint64_t tick = 1000000 / sysconf(_SC_CLK_TCK);
+		struct timespec now;
+		clock_gettime(CLOCK_BOOTTIME, &now);
+		const uint64_t uptime = now.tv_sec * 1000000ull + now.tv_nsec / 1000;
+		times->user_us = user * tick;
+		times->system_us = system * tick;
+		times->age_us = uptime > started * tick ? uptime - started * tick : 0;
+		return true;
+	};
+
+	static bool dtape_hook_thread_get_cpu_times(void* thread_context, dtape_cpu_times_t* times) {
+		auto thread = static_cast<DarlingServer::Thread*>(thread_context);
+		auto process = thread->process();
+		return process && readCpuTimes("/proc/" + std::to_string(process->id()) + "/task/" + std::to_string(thread->id()) + "/stat", times);
+	};
+
+	static bool dtape_hook_task_get_cpu_times(void* task_context, dtape_cpu_times_t* times) {
+		return readCpuTimes("/proc/" + std::to_string(static_cast<DarlingServer::Process*>(task_context)->id()) + "/stat", times);
+	};
+
 	static int dtape_hook_thread_send_signal(void* thread_context, int signal) {
 		try {
 			static_cast<DarlingServer::Thread*>(thread_context)->sendSignal(signal);
@@ -296,6 +345,10 @@ struct DTapeHooks {
 		auto info = static_cast<DarlingServer::Process*>(task_context)->memoryInfo();
 		memory_info->virtual_size = info.virtualSize;
 		memory_info->resident_size = info.residentSize;
+		memory_info->resident_peak = info.residentPeak;
+		memory_info->internal_size = info.internalSize;
+		memory_info->external_size = info.externalSize;
+		memory_info->swapped_size = info.swappedSize;
 		memory_info->page_size = info.pageSize;
 		memory_info->region_count = info.regionCount;
 	};
@@ -585,6 +638,7 @@ struct DTapeHooks {
 		.thread_lookup = dtape_hook_thread_lookup,
 		.thread_lookup_eternal = dtape_hook_thread_lookup_eternal,
 		.thread_get_state = dtape_hook_thread_get_state,
+		.thread_get_cpu_times = dtape_hook_thread_get_cpu_times,
 		.thread_send_signal = dtape_hook_thread_send_signal,
 		.thread_context_dispose = dtape_hook_thread_context_dispose,
 		.thread_eternal_id = dtape_hook_thread_eternal_id,
@@ -599,6 +653,7 @@ struct DTapeHooks {
 		.task_lookup = dtape_hook_task_lookup,
 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
 		.task_get_memory_info = dtape_hook_task_get_memory_info,
+		.task_get_cpu_times = dtape_hook_task_get_cpu_times,
 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
 		.task_allocate_pages = dtape_hook_task_allocate_pages,
 		.task_free_pages = dtape_hook_task_free_pages,

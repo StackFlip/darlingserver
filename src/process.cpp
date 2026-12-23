@@ -1488,13 +1488,31 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryInfo");
 	}
 
-	MemoryInfo info;
-	std::ifstream file("/proc/" + std::to_string(_pid) + "/statm");
+	MemoryInfo info = {};
+	std::ifstream file("/proc/" + std::to_string(_pid) + "/status");
 
-	file >> info.virtualSize >> info.residentSize;
-
-	info.virtualSize *= sysconf(_SC_PAGESIZE);
-	info.residentSize *= sysconf(_SC_PAGESIZE);
+	// Lines such as "RssAnon:	  123456 kB". A zombie has none of them.
+	for (std::string line; std::getline(file, line);) {
+		auto colon = line.find(':');
+		if (colon == std::string::npos) {
+			continue;
+		}
+		auto name = line.substr(0, colon);
+		uint64_t size = strtoull(line.c_str() + colon + 1, nullptr, 10) * 1024;
+		if (name == "VmSize") {
+			info.virtualSize = size;
+		} else if (name == "VmHWM") {
+			info.residentPeak = size;
+		} else if (name == "VmRSS") {
+			info.residentSize = size;
+		} else if (name == "RssAnon" || name == "RssShmem") {
+			info.internalSize += size;
+		} else if (name == "RssFile") {
+			info.externalSize = size;
+		} else if (name == "VmSwap") {
+			info.swappedSize = size;
+		}
+	}
 
 	// CHECKME: can different processes have different page sizes on Linux?
 	info.pageSize = sysconf(_SC_PAGESIZE);

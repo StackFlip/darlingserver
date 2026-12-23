@@ -71,6 +71,11 @@ struct dtape_thread {
 	bool sq_local_wait;
 	bool sq_local_wait_result;
 
+	// The CPU time and age at which `cpu_usage` (THREAD_BASIC_INFO) was last worked out.
+	uint64_t cpu_usage_time_us;
+	uint64_t cpu_usage_age_us;
+	integer_t cpu_usage;
+
 	bool waiting_suspended;
 	// set (with the thread locked) when thread_unblock() ends a wait, cleared once the woken thread has picked up its
 	// wait result. while it is set, the wait has already been completed (e.g. a receive has been handed its message)

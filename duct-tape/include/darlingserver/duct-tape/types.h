@@ -34,9 +34,20 @@ typedef void (*dtape_thread_continuation_callback_f)(void* context);
 typedef struct dtape_memory_info {
 	uint64_t virtual_size;
 	uint64_t resident_size;
+	uint64_t resident_peak;
+	uint64_t internal_size;
+	uint64_t external_size;
+	uint64_t swapped_size;
 	uint64_t page_size;
 	uint64_t region_count;
 } dtape_memory_info_t;
+
+/* CPU time of a thread or of all threads of a process since it started. */
+typedef struct dtape_cpu_times {
+	uint64_t user_us;
+	uint64_t system_us;
+	uint64_t age_us;
+} dtape_cpu_times_t;
 
 typedef enum dtape_memory_protection {
 	dtape_memory_protection_none = 0,

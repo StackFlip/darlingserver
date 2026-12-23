@@ -1660,6 +1660,22 @@ kern_return_t thread_depress_abort_from_user(thread_t thread) {
 	return KERN_SUCCESS;
 };
 
+// The share of one CPU that the thread used since the last time somebody asked, of TH_USAGE_SCALE; the first time,
+// since it started. Linux counts in ticks of 10 ms, so a time shorter than that gets the last answer again.
+// Call it with the thread locked.
+static integer_t dtape_thread_cpu_usage(dtape_thread_t* thread, const dtape_cpu_times_t* times) {
+	const uint64_t shortest_us = 100000;
+	uint64_t used = times->user_us + times->system_us;
+
+	if (times->age_us >= thread->cpu_usage_age_us + shortest_us && used >= thread->cpu_usage_time_us) {
+		uint64_t usage = (used - thread->cpu_usage_time_us) * TH_USAGE_SCALE / (times->age_us - thread->cpu_usage_age_us);
+		thread->cpu_usage = usage < TH_USAGE_SCALE ? usage : TH_USAGE_SCALE;
+		thread->cpu_usage_time_us = used;
+		thread->cpu_usage_age_us = times->age_us;
+	}
+	return thread->cpu_usage;
+};
+
 kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_t thread_info_out, mach_msg_type_number_t* thread_info_count) {
 	if (!xthread || !thread_info_out || !thread_info_count) return KERN_INVALID_ARGUMENT;
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
@@ -1692,18 +1708,23 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 
 			thread_basic_info_t info = (thread_basic_info_t) thread_info_out;
 			dtape_thread_state_t thread_state = -1;
+			dtape_cpu_times_t times = {0};
+
+			// a thread that just ended, or one of the server's own, has no times
+			dtape_hooks->thread_get_cpu_times(thread->context, &times);
 
 			thread_lock(xthread);
 
+			info->cpu_usage = dtape_thread_cpu_usage(thread, &times);
+			info->system_time.seconds = times.system_us / USEC_PER_SEC;
+			info->system_time.microseconds = times.system_us % USEC_PER_SEC;
+			info->user_time.seconds = times.user_us / USEC_PER_SEC;
+			info->user_time.microseconds = times.user_us % USEC_PER_SEC;
+
 			// TODO: fill in these values properly
-			info->cpu_usage = 0;
 			info->flags = 0;
 			info->policy = 0;
 			info->sleep_time = 0;
-			info->system_time.seconds = 0;
-			info->system_time.microseconds = 0;
-			info->user_time.seconds = 0;
-			info->user_time.microseconds = 0;
 
 			info->suspend_count = xthread->user_stop_count;
 

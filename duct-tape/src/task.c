@@ -1241,7 +1241,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 
 			dtape_hooks->task_get_memory_info(task->context, &mem_info);
 
-			dtape_log_debug("%s: TODO: fetch utimeus and stimeus somehow", __FUNCTION__);
+			// the times of ended threads: see TASK_THREAD_TIMES_INFO
 			utimeus = 0;
 			stimeus = 0;
 
@@ -1309,9 +1309,12 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			}
 			*task_info_count = TASK_THREAD_TIMES_INFO_COUNT;
 
-			dtape_log_debug("%s: TODO: fetch utimeus and stimeus somehow", __FUNCTION__);
-			uint64_t utimeus = 0;
-			uint64_t stimeus = 0;
+			// Linux adds the time of threads that have ended to this. XNU reports that part as the times in
+			// TASK_BASIC_INFO, which are 0 here, so the sum of both, which programs use, is right.
+			dtape_cpu_times_t times = {0};
+			dtape_hooks->task_get_cpu_times(task->context, &times);
+			uint64_t utimeus = times.user_us;
+			uint64_t stimeus = times.system_us;
 
 			info->user_time.seconds = utimeus / USEC_PER_SEC;
 			info->user_time.microseconds = utimeus % USEC_PER_SEC;
@@ -1400,8 +1403,11 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 
 			info->page_size = meminfo.page_size;
 			info->resident_size = meminfo.resident_size;
-			info->resident_size_peak = meminfo.resident_size;
+			info->resident_size_peak = meminfo.resident_peak;
 			info->virtual_size = meminfo.virtual_size;
+			info->internal = meminfo.internal_size;
+			info->external = meminfo.external_size;
+			info->compressed = meminfo.swapped_size;
 
 			// TODO: fill in other stuff
 
@@ -1410,6 +1416,10 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			if (orig_info_count >= TASK_VM_INFO_REV1_COUNT) {
 
 				*task_info_count = TASK_VM_INFO_REV1_COUNT;
+
+				// What Xcode and apps show as the memory use of a process: memory it would
+				// not get back from a file, whether it is resident or compressed.
+				info->phys_footprint = meminfo.internal_size + meminfo.swapped_size;
 
 				if (orig_info_count >= TASK_VM_INFO_REV2_COUNT) {
 
