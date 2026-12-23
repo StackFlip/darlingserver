@@ -58,6 +58,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
+#include "../xsim/executable_boothash.hpp"
 
 static DarlingServer::Log callLog("calls");
 
@@ -82,25 +83,6 @@ inline int xsimTranslateFilesystemErrno(int error) {
 	if (error == EMFILE) return 23;
 	return error;
 }
-}
-
-extern "C" {
-typedef long (*xsim_read_at_fn)(void*, void*, int, int64_t);
-struct xsim_file_signature {
-	int64_t file_start;
-	uintptr_t blob_start;
-	size_t blob_size;
-};
-// as in xsim/codesign.h
-enum { XSIM_PAGE_SHIFT_X86_64 = 12, XSIM_PAGE_SHIFT_ARM64 = 14 };
-struct xsim_signature_info {
-	uint64_t end_offset;
-	uint8_t cdhash[20];
-	uint8_t hash_type;
-};
-long xsim_validate_file_signature(xsim_read_at_fn read_at, void* context,
-                                  const struct xsim_file_signature* signature, unsigned page_shift,
-                                  struct xsim_signature_info* info);
 }
 
 namespace {
@@ -3687,6 +3669,41 @@ void DarlingServer::Call::SetDyldInfo::processCall() {
 	}
 
 	_sendReply(code);
+};
+
+// Answers before the main executable is started; the salt and the session stay in the server. A reply other than 0 means
+// that the executable has no usable signature, for which XNU passes no string.
+void DarlingServer::Call::ExecutableBoothash::processCall() {
+	static const Xsim::BootSecret boot = Xsim::newBootSecret();
+
+	struct Work {
+		FD image;
+		Xsim::BootHash hash{};
+		bool found = false;
+	};
+	auto work = std::make_shared<Work>();
+	work->image = FD(_body.image);
+	_body.image = -1;
+	const xsim_file_signature signature{
+		static_cast<int64_t>(_body.slice_offset),
+		static_cast<uintptr_t>(_body.signature_offset),
+		static_cast<size_t>(_body.signature_size),
+	};
+	const unsigned pageShift = _header.architecture == dserver_rpc_architecture_arm64 ?
+		XSIM_PAGE_SHIFT_ARM64 : XSIM_PAGE_SHIFT_X86_64;
+
+	// reads the file, and the parser's buffer is larger than a microthread should put on its stack
+	Thread::runBlocking([work, signature, pageShift] {
+		int fd = work->image.fd();
+		work->found = fd >= 0 && Xsim::executableBootHash(xsim_linux_pread_cb, &fd, signature, pageShift, boot, work->hash);
+	});
+
+	uint64_t first = 0, second = 0;
+	uint32_t last = 0;
+	std::memcpy(&first, work->hash.data(), sizeof(first));
+	std::memcpy(&second, work->hash.data() + sizeof(first), sizeof(second));
+	std::memcpy(&last, work->hash.data() + sizeof(first) + sizeof(second), sizeof(last));
+	_sendReply(work->found ? 0 : -ENOEXEC, first, second, last);
 };
 
 void DarlingServer::Call::StopAfterExec::processCall() {

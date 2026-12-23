@@ -62,6 +62,8 @@
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
 #   main_image_arch  checks the main executables that xsim/main_image_join.hpp and proc_platform.hpp accept, for
 #              x86_64 and arm64 programs.
+#   executable_boothash  checks the value of the apple string executable_boothash (xsim/executable_boothash.hpp) with the
+#              real <source-root>/xsim/codesign.c.
 #   file_signature  links <source-root>/xsim/codesign.c, compiled unchanged; checks the hash page sizes that
 #              F_ADDFILESIGS_RETURN accepts from x86_64 and arm64 processes.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
@@ -277,6 +279,11 @@ case $test in
 		;;
 	main_image_arch)
 		$cxx $flags -I"$root/xsim" -o "$work/t" "$here/host/${test}_test.cpp" -lcrypto
+		;;
+	executable_boothash)
+		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+			-I"$root/xsim" -c -o "$work/codesign.o" "$root/xsim/codesign.c"
+		$cxx $flags -I"$root/xsim" -o "$work/t" "$here/host/${test}_test.cpp" "$work/codesign.o"
 		;;
 	file_signature)
 		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \

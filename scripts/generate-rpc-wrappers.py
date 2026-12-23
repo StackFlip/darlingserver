@@ -682,6 +682,10 @@ calls = [
   ('name', 'uint32_t'), ('expire_time', 'uint64_t'),
   ('mk_leeway', 'uint64_t'), ('mk_timer_flags', 'uint64_t'),
  ], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX),
+ # The apple string executable_boothash of the main executable about to start: its 20 bytes in memory order.
+ ('executable_boothash', [
+  ('image', '@fd'), ('slice_offset', 'uint64_t'), ('signature_offset', 'uint64_t'), ('signature_size', 'uint64_t'),
+ ], [('first', 'uint64_t'), ('second', 'uint64_t'), ('last', 'uint32_t')]),
 
 	# New upstream calls keep their snapshot numbers without shifting existing clients.
 	('fileport_makeport', [
@@ -856,6 +860,7 @@ XSIM_CALL_IDS = {
     'csops_status': 0x58530007,
     'filesystem_identity': 0x58530008,
     'mk_timer_arm_leeway': 0x58530009,
+    'executable_boothash': 0x58530014,
 }
 UPSTREAM_CALL_IDS = {
     'fileport_makeport': 90,
