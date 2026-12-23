@@ -583,8 +583,10 @@ static void handle_sigusr1(int signum) {
 #if DSERVER_ASAN
 	handle_leak_check(signum);
 #endif
+	const int saved = errno;
 	DarlingServer::Server::requestProfileDump();
 	DarlingServer::Server::requestStateDump();
+	errno = saved;
 };
 
 int main(int argc, char** argv) {
