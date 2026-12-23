@@ -229,6 +229,7 @@ struct blob_reader {
     void *context;
     uint64_t base;
     uint32_t size, eof, offset, used;
+    unsigned page_shift;
     uint8_t bytes[65536];
 };
 
@@ -304,7 +305,7 @@ static long validate_directory(struct blob_reader *r, uint32_t offset,
     if (error) return error;
     unsigned type=h[37], size=type==1||type==3?20:type==2?32:type==4?48:0;
     uint32_t hash_offset=be32(h+16), special=be32(h+24), slots=be32(h+28);
-    if (be32(h)!=CODEDIRECTORY || h[39]!=12 || !size || h[36]!=size ||
+    if (be32(h)!=CODEDIRECTORY || h[39]<12 || h[39]>r->page_shift || !size || h[36]!=size ||
         hash_offset>length || special>hash_offset/size || slots>(length-hash_offset)/size)
         return -XSIM_EBADEXEC;
     uint32_t version=be32(h+8), scatter=be32(h+44);
@@ -431,7 +432,7 @@ static long validate_blob(struct blob_reader *r, struct xsim_signature_info *inf
 }
 
 long xsim_validate_file_signature(xsim_read_at read_at, void *context,
-                                  const struct xsim_file_signature *sig,
+                                  const struct xsim_file_signature *sig, unsigned page_shift,
                                   struct xsim_signature_info *info) {
     if (!read_at || !sig || !info) return -XSIM_EINVAL;
     if (sig->blob_size>40U*1024*1024) return -XSIM_E2BIG;
@@ -445,7 +446,7 @@ long xsim_validate_file_signature(xsim_read_at read_at, void *context,
     r.read_at=read_at; r.context=context;
     r.base=(uint64_t)sig->file_start+sig->blob_start;
     r.size=(uint32_t)sig->blob_size; r.eof=r.size;
-    r.offset=0; r.used=0;
+    r.offset=0; r.used=0; r.page_shift=page_shift;
     for (uint32_t offset=0; offset<r.size;) {
         long error=fill(&r,offset);
         if (error) return error;
@@ -458,9 +459,9 @@ long xsim_validate_file_signature(xsim_read_at read_at, void *context,
     return error;
 }
 long xsim_register_file_signature(xsim_read_at read_at, void *context,
-                                  struct xsim_file_signature *sig) {
+                                  struct xsim_file_signature *sig, unsigned page_shift) {
     struct xsim_signature_info info;
-    long error=xsim_validate_file_signature(read_at,context,sig,&info);
+    long error=xsim_validate_file_signature(read_at,context,sig,page_shift,&info);
     if (!error) sig->file_start=(int64_t)info.end_offset;
     return error;
 }

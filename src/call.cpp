@@ -91,13 +91,15 @@ struct xsim_file_signature {
 	uintptr_t blob_start;
 	size_t blob_size;
 };
+// as in xsim/codesign.h
+enum { XSIM_PAGE_SHIFT_X86_64 = 12, XSIM_PAGE_SHIFT_ARM64 = 14 };
 struct xsim_signature_info {
 	uint64_t end_offset;
 	uint8_t cdhash[20];
 	uint8_t hash_type;
 };
 long xsim_validate_file_signature(xsim_read_at_fn read_at, void* context,
-                                  const struct xsim_file_signature* signature,
+                                  const struct xsim_file_signature* signature, unsigned page_shift,
                                   struct xsim_signature_info* info);
 }
 
@@ -600,13 +602,14 @@ struct FileSigCacheKey {
 	int64_t file_start;
 	uint64_t blob_start;
 	uint64_t blob_size;
+	uint32_t architecture; // decides which hash pages are accepted
 
 	bool operator==(const FileSigCacheKey& o) const {
 		return dev == o.dev && ino == o.ino && size == o.size &&
 		       mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec &&
 		       ctime_sec == o.ctime_sec && ctime_nsec == o.ctime_nsec &&
 		       file_start == o.file_start && blob_start == o.blob_start &&
-		       blob_size == o.blob_size;
+		       blob_size == o.blob_size && architecture == o.architecture;
 	}
 };
 
@@ -626,6 +629,7 @@ struct FileSigCacheKeyHash {
 		mix(static_cast<uint64_t>(k.file_start));
 		mix(k.blob_start);
 		mix(k.blob_size);
+		mix(k.architecture);
 		return static_cast<size_t>(h);
 	}
 };
@@ -652,6 +656,7 @@ FileSigCacheKey makeFileSigKey(const struct stat& st, const xsim_addfilesigs_req
 		req.file_start,
 		req.blob_start,
 		req.blob_size,
+		req.architecture,
 	};
 }
 
@@ -777,7 +782,9 @@ auto& getAddFileSigsPool() {
 				static_cast<size_t>(job.req.blob_size),
 			};
 			struct xsim_signature_info info{};
-			long rc = xsim_validate_file_signature(xsim_linux_pread_cb, &job.fd, &sig, &info);
+			const unsigned pageShift = job.req.architecture == dserver_rpc_architecture_arm64 ?
+				XSIM_PAGE_SHIFT_ARM64 : XSIM_PAGE_SHIFT_X86_64;
+			long rc = xsim_validate_file_signature(xsim_linux_pread_cb, &job.fd, &sig, pageShift, &info);
 			if (job.req.cmd == XSIM_F_ADDFILESIGS_RETURN && rc == 0 && job.hasStat && S_ISREG(job.st.st_mode)) {
 				FileSigCacheKey key = makeFileSigKey(job.st, job.req);
 				std::lock_guard<std::mutex> lock(g_fileSigCacheMutex);

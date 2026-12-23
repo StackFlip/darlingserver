@@ -60,6 +60,8 @@
 #   sent_signals  checks which signals are reported to EVFILT_SIGNAL when they are sent and which when they are handled.
 #   load_validity  checks the required toolchain and root certificate paths for lsd and SpringBoard.
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
+#   file_signature  links <source-root>/xsim/codesign.c, compiled unchanged; checks the hash page sizes that
+#              F_ADDFILESIGS_RETURN accepts from x86_64 and arm64 processes.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
 #              against tests/fixtures/codesign; also checks what tools/dc-trustcache.py writes.
 #   codesign   links <source-root>/src/codesign (the code signature parser), compiled unchanged, the host's
@@ -270,6 +272,10 @@ case $test in
 			"$here/host/${test}_test.c" "$root/src/codesign/dc_codesign.c" "$root/src/codesign/dc_entitlements.c" \
 			-lcrypto $(pkg-config --libs libxml-2.0)
 		arg=$here/fixtures/codesign
+		;;
+	file_signature)
+		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+			-I"$root/xsim" -o "$work/t" "$here/host/${test}_test.c" "$root/xsim/codesign.c"
 		;;
 	code_signing)
 		# src/code-signing.cpp and src/trust-store.cpp with the parser and duct-tape/src/csr.c, compiled
