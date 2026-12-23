@@ -637,6 +637,9 @@ void (thread_reference)(thread_t thread) {
 };
 
 void thread_deallocate(thread_t xthread) {
+	if (xthread == THREAD_NULL) {
+		return;
+	}
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	if (os_ref_release(&xthread->ref_count) > 0) {
 		return;
@@ -782,6 +785,9 @@ wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interrup
 };
 
 kern_return_t thread_terminate(thread_t xthread) {
+	if (xthread == THREAD_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 
 	if (xthread->task != kernel_task) {
@@ -1150,6 +1156,10 @@ thread_get_state_internal(
     mach_msg_type_number_t  *state_count,   /*IN/OUT*/
     boolean_t               to_user)
 {
+	if (thread == THREAD_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	dtape_thread_t* dthread = dtape_thread_for_xnu_thread(thread);
 	dtape_task_t* dtask = dtape_task_for_thread(dthread);
 	dtape_thread_user_state_t* user_state = LIST_FIRST(&dthread->user_states);
@@ -1569,14 +1579,22 @@ kern_return_t thread_abort_safely(thread_t thread) {
 	// real-time signal with SA_RESTART off.
 	//
 	// the rest is adapted from XNU's thread_abort_safely() in osfmk/kern/thread_act.c
+	kern_return_t result = KERN_SUCCESS;
+
+	if (thread == THREAD_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	thread_lock(thread);
-	if (!thread->at_safe_point || clear_wait_internal(thread, THREAD_INTERRUPTED) != KERN_SUCCESS) {
+	if (!thread->active) {
+		result = KERN_TERMINATED;
+	} else if (!thread->at_safe_point || clear_wait_internal(thread, THREAD_INTERRUPTED) != KERN_SUCCESS) {
 		if (!(thread->sched_flags & TH_SFLAG_ABORT)) {
 			thread->sched_flags |= TH_SFLAG_ABORTED_MASK;
 		}
 	}
 	thread_unlock(thread);
-	return KERN_SUCCESS;
+	return result;
 };
 
 bool dtape_thread_needs_return_cleanup(dtape_thread_t* thread) {

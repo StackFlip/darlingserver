@@ -249,12 +249,28 @@ void dtape_vm_map_destroy(vm_map_t map) {
 	free(map);
 };
 
+// A map belongs to its task and is destroyed with it, so a reference to a map must also keep the task: a call on the
+// memory of another process can still be running when that process dies.
 void vm_map_reference(vm_map_t map) {
+	if (map == VM_MAP_NULL) {
+		return;
+	}
 	os_ref_retain(&map->map_refcnt);
+	if (map != kernel_map) {
+		dtape_task_retain(map->dtape_task);
+	}
 };
 
 void vm_map_deallocate(vm_map_t map) {
+	// what the conversion of a dead task's port returns
+	if (map == VM_MAP_NULL) {
+		return;
+	}
+	dtape_task_t* task = map != kernel_map ? map->dtape_task : NULL;
 	os_ref_release_live(&map->map_refcnt);
+	if (task) {
+		dtape_task_release(task);
+	}
 };
 
 // TODO: zone-based allocations could be optimized to not just use malloc
@@ -1194,6 +1210,7 @@ static kern_return_t mach_vm_allocate_kernel_xsim_unlocked(vm_map_t map, mach_vm
 	return mach_vm_allocate_user_xsim_unlocked(map, addr, size, flags);
 };
 kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach_vm_size_t size, int flags, vm_tag_t tag) {
+ if (map == VM_MAP_NULL) return KERN_INVALID_ARGUMENT;
  dtape_named_vm_lock(map);
  kern_return_t result = mach_vm_allocate_kernel_xsim_unlocked(map, addr, size, flags, tag);
  dtape_named_vm_unlock(map); return result;
@@ -2423,6 +2440,10 @@ void dtape_finish_map_named_fast(
 }
 
 kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, vm_sync_t sync_flags) {
+	if (map == VM_MAP_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	int linux_flags = 0;
 
 	// TODO: give the Linux bits names/macros
@@ -2509,6 +2530,7 @@ static kern_return_t mach_vm_protect_xsim_unlocked(vm_map_t map, mach_vm_offset_
 	return KERN_SUCCESS;
 };
 kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
+ if (map == VM_MAP_NULL) return KERN_INVALID_ARGUMENT;
  dtape_named_vm_lock(map);
  if (map && map != kernel_map && dtape_hooks->task_named_check_protect && map->dtape_task) {
   int check_kr = dtape_hooks->task_named_check_protect(map->dtape_task->context, start, size, set_maximum != 0, (int)new_protection);
@@ -2563,6 +2585,10 @@ kern_return_t mach_vm_read_list(vm_map_t map, mach_vm_read_entry_t data_list, na
 };
 
 kern_return_t mach_vm_region(vm_map_t map, mach_vm_offset_t* address, mach_vm_size_t* size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t* count, mach_port_t* object_name) {
+	if (map == VM_MAP_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	switch (flavor) {
 		case VM_REGION_BASIC_INFO:
 		case VM_REGION_BASIC_INFO_64: {
@@ -2660,6 +2686,10 @@ region_info_out:
 };
 
 kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, mach_vm_size_t* size, uint32_t* depth, vm_region_recurse_info_t info, mach_msg_type_number_t* infoCnt) {
+	if (map == VM_MAP_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	kern_return_t kr = KERN_FAILURE;
 	dtape_memory_region_info_t region_info;
 
