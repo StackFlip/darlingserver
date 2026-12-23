@@ -1406,6 +1406,7 @@ static int dtape_linux_protection(vm_prot_t protection) {
 #include "named-copy.h"
 #include "named-create.h"
 #include "memory-entry-share.h"
+#include "memory-entry-extent.h"
 
 static kern_return_t dtape_alloc_named_entry_port_ex(
 	boolean_t make_copy,
@@ -1475,15 +1476,33 @@ static kern_return_t dtape_alloc_named_entry_port(
 		backing_offset, backing_maj, backing_min, backing_ino, out_handle);
 }
 
+// The page size of the program that owns `map`
+static uint64_t dtape_map_page_size(vm_map_t map) {
+	const uint64_t server_page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+#if __aarch64__
+	return server_page_size;
+#else
+	return xsim_task_page_size(map->dtape_task && map->dtape_task->architecture == dserver_rpc_architecture_arm64, server_page_size);
+#endif
+}
+
+// Whether one mapping covers the whole extent; `region` is that mapping
+static bool dtape_region_covers(vm_map_t map, const struct xsim_entry_extent* extent, uint64_t page_size, dtape_memory_region_info_t* region) {
+	return dtape_hooks->task_get_memory_region_info(map->dtape_task->context, extent->start, region) &&
+		region->start_address <= extent->start &&
+		region->start_address + region->page_count * page_size >= extent->start + extent->size;
+}
+
 static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, memory_object_size_t* size, memory_object_offset_t offset, vm_prot_t permission, ipc_port_t* object_handle, ipc_port_t parent_entry) {
 	memory_object_size_t requested = *size;
 	vm_prot_t protections = permission & VM_PROT_ALL;
 	bool make_copy = (permission & MAP_MEM_VM_COPY) != 0;
 	uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
 	uint64_t map_start, map_end, map_size, region_end;
+	struct xsim_entry_extent extent, server_extent;
 	dtape_memory_region_info_t region;
 	ipc_port_t handle = IPC_PORT_NULL;
-	int fd;
+	int fd, copy_fd = -1;
 
 	/* XNU vm_memory_entry.c:114-135 clears both outputs on every failure.
 	 * MIG owns these local output pointers, not client memory. */
@@ -1510,19 +1529,32 @@ static kern_return_t _mach_make_memory_entry_xsim_unlocked(vm_map_t target_map, 
 		return KERN_NOT_SUPPORTED;
 	}
 
-	if (requested == 0 || __builtin_add_overflow(offset, requested, &map_end) || __builtin_add_overflow(map_end, page_size - 1, &map_end)) {
+	/* XNU rounds to the pages of the target map, and a receiver maps whole pages of its own: an entry that ends at a
+	 * smaller server page is too small for it (memory-entry-extent.h). */
+	if (!xsim_entry_extent(offset, requested, dtape_map_page_size(target_map), &extent) ||
+	    !xsim_entry_extent(offset, requested, page_size, &server_extent)) {
 		return KERN_INVALID_ARGUMENT;
 	}
-	map_start = offset & ~(page_size - 1);
-	map_end &= ~(page_size - 1);
-	map_size = map_end - map_start;
+	/* A file or fixed mapping may still end inside a page of the program: then only the server's pages are there. A copy
+	 * needs readable memory, which can be several mappings; sharing needs one mapping. */
+	if (extent.size != server_extent.size) {
+		if (make_copy) {
+			copy_fd = dtape_named_copy_fd(target_map, extent.start, extent.size);
+			if (copy_fd < 0) extent = server_extent;
+		} else if (!dtape_region_covers(target_map, &extent, page_size, &region)) {
+			extent = server_extent;
+		}
+	}
+	map_start = extent.start;
+	map_size = extent.size;
+	map_end = map_start + map_size;
 
 	uint32_t backing_maj = 0, backing_min = 0;
 	uint64_t backing_ino = 0;
 	uint64_t entry_backing_offset = 0;
 
 	if (make_copy) {
-		fd = dtape_named_copy_fd(target_map, map_start, map_size);
+		fd = copy_fd >= 0 ? copy_fd : dtape_named_copy_fd(target_map, map_start, map_size);
 		if (fd < 0) {
 			if (!dtape_hooks->task_get_memory_region_info(target_map->dtape_task->context, map_start, &region)) {
 				return KERN_INVALID_ADDRESS;
@@ -1720,13 +1752,14 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
 	return KERN_INVALID_ARGUMENT;
 };
 
-static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance, vm_prot_t* effective_max_out) {
+static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance, vm_prot_t* effective_max_out, uint64_t* mapped_size_out) {
 	/* A successful reply must describe an actual mapping. Only a named entry
 	 * with a Darling backing descriptor has one here; anonymous mappings
 	 * through the server and other memory objects stay unsupported. */
 	vm_named_entry_t entry;
 	uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
-	uint64_t map_size, map_end, byte_offset, page_offset, within_page;
+	uint64_t map_size, byte_offset, page_offset, within_page;
+	struct xsim_entry_mapping mapping;
 	uintptr_t hint = 0, result;
 	dtape_memory_flags_t map_flags = dtape_memory_flag_none;
 	int fd, temporary = -1;
@@ -1777,13 +1810,12 @@ static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mac
 		return KERN_NOT_SUPPORTED;
 	}
 	if (__builtin_add_overflow(offset, (flags & VM_FLAGS_RETURN_DATA_ADDR) ? entry->data_offset : 0, &byte_offset) ||
-	    __builtin_add_overflow(byte_offset, initial_size, &map_end) || map_end > entry->size ||
-	    __builtin_add_overflow(map_end, page_size - 1, &map_end)) {
+	    !xsim_entry_mapping(byte_offset, initial_size, entry->size, dtape_map_page_size(target_map), page_size, &mapping)) {
 		return KERN_INVALID_ARGUMENT;
 	}
-	page_offset = byte_offset & ~(page_size - 1);
-	within_page = byte_offset & (page_size - 1);
-	map_size = (map_end & ~(page_size - 1)) - page_offset;
+	page_offset = mapping.offset;
+	within_page = mapping.within;
+	map_size = mapping.size;
 
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
 		if (*address & (page_size - 1)) {
@@ -1822,6 +1854,9 @@ static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mac
 	if (effective_max_out) {
 		*effective_max_out = max_protection;
 	}
+	if (mapped_size_out) {
+		*mapped_size_out = map_size;
+	}
 	/* The generated kernel stub (_Xmach_vm_map_external) releases the
 	 * request's copied send right itself after KERN_SUCCESS. */
 	return KERN_SUCCESS;
@@ -1841,10 +1876,10 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
   if (!tracking) {dtape_named_vm_unlock(target_map); return KERN_RESOURCE_SHORTAGE;}
  }
  vm_prot_t effective_max = max_protection;
- kern_return_t result = mach_vm_map_external_xsim_unlocked(target_map, address, initial_size, mask, flags, port, offset, copy, cur_protection, max_protection, inheritance, &effective_max);
+ uint64_t map_rounded = 0;
+ kern_return_t result = mach_vm_map_external_xsim_unlocked(target_map, address, initial_size, mask, flags, port, offset, copy, cur_protection, max_protection, inheritance, &effective_max, &map_rounded);
 	if (result == KERN_SUCCESS) {
 		uint64_t map_base = *address & ~4095ULL;
-		uint64_t map_rounded = (initial_size + (*address & 4095ULL) + 4095ULL) & ~4095ULL;
 		if (dtape_hooks->task_named_add && target_map->dtape_task) {
 			dtape_hooks->task_named_add(target_map->dtape_task->context, map_base, map_rounded, effective_max);
 		} else {
@@ -2148,19 +2183,16 @@ int dtape_task_map_named_fast(
 		}
 		uint64_t page_size = dtape_cached_page_size();
 		uint64_t byte_offset = 0;
-		uint64_t map_end = 0;
-		if (initial_size == 0 ||
-		    __builtin_add_overflow(offset, fd_entry->data_offset, &byte_offset) ||
-		    __builtin_add_overflow(byte_offset, initial_size, &map_end) ||
-		    map_end > fd_entry->size ||
-		    __builtin_add_overflow(map_end, page_size - 1, &map_end)) {
+		struct xsim_entry_mapping mapping;
+		if (__builtin_add_overflow(offset, fd_entry->data_offset, &byte_offset) ||
+		    !xsim_entry_mapping(byte_offset, initial_size, fd_entry->size, dtape_map_page_size(target_map), page_size, &mapping)) {
 			ip_unlock(candidate);
 			is_write_unlock(space);
 			return KERN_NOT_SUPPORTED;
 		}
-		uint64_t page_offset = byte_offset & ~(page_size - 1);
-		uint64_t within_page = byte_offset & (page_size - 1);
-		uint64_t map_size = (map_end & ~(page_size - 1)) - page_offset;
+		uint64_t page_offset = mapping.offset;
+		uint64_t within_page = mapping.within;
+		uint64_t map_size = mapping.size;
 		if (map_size == 0) {
 			ip_unlock(candidate);
 			is_write_unlock(space);
@@ -2303,16 +2335,16 @@ int dtape_task_map_named_fast(
 		return KERN_NOT_SUPPORTED;
 	}
 
-	uint64_t byte_offset = 0, map_end = 0;
+	uint64_t byte_offset = 0;
+	struct xsim_entry_mapping mapping;
 	if (__builtin_add_overflow(offset, (flags & VM_FLAGS_RETURN_DATA_ADDR) ? entry->data_offset : 0, &byte_offset) ||
-	    __builtin_add_overflow(byte_offset, initial_size, &map_end) || map_end > entry->size ||
-	    __builtin_add_overflow(map_end, page_size - 1, &map_end)) {
+	    !xsim_entry_mapping(byte_offset, initial_size, entry->size, dtape_map_page_size(target_map), page_size, &mapping)) {
 		ipc_port_release_send(port);
 		return KERN_INVALID_ARGUMENT;
 	}
-	uint64_t page_offset = byte_offset & ~(page_size - 1);
-	uint64_t within_page = byte_offset & (page_size - 1);
-	uint64_t map_size = (map_end & ~(page_size - 1)) - page_offset;
+	uint64_t page_offset = mapping.offset;
+	uint64_t within_page = mapping.within;
+	uint64_t map_size = mapping.size;
 	if (map_size == 0 || map_size > reserved_size || reserved_addr > UINT64_MAX - map_size) {
 		ipc_port_release_send(port);
 		return KERN_NOT_SUPPORTED;

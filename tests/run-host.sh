@@ -64,6 +64,8 @@
 #              x86_64 and arm64 programs.
 #   executable_boothash  checks the value of the apple string executable_boothash (xsim/executable_boothash.hpp) with the
 #              real <source-root>/xsim/codesign.c.
+#   memory_entry_extent  header-only: includes duct-tape/src/memory-entry-extent.h; checks the pages an entry covers for
+#              4 KiB and 16 KiB programs, and the ranges that are refused.
 #   file_signature  links <source-root>/xsim/codesign.c, compiled unchanged; checks the hash page sizes that
 #              F_ADDFILESIGS_RETURN accepts from x86_64 and arm64 processes.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
@@ -284,6 +286,10 @@ case $test in
 		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
 			-I"$root/xsim" -c -o "$work/codesign.o" "$root/xsim/codesign.c"
 		$cxx $flags -I"$root/xsim" -o "$work/t" "$here/host/${test}_test.cpp" "$work/codesign.o"
+		;;
+	memory_entry_extent)
+		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -Wall -Werror \
+			-I"$root/duct-tape/src" -o "$work/t" "$here/host/${test}_test.c"
 		;;
 	file_signature)
 		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
