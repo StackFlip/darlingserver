@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <mach/vm_types.h>
+#include <mach/mach_types.h>
+#include <mach/message.h>
 #include <os/refcnt.h>
 #include <sys/tree.h>
 
@@ -15,6 +17,12 @@ typedef struct dtape_map_shared_descriptor {
 	os_refcnt_t refcount;
 	int memfd;
 	uint64_t size;
+	// identity of the memfd (what the host reports for a mapping of it); used to find the
+	// descriptor behind an existing mapping. Only valid if `identified`.
+	RB_ENTRY(dtape_map_shared_descriptor) identity_link;
+	uint64_t device;
+	uint64_t inode;
+	bool identified;
 } dtape_map_shared_descriptor_t;
 
 typedef struct dtape_map_shared_entry {
@@ -23,6 +31,8 @@ typedef struct dtape_map_shared_entry {
 	uint64_t size;
 	uint64_t page_offset;
 	dtape_map_shared_descriptor_t* descriptor;
+	// tells this entry apart from a later one at the same address
+	uint64_t serial;
 } dtape_map_shared_entry_t;
 
 typedef RB_HEAD(dtape_map_shared_entry_head, dtape_map_shared_entry) dtape_map_shared_entry_head_t;
@@ -49,6 +59,10 @@ struct _vm_map {
 	struct dtape_task* dtape_task;
 	dtape_map_shared_entry_head_t shared_entries;
 	dtape_mutex_t shared_entry_lock;
+	uint64_t shared_entry_serial;
+	size_t shared_entry_count;
+	// an insert that brings the count to this checks every entry (see dtape_map_insert_shared_entry())
+	size_t shared_entry_sweep_at;
  dtape_mutex_t named_vm_lock;
  dtape_named_mapping_t* named_mappings;
 	dtape_backing_cache_entry_t* backing_cache;
@@ -87,6 +101,19 @@ struct vm_map_copy {
 
 void dtape_memory_init(void);
 vm_map_t dtape_vm_map_create(struct dtape_task* task);
+bool dtape_vm_map_inherit_shared_entries(vm_map_t map, vm_map_t parent_map);
 void dtape_vm_map_destroy(vm_map_t map);
+
+/*
+ * map-explicit forms of the kernel copyout helpers.
+ *
+ * The historical copyout()/copyoutmsg() resolve the destination map from current_map(),
+ * which is only correct when the ambient thread is the receiver. The kqchan Mach-port
+ * read path runs on a kernelAsync microthread on behalf of a guest thread, so the
+ * receive copyout must name the requester's map explicitly. The ambient entrypoints
+ * forward current_map() and keep their signatures for all other callers.
+ */
+int dtape_copyout_on_map(vm_map_t map, const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes);
+int dtape_copyoutmsg_on_map(vm_map_t map, const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_MEMORY_H_

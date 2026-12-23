@@ -18,6 +18,8 @@
 #   stack_pool links the real StackPool with native mappings; checks bounded retention and reuse.
 #   monitor_registration includes the monitor registry and Monitor methods cut out of
 #              <source-root>/src/server.cpp, with native epoll, descriptors and allocation failures.
+#   vchroot    includes the real getter, setter, RPC methods and generated destructor;
+#              checks replacement failures and path replies with native descriptors.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
@@ -37,8 +39,16 @@
 #   launchd_handshake  includes sendReadyByte() and readReadyByte() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   fatal_frame  checks where xsim/fatal_frame.hpp finds the program counter and frames of x86_64 and arm64 threads.
+#   arm64_step  links <source-root>/duct-tape/src/arm64-step.c, compiled unchanged.
+#   rpc_ring   links <source-root>/rpc/rpc-ring-memory.c, compiled unchanged.
+#   overlay_usable  includes overlayIsUsable() cut out of <source-root>/src/darlingserver.cpp
+#              (tests/host/extract-static.sh): injected errors, and real overlays in a new user namespace.
 #   guest_core_limit  includes guestCoreLimit() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh) and crashes a child under the limit it gives.
+#   hw_breakpoints  links <source-root>/src/hw-breakpoints.cpp, compiled unchanged; arms real perf breakpoint events
+#              on itself where the host allows them, and skips those checks where it does not.
+#   socket_path_length  includes checkSocketPathLength() cut out of <source-root>/src/server.cpp
+#              (tests/host/extract-static.sh); paths under, at and over the sun_path limit.
 #   prefix_setup  links <source-root>/src/prefix-setup.cpp, compiled unchanged, and runs it as the
 #              current (unprivileged) user in a private directory.
 #   run_mode  links <source-root>/src/run-mode.cpp, compiled unchanged; checks the mode decision, in
@@ -150,6 +160,13 @@ case $test in
 		"$here/host/extract-static.sh" "$root/src/kqchan.cpp" DarlingServer::Kqchan::MachPort::_tryDrain >> "$work/drain.inc"
 		$cxx $flags -I"$work" -o "$work/t" "$here/host/kqchan_try_test.cpp"
 		;;
+	vchroot)
+		sh "$here/host/vchroot-inc.sh" "$root" "$work/vchroot"
+		$cxx $flags -Wall -Wextra -Werror -pthread -I"$work/vchroot/include" \
+			-DVCHROOT_PROCESS_INC="\"$work/vchroot/process.inc\"" -DVCHROOT_CALL_INC="\"$work/vchroot/call.inc\"" \
+			-DVCHROOT_DESTRUCTOR_INC="\"$work/vchroot/destructor.inc\"" -DVCHROOT_UTILITY_SOURCE="\"$root/src/utility.cpp\"" \
+			-o "$work/t" "$here/host/vchroot_test.cpp"
+		;;
 	kqchan_send_stall)
 		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
 		sh "$here/host/kqchan-send-inc.sh" "$root" "$work/kqchan_send.inc"
@@ -163,7 +180,7 @@ case $test in
 	registration)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
 		echo '#define LIBEXEC_PATH "/usr/local/libexec/darling"' > "$work/darling-config.h"
-		$cxx $flags -I"$work" -pthread -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" \
+		$cxx $flags -I"$work" -I"$root/include" -pthread -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" \
 			-o "$work/t" "$here/host/registration_test.cpp" "$root/src/utility.cpp"
 		;;
 	call_*)
@@ -173,7 +190,7 @@ case $test in
 			"$here/host/extract-static.sh" "$root/src/call.cpp" sendVmFastReply handleMachPortDeallocateBatch > "$work/call_batch.inc"
 			batch_flags="-I$root/include -DCALL_BATCH_INC=\"$work/call_batch.inc\""
 		fi
-		$cxx $flags $batch_flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+		$cxx $flags $batch_flags -I"$here/host" -I"$root/include" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)
@@ -213,9 +230,29 @@ case $test in
 	fatal_frame)
 		$cxx $flags -I"$root/xsim" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
+	arm64_step)
+		$cc -std=gnu11 -Wall -Wextra -g -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+			-I"$root/duct-tape/internal-include" -o "$work/t" "$here/host/${test}_test.c" "$root/duct-tape/src/arm64-step.c"
+		;;
+	rpc_ring)
+		$cc -std=gnu11 -Wall -Wextra -g -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+			-I"$root/include" -I"$root/internal-include" -o "$work/t" "$here/host/${test}_test.c" "$root/rpc/rpc-ring-memory.c"
+		;;
+	overlay_usable)
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable > "$work/overlay_usable.inc"
+		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
 	guest_core_limit)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" guestCoreLimit > "$work/guest_core_limit.inc"
 		$cxx $flags -DGUEST_CORE_LIMIT_INC="\"$work/guest_core_limit.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	socket_path_length)
+		"$here/host/extract-static.sh" "$root/src/server.cpp" DarlingServer::checkSocketPathLength > "$work/socket_path_length.inc"
+		$cxx $flags -DSOCKET_PATH_LENGTH_INC="\"$work/socket_path_length.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	hw_breakpoints)
+		$cxx $flags -Wall -Wextra -Werror -I"$root/duct-tape/include" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/hw-breakpoints.cpp"
 		;;
 	prefix_setup)
 		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"

@@ -59,23 +59,15 @@ void xsim_mach_aux_begin_receive(void)
     if (ctx) ctx->receiving = true;
 }
 
-bool xsim_mach_aux_too_large(ipc_kmsg_t kmsg, thread_t receiver, uint32_t main_size)
+bool xsim_mach_aux_too_large(ipc_kmsg_t kmsg, thread_t receiver)
 {
     struct xsim_mach_aux_context* ctx = context(receiver);
     if (!ctx || !ctx->receiving) return false; /* genuine legacy omission */
     ctx->required_aux_size = kmsg->ikm_aux_size;
-    if (ctx->linear)
-        return main_size > ctx->main_capacity || kmsg->ikm_aux_size > ctx->main_capacity - main_size;
     return ctx->recv_aux_size && kmsg->ikm_aux_size > ctx->recv_aux_size;
 }
 
-uint32_t xsim_mach_aux_linear_size(ipc_kmsg_t kmsg)
-{
-    struct xsim_mach_aux_context* ctx = context(current_thread());
-    return ctx && ctx->receiving && ctx->linear ? kmsg->ikm_aux_size : 0;
-}
-
-mach_msg_return_t xsim_mach_aux_copyout(ipc_kmsg_t kmsg, uint64_t main_address, uint32_t main_size)
+mach_msg_return_t xsim_mach_aux_copyout(ipc_kmsg_t kmsg)
 {
     struct xsim_mach_aux_context* ctx = context(current_thread());
     if (!ctx) return MACH_MSG_SUCCESS; /* omit only on actual consumption */
@@ -83,9 +75,6 @@ mach_msg_return_t xsim_mach_aux_copyout(ipc_kmsg_t kmsg, uint64_t main_address, 
     uint32_t capacity;
     if (!ctx->receiving) { /* genuine send failure pseudo-copyout */
         address = ctx->send_aux; capacity = ctx->send_aux_size;
-    } else if (ctx->linear) {
-        address = main_address + main_size;
-        capacity = ctx->main_capacity >= main_size ? ctx->main_capacity - main_size : 0;
     } else {
         address = ctx->recv_aux; capacity = ctx->recv_aux_size;
     }
@@ -94,7 +83,6 @@ mach_msg_return_t xsim_mach_aux_copyout(ipc_kmsg_t kmsg, uint64_t main_address, 
     void* bytes = kmsg->ikm_aux_data;
     uint32_t size = kmsg->ikm_aux_size;
     if (!size) {
-        if (ctx->linear) return MACH_MSG_SUCCESS;
         if (capacity < sizeof(eof)) return MACH_MSG_SUCCESS;
         bytes = &eof; size = sizeof(eof);
     }
@@ -123,7 +111,6 @@ kern_return_t xsim_mach_msg_aux(task_t task, uint64_t message, uint32_t option,
     struct xsim_mach_aux_context ctx = {
         .send_msg = message, .send_aux = send_aux, .send_aux_size = send_aux_size,
         .recv_aux = receive_aux, .recv_aux_size = receive_aux_size,
-        .main_capacity = receive_size,
     };
     struct xsim_mach_aux_context* previous = actual->mach_aux_context;
     actual->mach_aux_context = &ctx;

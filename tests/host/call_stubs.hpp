@@ -6,6 +6,7 @@
 #include <darlingserver/registration.hpp>
 #include <poll.h>
 #include <darlingserver/rpc-profile.hpp>
+#include <darlingserver/rpc-ring.h>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -40,12 +41,13 @@ enum : uint32_t {
 	dserver_callnum_main_image_commit = 9,
 	dserver_callnum_csops_status = 10,
 	dserver_callnum_filesystem_identity = 11,
+	dserver_callnum_host_self_trap = 12,
 	dserver_callnum_s2c = 0xdead,
 	dserver_callnum_push_reply = 0xbadca11,
 	dserver_callnum_dbg = 0x80000003U
 };
-#define DSERVER_VALID_CALLNUM_CASES case dserver_callnum_checkin: case dserver_callnum_dummy: case dserver_callnum_sigprocess: case dserver_callnum_dbg:
-#define DSERVER_CONSTRUCT_CASES CALL_CASE(dummy, DummyCall) CALL_CASE(sigprocess, SigprocessCall) CALL_CASE(dbg, DbgCall)
+#define DSERVER_VALID_CALLNUM_CASES case dserver_callnum_checkin: case dserver_callnum_dummy: case dserver_callnum_sigprocess: case dserver_callnum_host_self_trap: case dserver_callnum_dbg:
+#define DSERVER_CONSTRUCT_CASES CALL_CASE(dummy, DummyCall) CALL_CASE(sigprocess, SigprocessCall) CALL_CASE(host_self_trap, HostSelfCall) CALL_CASE(dbg, DbgCall)
 
 constexpr uint32_t XSIM_DSERVER_CALLNUM_ADDFILESIGS = 0x5853000AU;
 constexpr uint32_t XSIM_DSERVER_CALLNUM_PROC_VERIFY_ID = 0x5853000BU;
@@ -62,6 +64,7 @@ typedef struct { uint32_t number; pid_t pid; pid_t tid; uint32_t architecture; }
 typedef struct { uint32_t number; int32_t code; } dserver_rpc_replyhdr_t;
 typedef struct { dserver_rpc_callhdr_t header; struct { int lifetime_listener_pipe; uint64_t stack_hint; bool is_fork; int parent_pid; } body; } dserver_rpc_call_checkin_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dummy_t;
+typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_host_self_trap_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dbg_t;
 // the sigprocess call as scripts/generate-rpc-wrappers.py lays it out
 typedef struct { dserver_rpc_callhdr_t header; struct {
@@ -124,7 +127,7 @@ namespace DarlingServer {
 		std::vector<char>& data() { return bytes; }
 		pid_t pid() const { return kernelPid; }
 		uid_t uid() const { return kernelUid; }
-		Address address() const { return addr; }
+		const Address& address() const { return addr; }
 		void setAddress(Address a) { addr = a; }
 		std::vector<int> descriptors() const { std::vector<int> r; for (int fd : fds) if (fd != -1) r.push_back(fd); return r; }
 		size_t descriptorCount() const { size_t n = 0; for (int fd : fds) if (fd != -1) ++n; return n; }
@@ -270,6 +273,7 @@ namespace DarlingServer {
 
 	struct Call {
 		RpcProfile profile;
+		uint32_t _rpcRingOffer = 0;
 		enum class Number { InterruptEnter, Other };
 		virtual ~Call() = default;
 		virtual Number number() const { return Number::Other; }
@@ -308,6 +312,9 @@ namespace DarlingServer {
 	struct Call::MachMsgOverwrite : Call {
 		InlineMachMsgState st{};
 		InlineMachMsgState& mutableInlineMachState() { return st; }
+	};
+	struct HostSelfCall : Call {
+		HostSelfCall(std::shared_ptr<Thread>, dserver_rpc_call_host_self_trap_t*, Message&&) {}
 	};
 	struct DbgCall : Call {
 		DbgCall(std::shared_ptr<Thread>, dserver_rpc_call_dbg_t*, Message&&) {}

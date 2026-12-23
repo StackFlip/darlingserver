@@ -28,7 +28,11 @@
 #include <condition_variable>
 #include <stack>
 #include <queue>
+#include <atomic>
 #include <deque>
+#include <optional>
+#include <ostream>
+#include <vector>
 
 #include <darlingserver/message.hpp>
 #include <darlingserver/duct-tape.h>
@@ -67,6 +71,8 @@ namespace DarlingServer {
 	class Process;
 	class Call;
 	struct InlineMachMsgState;
+
+	class RpcRingLane;
 
 	class Thread: public std::enable_shared_from_this<Thread>, public Loggable {
 		friend class Process;
@@ -108,6 +114,15 @@ namespace DarlingServer {
 		std::shared_ptr<Call> _pendingCall;
 		Address _address;
 		mutable std::mutex _rwlock;
+		// Held by the spawning thread until its child or exec checkout takes the prepared actions.
+		struct PendingSpawnPorts {
+			uint64_t ticket;
+			dtape_spawn_port_actions_t* actions;
+			pid_t originPID;
+			FD origin;
+		};
+		std::optional<PendingSpawnPorts> _spawnPorts;
+		dtape_spawn_port_actions_t* _takeSpawnPortsLocked();
 		StackPool::Stack _stack;
 #if DSERVER_ASAN
 		void* _asanFakeStack = nullptr;
@@ -119,6 +134,9 @@ namespace DarlingServer {
 		ucontext_t _resumeContext;
 #endif
 		dtape_thread_t* _dtapeThread;
+		// Worker-local recipient of remote memory operations during channel copyout.
+		std::shared_ptr<Thread> _channelMemoryTarget;
+		dtape_thread_t* retainDuctTapeThread();
 		std::function<void()> _continuationCallback = nullptr;
 		std::function<void()> _currentContinuation;
 		bool _running = false;
@@ -126,12 +144,16 @@ namespace DarlingServer {
 		std::shared_ptr<Call> _activeCall = nullptr;
 		std::shared_ptr<void> _blockingWork;
 		std::weak_ptr<Thread> _impersonator;
+		// CLOCK_MONOTONIC time at which `_activeCall` became active, for the state dump; guarded by `_rwlock`
+		uint64_t _activeCallSinceNs = 0;
+		std::shared_ptr<RpcRingLane> _rpcRingLane;
+		void _publishRingReplyLocked(const std::shared_ptr<RpcRingLane>& lane, Message&& reply);
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
 		struct S2CChannel;
 		// Leaf lock for the two members below.
-		std::mutex _s2cMutex;
+		mutable std::mutex _s2cMutex;
 		std::shared_ptr<S2CChannel> _s2cChannel;
 		bool _s2cRetired = false;
 		std::condition_variable_any _runningCondvar;
@@ -167,6 +189,8 @@ namespace DarlingServer {
 #endif
 			std::function<void()> continuation;
 			int signal = 0;
+			// `_activeCallSinceNs` of the call that was interrupted; the handler's own calls overwrite the thread's stamp
+			uint64_t interruptedCallSinceNs = 0;
 		};
 		std::stack<InterruptContext> _interrupts;
 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
@@ -231,10 +255,15 @@ namespace DarlingServer {
 		Thread& operator=(Thread&&) = delete;
 
 		std::shared_ptr<Process> process() const;
+		bool fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
+		    dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData, bool* hasMoreEvents);
 
 		std::shared_ptr<Call> pendingCall() const;
 		void setPendingCall(std::shared_ptr<Call> newPendingCall);
 		bool trySetInlineCall(std::shared_ptr<Call> newPendingCall);
+		bool attachRpcRingLane(const std::shared_ptr<RpcRingLane>& lane);
+		bool armRingCall(const std::shared_ptr<Call>& call, const std::shared_ptr<RpcRingLane>& lane);
+		void dropRpcRingLane(const RpcRingLane* expected = nullptr);
 
 		std::shared_ptr<Call> activeCall() const;
 		void deactivateCall(std::shared_ptr<Call> expectedCall);
@@ -335,6 +364,17 @@ namespace DarlingServer {
 		 */
 		void notifyDead();
 		bool isDead() const;
+
+		/**
+		 * Writes what this thread has outstanding, for the runtime state dump. Never blocks: if `_rwlock` is held it
+		 * writes only the identity fields.
+		 *
+		 * The interrupt fields describe the INNERMOST entry only, since `_interrupts` is a stack and cannot be
+		 * iterated. With `interrupts` greater than 1 there are parked calls and saved replies in the outer entries
+		 * that are not shown, so `topSavedReplies` plus `pendingSavedReplies` is a lower bound on the replies the
+		 * server is holding, never a total.
+		 */
+		void describeState(std::ostream& out) const;
 
 		/**
 		 * @note Only to be used by direct XNU traps! (e.g. Mach IPC, psynch, etc.)

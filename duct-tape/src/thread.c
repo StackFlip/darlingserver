@@ -11,6 +11,8 @@
 #include <kern/ipc_tt.h>
 #include <kern/policy_internal.h>
 #include <ipc/ipc_kmsg.h>
+#include <kern/sched_urgency.h>
+#include <kern/work_interval.h>
 #include <mach/thread_act.h>
 #include <sys/systm.h>
 #include <sys/ux_exception.h>
@@ -28,6 +30,7 @@
 
 #define LINUX_ENOSYS 38
 #define LINUX_EFAULT 14
+#define LINUX_EINVAL 22
 
 #define LINUX_SI_USER 0
 #define LINUX_SI_KERNEL 0x80
@@ -150,6 +153,7 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 		dtape_thread_sigexc_exit(thread);
 
 	dtape_psynch_thread_destroy(thread);
+	dtape_work_interval_thread_dispose(&thread->xnu_thread);
 
 	// this next section uses code adapted from XNU's thread_deallocate_complete() in osfmk/kern/thread.c
 
@@ -258,6 +262,15 @@ kern_return_t thread_set_state(thread_t thread, int flavor, thread_state_t state
 	return result;
 }
 
+// Logs once per architecture: a guest of an unsupported one hits this on every signal attempt.
+static void dtape_thread_log_unimplemented_state(const char* function, dserver_rpc_architecture_t architecture) {
+	static unsigned int logged = 0;
+	unsigned int bit = 1u << architecture;
+	if (!(__atomic_fetch_or(&logged, bit, __ATOMIC_RELAXED) & bit)) {
+		dtape_log_error("%s() unimplemented for architecture: %d", function, architecture);
+	}
+};
+
 int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_state_address, uintptr_t float_state_address) {
 	dtape_task_t* task = dtape_task_for_thread(thread);
 
@@ -274,8 +287,10 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 			return -LINUX_EFAULT;
 		}
 
-		load(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, x86_THREAD_STATE64_COUNT);
-		load(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, x86_FLOAT_STATE64_COUNT);
+		if (load(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, x86_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
+			load(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, x86_FLOAT_STATE64_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else if (task->architecture == dserver_rpc_architecture_i386) {
 		x86_thread_state32_t tstate;
 		x86_float_state32_t fstate;
@@ -284,8 +299,10 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 			return -LINUX_EFAULT;
 		}
 
-		load(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, x86_THREAD_STATE32_COUNT);
-		load(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
+		if (load(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, x86_THREAD_STATE32_COUNT) != KERN_SUCCESS ||
+			load(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else if (task->architecture == dserver_rpc_architecture_arm64) {
 		dtape_arm64_thread_state_t tstate;
 		dtape_arm64_float_state_t fstate;
@@ -294,10 +311,12 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
 			return -LINUX_EFAULT;
 		}
 
-		load(current_thread(), DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_ARM_THREAD_STATE64_COUNT);
-		load(current_thread(), DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, DTAPE_ARM_NEON_STATE64_COUNT);
+		if (load(current_thread(), DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_ARM_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
+			load(current_thread(), DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, DTAPE_ARM_NEON_STATE64_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else {
-		dtape_log_error("dtape_thread_load_state_from_user() unimplemented for architecture: %d", task->architecture);
+		dtape_thread_log_unimplemented_state("dtape_thread_load_state_from_user", task->architecture);
 		return -LINUX_ENOSYS;
 	}
 
@@ -313,10 +332,14 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, uintptr_t thread_sta
 		mach_msg_type_number_t count;
 
 		count = x86_THREAD_STATE64_COUNT;
-		thread_get_state(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, &count);
+		if (thread_get_state(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		count = x86_FLOAT_STATE64_COUNT;
-		thread_get_state(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, &count);
+		if (thread_get_state(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
@@ -327,10 +350,14 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, uintptr_t thread_sta
 		mach_msg_type_number_t count;
 
 		count = x86_THREAD_STATE32_COUNT;
-		thread_get_state(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, &count);
+		if (thread_get_state(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		count = x86_FLOAT_STATE32_COUNT;
-		thread_get_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, &count);
+		if (thread_get_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
@@ -341,20 +368,32 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, uintptr_t thread_sta
 		mach_msg_type_number_t count;
 
 		count = DTAPE_ARM_THREAD_STATE64_COUNT;
-		thread_get_state(current_thread(), DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, &count);
+		if (thread_get_state(current_thread(), DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		count = DTAPE_ARM_NEON_STATE64_COUNT;
-		thread_get_state(current_thread(), DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, &count);
+		if (thread_get_state(current_thread(), DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 	} else {
-		dtape_log_error("dtape_thread_save_state_to_user() unimplemented for architecture: %d", task->architecture);
+		dtape_thread_log_unimplemented_state("dtape_thread_save_state_to_user", task->architecture);
 		return -LINUX_ENOSYS;
 	}
 
 	return 0;
+};
+
+// delivers a signal to the task's exception handler as EXC_SOFTWARE and waits for the reply; the task counts as stopped
+// meanwhile, which wait4(2) of its debugger reports (see dtape_task_take_sigexc_stop())
+static void signal_exception(dtape_task_t* task, mach_exception_data_type_t* codes) {
+	dtape_task_sigexc_stop_begin(task, (int)codes[1]);
+	bsd_exception(EXC_SOFTWARE, codes, 2);
+	dtape_task_sigexc_stop_end(task);
 };
 
 void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, int linux_signal_number, int code, uintptr_t signal_address) {
@@ -367,7 +406,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 		if (task->has_sigexc) {
 			codes[0] = EXC_SOFT_SIGNAL;
 			codes[1] = bsd_signal_number;
-			bsd_exception(EXC_SOFTWARE, codes, 2);
+			signal_exception(task, codes);
 		} else {
 			dtape_hooks->thread_set_pending_signal(thread->context, bsd_signal_number);
 		}
@@ -426,7 +465,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 				if (codes[0] == 0)
 					codes[0] = EXC_SOFT_SIGNAL;
 				codes[1] = bsd_signal_number;
-				bsd_exception(EXC_SOFTWARE, codes, 2);
+				signal_exception(task, codes);
 			} else {
 				dtape_hooks->thread_set_pending_signal(thread->context, bsd_signal_number);
 			}
@@ -569,8 +608,14 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 
 	thread_lock(&thread->xnu_thread);
 	user_state = LIST_FIRST(&thread->user_states);
-	LIST_REMOVE(user_state, link);
-	sq_state_frame(&dtape_task_for_thread(thread)->sq_state, false);
+	// the list head may be the embedded default state (installed at thread creation, part of this allocation):
+	// it must not be freed, and an exit without a matching enter2 has nothing allocated to pop
+	if (user_state != NULL && user_state != &thread->default_state) {
+		LIST_REMOVE(user_state, link);
+		sq_state_frame(&dtape_task_for_thread(thread)->sq_state, false);
+	} else {
+		user_state = NULL;
+	}
 	thread_unlock(&thread->xnu_thread);
 
 	free(user_state);
@@ -607,6 +652,27 @@ thread_t current_thread(void) {
 	dtape_thread_t* thread = dtape_tls_current_thread;
 	return thread ? &thread->xnu_thread : NULL;
 };
+
+thread_urgency_t thread_get_urgency(thread_t thread, uint64_t* period, uint64_t* deadline) {
+	thread_urgency_t urgency = THREAD_URGENCY_NONE;
+	if (thread && !(thread->state & TH_IDLE)) {
+		urgency = thread->sched_mode == TH_MODE_REALTIME ? THREAD_URGENCY_REAL_TIME : THREAD_URGENCY_NORMAL;
+	}
+	if (period) {
+		*period = urgency == THREAD_URGENCY_REAL_TIME ? thread->realtime.period : 0;
+	}
+	if (deadline) {
+		*deadline = urgency == THREAD_URGENCY_REAL_TIME ? thread->realtime.deadline : 0;
+	}
+	return urgency;
+}
+
+// Like XNU's Intel machine hook, there is no hardware performance
+// controller to notify here. Membership and ownership are tracked by XNU.
+void machine_work_interval_notify(thread_t thread, struct kern_work_interval_args* args) {
+	(void)thread;
+	(void)args;
+}
 
 void (thread_reference)(thread_t thread) {
 	os_ref_retain(&thread->ref_count);
@@ -1809,9 +1875,13 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
         break;
     case THREAD_QOS_POLICY:
         if (*count < THREAD_QOS_POLICY_COUNT) break;
-        if (!*get_default) { result = KERN_NOT_SUPPORTED; break; }
-        ((thread_qos_policy_t)policy_info)->qos_tier = THREAD_QOS_UNSPECIFIED;
-        ((thread_qos_policy_t)policy_info)->tier_importance = 0;
+        /* Only the QoS a thread requested for itself is recorded (dtape_thread_set_requested_qos()). */
+        if (!*get_default && thread->requested_policy.thrp_qos == THREAD_QOS_UNSPECIFIED) {
+            result = KERN_NOT_SUPPORTED;
+            break;
+        }
+        ((thread_qos_policy_t)policy_info)->qos_tier = *get_default ? THREAD_QOS_UNSPECIFIED : thread->requested_policy.thrp_qos;
+        ((thread_qos_policy_t)policy_info)->tier_importance = *get_default ? 0 : -(int)thread->requested_policy.thrp_qos_relprio;
         result = KERN_SUCCESS;
         break;
     case THREAD_LATENCY_QOS_POLICY:
@@ -1858,10 +1928,43 @@ done:
     return result;
 };
 
+// BSDTHREAD_CTL_SET_SELF acts on the caller's own thread. The public Mach
+// thread_policy_set entry point follows separate access and policy rules.
+int dtape_thread_set_requested_qos(int32_t qos_tier, int32_t tier_importance) {
+	if (qos_tier <= THREAD_QOS_UNSPECIFIED || qos_tier >= THREAD_QOS_LAST ||
+			tier_importance < THREAD_QOS_MIN_TIER_IMPORTANCE || tier_importance > 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	thread_t thread = current_thread();
+	if (thread == THREAD_NULL)
+		return KERN_INVALID_ARGUMENT;
+
+	thread_mtx_lock(thread);
+	if (!thread->active) {
+		thread_mtx_unlock(thread);
+		return KERN_TERMINATED;
+	}
+	thread->requested_policy.thrp_qos = qos_tier;
+	thread->requested_policy.thrp_qos_relprio = -tier_importance;
+	thread_mtx_unlock(thread);
+	return KERN_SUCCESS;
+}
+
 kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t count) {
 	dtape_stub_safe();
 	return KERN_SUCCESS;
 };
+
+// Takes ownership of the new voucher reference.
+static void thread_replace_voucher(thread_t thread, ipc_voucher_t voucher, mach_port_name_t name) {
+	thread_mtx_lock(thread);
+	ipc_voucher_t old_voucher = thread->ith_voucher;
+	thread->ith_voucher = voucher;
+	thread->ith_voucher_name = name;
+	thread_mtx_unlock(thread);
+	ipc_voucher_release(old_voucher);
+}
 
 kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
 	// guest-reachable through MIG.
@@ -1871,14 +1974,30 @@ kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
 		return KERN_INVALID_ARGUMENT;
 	}
 	ipc_voucher_reference(voucher);
-	thread_mtx_lock(thread);
-	ipc_voucher_t old_voucher = thread->ith_voucher;
-	thread->ith_voucher = voucher;
-	thread->ith_voucher_name = MACH_PORT_NULL;
-	thread_mtx_unlock(thread);
-	ipc_voucher_release(old_voucher);
+	thread_replace_voucher(thread, voucher, MACH_PORT_NULL);
 	return KERN_SUCCESS;
 };
+
+kern_return_t thread_set_voucher_name(mach_port_name_t name) {
+	if (name == MACH_PORT_DEAD) {
+		return KERN_INVALID_RIGHT;
+	}
+
+	ipc_voucher_t voucher = IPC_VOUCHER_NULL;
+	if (name != MACH_PORT_NULL) {
+		voucher = convert_port_name_to_voucher(name);
+		if (voucher == IPC_VOUCHER_NULL) {
+			return KERN_INVALID_ARGUMENT;
+		}
+	}
+
+	thread_replace_voucher(current_thread(), voucher, name);
+	return KERN_SUCCESS;
+}
+
+int dtape_thread_set_voucher(uint32_t voucher_name) {
+	return thread_set_voucher_name(voucher_name);
+}
 
 kern_return_t thread_set_policy(thread_t thread, processor_set_t pset, policy_t policy, policy_base_t base, mach_msg_type_number_t base_count, policy_limit_t limit, mach_msg_type_number_t limit_count) {
 	// guest-reachable through MIG.

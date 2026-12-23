@@ -118,6 +118,8 @@ add_custom_target(generate_dserver_rpc_wrappers
 )
 
 add_executable(darlingserver
+	rpc/rpc-ring-memory.c
+	src/rpc-ring-lane.cpp
 	src/darlingserver.cpp
 	src/server.cpp
 	src/message.cpp
@@ -237,7 +239,7 @@ endif()
 
 target_compile_options(darlingserver PRIVATE
 	-pthread
-	-std=c++17
+	$<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
 )
 target_compile_definitions(darlingserver PRIVATE
 	XSIM_USE_OPENSSL_SHA256=1

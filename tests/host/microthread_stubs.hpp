@@ -91,6 +91,7 @@ struct StackPool {
 	void free(Stack& stack) { delete[] stack.base; stack = {}; }
 };
 struct Thread;
+struct RpcRingLane;
 struct Call {
 	RpcProfile profile;
 	std::function<bool()> probe;
@@ -117,6 +118,7 @@ struct Call {
 	Number number() const { return kind; }
 	void processCall() { body(); }
 	bool isXNUTrap() const { return true; }
+	std::shared_ptr<RpcRingLane> rpcRingReply() const { return {}; }
 	bool isBSDTrap() const { return false; }
 	void sendBSDReply(int, unsigned) { std::abort(); }
 	void sendBasicReply(int code) { reply = code; }
@@ -155,6 +157,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 		std::function<void()> continuation;
 		std::deque<Message> savedReplies;
 		std::shared_ptr<Call> interruptedCall;
+		uint64_t interruptedCallSinceNs = 0;
 	};
 	int _tid = 1, _nstid = 1;
 	std::shared_mutex _rwlock;
@@ -175,6 +178,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	Message _deferredReply;
 	void _deactivateCallLocked(std::shared_ptr<Call> expectedCall);
 	void pushCallReplyRaw(std::shared_ptr<Call>, const Address&, const void*, size_t);
+	void _publishRingReplyLocked(std::shared_ptr<RpcRingLane>, Message&&) { std::abort(); }
 	std::function<void()> _continuationCallback, _currentContinuation;
 	std::function<void()> _interruptedContinuation;
 	libsimple_lock_t* _unlockMeWhenSuspending = nullptr;
@@ -186,6 +190,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	bool _didSyscallReturnDuringInterrupt = false, _interruptedForSignal = false;
 	unsigned _bsdReturnValue = 0;
 	std::shared_ptr<Call> _pendingCall, _activeCall;
+	uint64_t _activeCallSinceNs = 0;
 	std::queue<std::shared_ptr<Call>> _pendingInterrupts;
 	std::stack<InterruptContext> _interrupts;
 	std::deque<Message> _pendingSavedReplies;
@@ -216,6 +221,7 @@ struct Server {
 	// tests that resume microthreads set this; the others never schedule one
 	std::function<void(std::shared_ptr<Thread>)> scheduler;
 	static Server& sharedInstance() { static Server server; return server; }
+	static uint64_t monotonicNs() { return 1; }
 	void scheduleThread(std::shared_ptr<Thread> thread) {
 		check(!!scheduler, "a thread is scheduled only where the test expects it");
 		scheduler(std::move(thread));

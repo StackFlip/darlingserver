@@ -135,10 +135,18 @@ calls = [
 		('suspended', 'bool'),
 	]),
 
+	# whether the process (0: the caller) stopped itself because it was started suspended and has not been resumed yet
+	('stopped_at_start', [
+		('target', 'int32_t'),
+	], [
+		('stopped', 'bool'),
+	]),
+
 	('get_tracer', [], [
 		('tracer', 'int32_t'),
 	]),
 
+	# uids and gids travel as their 32-bit patterns; -1 as `new_uid` or `new_gid` means "unchanged"
 	('uidgid', [
 		('new_uid', 'int32_t'),
 		('new_gid', 'int32_t'),
@@ -185,6 +193,8 @@ calls = [
 		('is_64_bit', 'bool'),
 	]),
 
+	# `transparent` is true for the signals of Darling's own machinery (a thread suspension, a server-to-client call),
+	# which the application doesn't see; see dtape_thread_sigexc_enter()
 	('interrupt_enter', [], [], PUSH_UNKNOWN_REPLIES),
 
 	('interrupt_exit', [], []),
@@ -233,6 +243,22 @@ calls = [
 		('buffer', 'const char*', 'uint64_t'),
 		('buffer_size', 'uint64_t')
 	], []),
+
+	('file_ref_register', [
+		('device', 'uint64_t'),
+		('inode', 'uint64_t'),
+		('path', 'const char*', 'uint64_t'),
+		('path_length', 'uint64_t'),
+	], []),
+
+	('file_ref_path', [
+		('device', 'uint64_t'),
+		('inode', 'uint64_t'),
+		('buffer', 'char*', 'uint64_t'),
+		('buffer_size', 'uint64_t'),
+	], [
+		('length', 'uint64_t'),
+	]),
 
 	('get_executable_path', [
 		('pid', 'int32_t'),
@@ -283,6 +309,8 @@ calls = [
 	('pthread_canceled', [
 		('action', 'int32_t'),
 	], []),
+
+	('pthread_testcancel', [], []),
 
 	('pthread_markcancel', [
 		('thread_port', 'uint32_t'),
@@ -502,6 +530,36 @@ calls = [
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | ALLOW_INTERRUPTIONS),
 
 	#
+	# mach eventlink "traps" (XNU BSD syscalls 496-498: their 64-bit result, count and error, is written to
+	# `result` in the caller's memory)
+	#
+
+	('mach_eventlink_signal', [
+		('eventlink_port', 'uint32_t'),
+		('signal_count', 'uint64_t'),
+		('result', 'uint64_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('mach_eventlink_wait_until', [
+		('eventlink_port', 'uint32_t'),
+		('wait_count', 'uint64_t'),
+		('deadline', 'uint64_t'),
+		('clock_id', 'uint32_t'),
+		('option', 'uint32_t'),
+		('result', 'uint64_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	('mach_eventlink_signal_wait_until', [
+		('eventlink_port', 'uint32_t'),
+		('wait_count', 'uint64_t'),
+		('signal_count', 'uint64_t'),
+		('deadline', 'uint64_t'),
+		('clock_id', 'uint32_t'),
+		('option', 'uint32_t'),
+		('result', 'uint64_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	#
 	# mk_timer traps
 	#
 
@@ -658,39 +716,11 @@ calls = [
 		('message_count', 'uint64_t'),
 		('fd', '@fd'),
 	], UNMANAGED_CALL),
- # Appended: preserve every existing call number. Results are Darwin errno.
- ('watchports', [
-  ('operation', 'uint32_t'), ('token', 'uint64_t'),
-  ('names', 'const uint32_t*', 'uint64_t'), ('count', 'uint32_t'),
-  ('child_pid', 'int32_t'),
- ], [('value', 'uint64_t')]),
- # Appended after watchports: XNU fileport_makeport(430)/fileport_makefd(431).
- # operation 1 moves `fd` into a new IKOT_FILEPORT kobject and copies its send
- # right name out to `address`; operation 2 returns a descriptor for `name`.
- # Results are negative Darwin errno.
- ('fileport', [
-  ('operation', 'uint32_t'), ('fd', '@fd'), ('name', 'uint32_t'),
-  ('address', 'uint64_t'),
- ], [('value', 'uint64_t'), ('new_fd', '@fd')]),
- # Bounded XNU sync-IPC validation, appended so no prior call number moves.
- ('workloop_sync_ipc', [('name', 'uint32_t')], [('error', 'int32_t'), ('state', 'uint64_t')]),
- ('workloop_sync_ipc_backend', [('operation', 'uint32_t'), ('id', 'uint64_t'), ('name', 'uint32_t'), ('servicer', 'uint32_t'), ('output', 'uint64_t')], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
- ('sandbox', [('operation', 'uint32_t'), ('policy', 'uint64_t'), ('request', 'int32_t'), ('address', 'uint64_t'), ('token', 'uint64_t'), ('child_pid', 'int32_t')], [('value', 'uint64_t')]),
 
- ('main_image_commit', [('image', '@fd'), ('offset', 'uint64_t'), ('size', 'uint64_t'), ('header', 'uint64_t')], [('epoch', 'uint64_t'), ('audit_pid', 'uint32_t'), ('audit_version', 'uint32_t'), ('closed', 'uint32_t')]),
- ('csops_status', [('pid', 'int32_t'), ('operation', 'uint32_t'), ('output', 'uint64_t'), ('usersize', 'uint64_t'), ('audit', 'uint64_t'), ('with_audit', 'bool')], []),
- ('filesystem_identity', [('fd', '@fd'), ('expected_epoch', 'uint64_t')], [('epoch', 'uint64_t'), ('low', 'uint32_t'), ('high', 'uint32_t')]),
- # Appended: preserve all existing RPC numbers and XNU flag semantics.
- ('mk_timer_arm_leeway', [
-  ('name', 'uint32_t'), ('expire_time', 'uint64_t'),
-  ('mk_leeway', 'uint64_t'), ('mk_timer_flags', 'uint64_t'),
- ], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX),
- # The apple string executable_boothash of the main executable about to start: its 20 bytes in memory order.
- ('executable_boothash', [
-  ('image', '@fd'), ('slice_offset', 'uint64_t'), ('signature_offset', 'uint64_t'), ('signature_size', 'uint64_t'),
- ], [('first', 'uint64_t'), ('second', 'uint64_t'), ('last', 'uint32_t')]),
+	#
+	# fileports
+	#
 
-	# New upstream calls keep their snapshot numbers without shifting existing clients.
 	('fileport_makeport', [
 		('fd', '@fd'),
 	], [
@@ -703,11 +733,235 @@ calls = [
 		('fd', '@fd'),
 	]),
 
+	#
+	# system configuration
+	#
+	# `config` points to a `dserver_system_config_t` (see rpc-supplement.h)
+	# and `config_size` must be its size.
+	#
+
+	('set_system_config', [
+		('config', 'const void*', 'uint64_t'),
+		('config_size', 'uint64_t'),
+	], []),
+
+	('get_system_config', [
+		('config', 'void*', 'uint64_t'),
+		('config_size', 'uint64_t'),
+	], []),
+
+	('wait_system_config', [], [], ALLOW_INTERRUPTIONS),
+
+	#
+	# host process IDs
+	#
+	# Darling processes live in their own PID namespace. Protocols shared with
+	# host programs (e.g. EWMH's _NET_WM_PID) need the PID as the host sees it.
+	#
+
+	# the calling process's PID in the host's PID namespace
+	('host_pid', [], [
+		('host_pid', 'int32_t'),
+	]),
+
+	# the (namespaced) PID of the Darling process with the given host PID;
+	# fails with ESRCH for any other host process
+	('pid_for_host_pid', [
+		('host_pid', 'int32_t'),
+	], [
+		('pid', 'int32_t'),
+	]),
+
+	#
+	# platform identity
+	#
+	# `identity` points to a `dserver_platform_identity_t` (see rpc-supplement.h)
+	# and `identity_size` must be its size.
+	#
+
+	('set_platform_identity', [
+		('identity', 'const void*', 'uint64_t'),
+		('identity_size', 'uint64_t'),
+	], []),
+
+	('get_platform_identity', [
+		('identity', 'void*', 'uint64_t'),
+		('identity_size', 'uint64_t'),
+	], []),
+
+	#
+	# code signing
+	#
+	# See `dserver_cs_state_t` in rpc-supplement.h. `pid` 0 means the calling process.
+	#
+
+	# registers the image the calling process starts from (mldr calls this once per exec);
+	# darlingserver reads it itself. `image` may be -1 when it could not be opened.
+	# under the enforce policy, fails with EPERM when the process may not register (again).
+	('cs_register_image', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+	], [
+		('flags', 'uint32_t'),
+	]),
+
+	# `state` points to a `dserver_cs_state_t` and `state_size` must be its size
+	('cs_get_state', [
+		('pid', 'int32_t'),
+		('state', 'void*', 'uint64_t'),
+		('state_size', 'uint64_t'),
+	], []),
+
+	# copies the (DER, if `der` is set) entitlements blob of a process, header included;
+	# `length` is its full length (0 if there is none). fails with ERANGE, after copying
+	# nothing, when the buffer is too small.
+	('cs_copy_entitlements', [
+		('pid', 'int32_t'),
+		('der', 'bool'),
+		('buffer', 'void*', 'uint64_t'),
+		('buffer_size', 'uint64_t'),
+	], [
+		('length', 'uint64_t'),
+	]),
+
+	# the `csops` operations that change flags; only some flags may be set, and fewer cleared.
+	# allowed for the process itself and for root; library validation (CS_REQUIRE_LV and
+	# CS_FORCED_LV) only for the process itself. returns the new flags.
+	('cs_update_flags', [
+		('pid', 'int32_t'),
+		('set_flags', 'uint32_t'),
+		('clear_flags', 'uint32_t'),
+	], [
+		('flags', 'uint32_t'),
+	]),
+
+	# records that the calling process called ptrace(PT_DENY_ATTACH)
+	('cs_deny_attach', [], []),
+
+	# verifies an image (a library dyld is about to map) without registering it; also says
+	# whether the calling process's library validation policy would accept it. `page_size_log2`
+	# is the CodeDirectory's hash page size (0 when there is none).
+	('cs_verify_image', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+	], [
+		('status', 'uint32_t'),
+		('flags', 'uint32_t'),
+		('code_limit', 'uint64_t'),
+		('page_size_log2', 'uint32_t'),
+		('library_validation_ok', 'bool'),
+	]),
+
+	# records that the calling process applied a sandbox profile (`DSERVER_CS_SANDBOXED`);
+	# Darling enforces no sandbox, so this only changes what the process reports
+	('cs_mark_sandboxed', [], []),
+
+	# Append new calls to preserve existing wire call numbers. Let XNU
+	# validate the count and copy the result into the calling task.
+	('mach_generate_activity_id', [
+		('target', 'uint32_t'),
+		('count', 'int32_t'),
+		('activity_id', 'uint64_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX),
+
+	# the LC_UUID of the main executable the process was started from (16 bytes, as
+	# `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO)` reports it in `p_uuid`). `set` is called by the
+	# loader about the image it loads; `get` reads another process's value (ESRCH when no
+	# such process; all zeros when the image has no LC_UUID).
+	('set_executable_uuid', [
+		('uuid', 'const void*', 'uint64_t'),
+	], []),
+
+	('get_executable_uuid', [
+		('pid', 'int32_t'),
+		('uuid', 'void*', 'uint64_t'),
+	], []),
+
+	#
+	# IOSurface service
+	#
+	# The surfaces IOSurface.framework shares between processes (see "IOSurface service" in
+	# rpc-supplement.h). A surface is named by the ID `iosurface_retain` returns.
+	#
+
+	# holds the surface whose shared memory object is `memory` for the calling process (once more
+	# if it already does) and returns its ID. a surface the service does not know yet gets
+	# `id_hint` if that is not 0 and not in use, or a new ID. `flags` (DSERVER_IOSURFACE_GLOBAL) and
+	# `counter_offset` apply to a new surface only; see rpc-supplement.h for the counter.
+	('iosurface_retain', [
+		('memory', '@fd'),
+		('id_hint', 'uint32_t'),
+		('flags', 'uint32_t'),
+		('counter_offset', 'uint32_t'),
+	], [
+		('surface_id', 'uint32_t'),
+	]),
+
+	# drops one hold of the calling process
+	('iosurface_release', [
+		('surface_id', 'uint32_t'),
+	], []),
+
+	# the shared memory object of a global surface, or of one the caller holds (ENOENT otherwise);
+	# the caller holds it only once it retains it through the descriptor
+	('iosurface_lookup', [
+		('surface_id', 'uint32_t'),
+	], [
+		('memory', '@fd'),
+	]),
+
+	# offers `buffer`, described by the `dserver_iosurface_gpu_buffer_t` at `info`, as the
+	# surface's GPU buffer. the first buffer offered is kept; the kept one is returned (as
+	# `published`, with its description written to `info`) and the caller counts as importing it.
+	('iosurface_publish_gpu_buffer', [
+		('surface_id', 'uint32_t'),
+		('buffer', '@fd'),
+		('info', 'void*', 'uint64_t'),
+		('info_size', 'uint64_t'),
+	], [
+		('published', '@fd'),
+	]),
+
+	# the surface's GPU buffer and its description (written to `info`); ENOENT if it has none
+	('iosurface_copy_gpu_buffer', [
+		('surface_id', 'uint32_t'),
+		('info', 'void*', 'uint64_t'),
+		('info_size', 'uint64_t'),
+	], [
+		('buffer', '@fd'),
+	]),
+
+	# records how the calling process uses the surface (DSERVER_IOSURFACE_USAGE_* bits, added to
+	# those recorded before)
+	('iosurface_set_usage', [
+		('surface_id', 'uint32_t'),
+		('usage', 'uint32_t'),
+	], []),
+
+	# the number of processes holding the surface, how many of them may read its memory, and
+	# DSERVER_IOSURFACE_STATE_* flags; ENOENT once no process holds it
+	('iosurface_get_state', [
+		('surface_id', 'uint32_t'),
+	], [
+		('holders', 'uint32_t'),
+		('memory_users', 'uint32_t'),
+		('flags', 'uint32_t'),
+	]),
+
+	#
+	# shared message queues (see darlingserver/mach-sq.h)
+	#
+
+	# gives the calling task its shared message queue region: `s_object` is mapped read-only by the task,
+	# `q_object` read-write; both are DSQ_S_SIZE/DSQ_Q_SIZE bytes. fails with EEXIST if it already has one
 	('mach_sq_attach', [], [
 		('s_object', '@fd'),
 		('q_object', '@fd'),
 	]),
 
+	# a receive-only mach_msg() on a port in shared-queue mode. the same as mach_msg_overwrite with
+	# MACH_RCV_MSG only, except that when the port's shared queue is empty and the receive would wait,
+	# it returns DSQ_RCV_WAIT_LOCALLY at once so that the task waits for the queue itself
 	('mach_msg_sq_receive', [
 		('msg', 'void*', 'uint64_t'),
 		('option', 'int32_t'),
@@ -715,7 +969,63 @@ calls = [
 		('rcv_name', 'uint32_t'),
 		('timeout', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+	# another process's guest credentials (the uid/gid of its audit token), as XNU
+	# reports them per process in proc_pidinfo and KERN_PROC. appended so existing
+	# call numbers stay stable
+	('process_uidgid', [
+		('pid', 'int32_t'),
+	], [
+		('uid', 'int32_t'),
+		('gid', 'int32_t'),
+	]),
 
+	# for a tracer's wait4(): whether a process it traces is held while its debugger handles a signal exception that
+	# no earlier call reported. Reports each stop once; `signal` is the BSD signal number, 0 if there is nothing to
+	# report. Only the target's tracer may ask (-EPERM otherwise). appended so existing call numbers stay stable
+	('take_sigexc_stop', [
+		('target', 'int32_t'),
+	], [
+		('signal', 'int32_t'),
+	]),
+
+	# kernel-control sockets
+	('kernel_control_open', [], [
+		('fd', '@fd'),
+	]),
+
+	('kernel_control_query', [
+		('socket', '@fd'),
+	], [
+		('unit', 'uint32_t'),
+	]),
+
+	('kernel_control_attach_utun', [
+		('socket', '@fd'),
+		('tunnel', '@fd'),
+	], [
+		('unit', 'uint32_t'),
+	]),
+
+	('kernel_control_set_channel', [
+		('socket', '@fd'),
+		('enabled', 'bool'),
+	], []),
+
+	('kernel_control_channel_id', [
+		('socket', '@fd'),
+	], [
+		('id_first', 'uint64_t'),
+		('id_second', 'uint64_t'),
+	]),
+
+	('skywalk_open_channel', [
+		('id_first', 'uint64_t'),
+		('id_second', 'uint64_t'),
+		('port', 'uint32_t'),
+	], [
+		('channel', '@fd'),
+	]),
+	# Mach voucher traps
 	('host_create_mach_voucher', [
 		('host', 'uint32_t'),
 		('recipes', 'unsigned char*', 'uint64_t'),
@@ -730,6 +1040,21 @@ calls = [
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
+	('spawn_ports_prepare', [
+		('names', 'const uint32_t*', 'uint64_t'),
+		('bootstrap_count', 'uint32_t'),
+		('registered_count', 'uint32_t'),
+	], [
+		('ticket', 'uint64_t'),
+	]),
+
+	('thread_set_voucher', [
+		('voucher_name', 'uint32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+	('thread_set_requested_qos', [
+		('qos_tier', 'int32_t'),
+		('tier_importance', 'int32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 	('mach_msg_overwrite_aux', [
 		('msg', 'void*', 'uint64_t'),
 		('option', 'int32_t'),
@@ -745,6 +1070,202 @@ calls = [
 		('rcv_auxiliary_size', 'uint32_t'),
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	# Main executable's Mach-O platform, as reported by proc_pidinfo.
+	('set_executable_platform', [
+		('platform', 'uint32_t'),
+	], []),
+
+	('get_executable_platform', [
+		('pid', 'int32_t'),
+		('platform', 'uint32_t*', 'uint64_t'),
+	], []),
+	('get_process_unique_identifiers', [
+		('pid', 'int32_t'),
+		('uuid', 'void*', 'uint64_t'),
+	], [
+		('unique_id', 'uint64_t'),
+		('parent_unique_id', 'uint64_t'),
+		('pid_version', 'int32_t'),
+	]),
+	# Reads the caller's registered image hashes into a dserver_executable_hashes_t.
+	# Returns -ENOENT if the image has no registered CodeDirectory hash.
+	('cs_get_executable_hashes', [
+		('hashes', 'void*', 'uint64_t'),
+	], []),
+	# The reply payload is a Darwin errno, separate from RPC transport errors.
+	('work_interval_ctl', [
+		('operation', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('argument', 'void*', 'uint64_t'),
+		('length', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
+
+	('spawn_ports_apply', [
+		('parent_tid', 'int32_t'),
+		('ticket', 'uint64_t'),
+	], []),
+
+	('spawn_ports_cancel', [
+		('ticket', 'uint64_t'),
+	], []),
+	# Instance reports carry the phase and workload complexity separately
+	# from the fixed ABI of the legacy work_interval_ctl notification.
+	('work_interval_instance', [
+		('phase', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('start', 'uint64_t'),
+		('deadline', 'uint64_t'),
+		('finish', 'uint64_t'),
+		('complexity', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
+
+	# F_ADDFILESIGS_FOR_DYLD_SIM validates an Apple software signature independently of the
+	# caller's ordinary code-signing policy and returns the signed end within the slice.
+	('cs_verify_simulator_loader', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+		('signature_offset', 'uint64_t'),
+		('signature_size', 'uint64_t'),
+	], [
+		('signed_end', 'uint64_t'),
+	]),
+
+	('dataless_materialization', [
+		('set', 'bool'),
+		('allow', 'bool'),
+	], [
+		('allowed', 'bool'),
+	]),
+
+	('spawn_exec_checkout', [
+		('exec_listener_pipe', '@fd'),
+		('dataless_policy', 'int32_t'),
+		('ports_ticket', 'uint64_t'),
+		# A launch requirement for the new image (see launch-requirement.h), or size zero for none.
+		('requirement', 'void*', 'uint64_t'),
+		('requirement_size', 'uint64_t'),
+		('executable_path', 'const char*', 'uint64_t'),
+		('executable_path_size', 'uint64_t'),
+	], [
+		('generation', 'uint64_t'),
+	]),
+
+	('spawn_exec_cancel', [
+		('generation', 'uint64_t'),
+	], []),
+
+	# Record a signed manager's responsibility for its own child.
+	('set_process_responsibility', [
+		('pid', 'int32_t'),
+		('responsible_pid', 'int32_t'),
+	], []),
+
+	('get_process_responsibility', [
+		('pid', 'int32_t'),
+	], [
+		('responsible_pid', 'int32_t'),
+	]),
+
+	# Snapshot the signed image only if the PID's current task matches the audit-token version.
+	('cs_copy_entitlements_by_audit', [
+		('pid', 'int32_t'),
+		('pidversion', 'uint32_t'),
+		('der', 'bool'),
+		('buffer', 'void*', 'uint64_t'),
+		('buffer_size', 'uint64_t'),
+	], [
+		('length', 'uint64_t'),
+	]),
+
+	('cs_has_launch_requirement', [], [
+		('required', 'bool'),
+	]),
+
+	# Register the sealed executable snapshot after checking the requirement from checkout.
+	('cs_register_launch_image', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+	], [
+		('flags', 'uint32_t'),
+	]),
+
+	# Checks a dyld cache signature without registering a Mach-O image.
+	('cs_verify_dyld_cache', [
+		('file', '@fd'),
+		('signature_offset', 'uint64_t'),
+		('signature_size', 'uint64_t'),
+	], []),
+
+	# Exports a held IOSurface whose registered backing matches memory.
+	# The registry keeps a use for the lifetime of the resulting Mach port.
+	('iosurface_create_port', [
+		('surface_id', 'uint32_t'),
+		('memory', '@fd'),
+	], [
+		('port_name', 'uint32_t'),
+	]),
+
+	# Counts the live independently created export ports for a surface the caller holds.
+	('iosurface_port_use_count', [
+		('surface_id', 'uint32_t'),
+	], [
+		('count', 'uint32_t'),
+	]),
+
+	# Register the memfd backing a MAP_SHARED|MAP_ANON mapping. Appended so
+	# existing call numbers stay stable.
+	('register_shared_memory', [
+		('memory', '@fd'),
+		('address', 'uint64_t'),
+		('size', 'uint64_t'),
+	], []),
+
+	# Forget mappings removed or replaced by the task. Appended so existing call
+	# numbers stay stable.
+	('unregister_shared_memory', [
+		('address', 'uint64_t'),
+		('size', 'uint64_t'),
+	], []),
+
+	#
+	# calls of this fork; their numbers are in XSIM_CALL_IDS
+	#
+
+ # Results are Darwin errno.
+ ('watchports', [
+  ('operation', 'uint32_t'), ('token', 'uint64_t'),
+  ('names', 'const uint32_t*', 'uint64_t'), ('count', 'uint32_t'),
+  ('child_pid', 'int32_t'),
+ ], [('value', 'uint64_t')]),
+ # XNU fileport_makeport(430)/fileport_makefd(431).
+ # operation 1 moves `fd` into a new IKOT_FILEPORT kobject and copies its send
+ # right name out to `address`; operation 2 returns a descriptor for `name`.
+ # Results are negative Darwin errno.
+ ('fileport', [
+  ('operation', 'uint32_t'), ('fd', '@fd'), ('name', 'uint32_t'),
+  ('address', 'uint64_t'),
+ ], [('value', 'uint64_t'), ('new_fd', '@fd')]),
+ # Bounded XNU sync-IPC validation.
+ ('workloop_sync_ipc', [('name', 'uint32_t')], [('error', 'int32_t'), ('state', 'uint64_t')]),
+ ('workloop_sync_ipc_backend', [('operation', 'uint32_t'), ('id', 'uint64_t'), ('name', 'uint32_t'), ('servicer', 'uint32_t'), ('output', 'uint64_t')], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+ ('sandbox', [('operation', 'uint32_t'), ('policy', 'uint64_t'), ('request', 'int32_t'), ('address', 'uint64_t'), ('token', 'uint64_t'), ('child_pid', 'int32_t')], [('value', 'uint64_t')]),
+
+ ('main_image_commit', [('image', '@fd'), ('offset', 'uint64_t'), ('size', 'uint64_t'), ('header', 'uint64_t')], [('epoch', 'uint64_t'), ('audit_pid', 'uint32_t'), ('audit_version', 'uint32_t'), ('closed', 'uint32_t')]),
+ ('csops_status', [('pid', 'int32_t'), ('operation', 'uint32_t'), ('output', 'uint64_t'), ('usersize', 'uint64_t'), ('audit', 'uint64_t'), ('with_audit', 'bool')], []),
+ ('filesystem_identity', [('fd', '@fd'), ('expected_epoch', 'uint64_t')], [('epoch', 'uint64_t'), ('low', 'uint32_t'), ('high', 'uint32_t')]),
+ ('mk_timer_arm_leeway', [
+  ('name', 'uint32_t'), ('expire_time', 'uint64_t'),
+  ('mk_leeway', 'uint64_t'), ('mk_timer_flags', 'uint64_t'),
+ ], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX),
+ # The apple string executable_boothash of the main executable about to start: its 20 bytes in memory order.
+ ('executable_boothash', [
+  ('image', '@fd'), ('slice_offset', 'uint64_t'), ('signature_offset', 'uint64_t'), ('signature_size', 'uint64_t'),
+ ], [('first', 'uint64_t'), ('second', 'uint64_t'), ('last', 'uint32_t')]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
@@ -852,7 +1373,8 @@ extern "C" {
 """)
 
 public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
-# Private protocol IDs are explicit and never derived from upstream list order.
+# Private protocol IDs are explicit and never derived from upstream list order. All other calls are
+# numbered by their position in the list, so new ones of upstream keep upstream's numbers.
 XSIM_CALL_IDS = {
     'watchports': 0x58530001,
     'fileport': 0x58530002,
@@ -864,15 +1386,6 @@ XSIM_CALL_IDS = {
     'filesystem_identity': 0x58530008,
     'mk_timer_arm_leeway': 0x58530009,
     'executable_boothash': 0x58530014,
-}
-UPSTREAM_CALL_IDS = {
-    'fileport_makeport': 90,
-    'fileport_makefd': 91,
-    'mach_sq_attach': 116,
-    'mach_msg_sq_receive': 117,
-    'host_create_mach_voucher': 126,
-    'mach_voucher_extract_attr_recipe': 127,
-    'mach_msg_overwrite_aux': 128,
 }
 assert len(set(XSIM_CALL_IDS.values())) == len(XSIM_CALL_IDS)
 assert all(0 < value < 0x80000000 for value in XSIM_CALL_IDS.values())
@@ -895,13 +1408,13 @@ for call in calls:
 	if (flags & UNMANAGED_CALL) != 0:
 		debug_flag = "DSERVER_CALL_UNMANAGED_FLAG | "
 
-	call_id = XSIM_CALL_IDS.get(call_name, UPSTREAM_CALL_IDS.get(call_name, idx))
+	call_id = XSIM_CALL_IDS.get(call_name, idx)
 	if call_id in assigned_ids or 0x5853000a <= call_id <= 0x58530013:
 		raise ValueError("Conflicting RPC number for " + call_name)
 	assigned_ids.add(call_id)
 	public_header.write("\tdserver_callnum_" + call_name + " = " + debug_flag + str(call_id) + "U,\n")
 
-	if call_name not in XSIM_CALL_IDS and call_name not in UPSTREAM_CALL_IDS:
+	if call_name not in XSIM_CALL_IDS:
 		idx += 1
 public_header.write("};\n")
 

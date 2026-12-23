@@ -29,6 +29,8 @@ int* __errno_location(void);
 
 struct dtape_fileport_file {
 	int fd;
+	void (*release)(void*);
+	void* context;
 };
 
 /* ipc_misc.c:94-99 calls this after the last send right is gone. */
@@ -36,29 +38,49 @@ void fileport_releasefg(struct fileglob* fg) {
 	struct dtape_fileport_file* file = (struct dtape_fileport_file*)fg;
 
 	close(file->fd);
+	if (file->release) {
+		file->release(file->context);
+	}
 	kfree(file, sizeof(*file));
 };
 
-/* kern_descrip.c:5880-5946. *fd is consumed (set to -1) once the port owns
- * it; on any later failure the port's no-senders path closes it. */
 int dtape_fileport_makeport(dtape_task_t* task, int* fd, uint32_t* out_name) {
+	return dtape_fileport_makeport_with_release(task, fd, out_name, NULL, NULL);
+};
+
+/* kern_descrip.c:5880-5946. *fd is consumed (set to -1) once the port owns
+ * it; on any later failure the port's no-senders path closes it. `release`
+ * is called exactly once with `context`: when the last send right goes away,
+ * or before this returns an error. */
+int dtape_fileport_makeport_with_release(dtape_task_t* task, int* fd, uint32_t* out_name, void (*release)(void*), void* context) {
 	struct dtape_fileport_file* file;
 	ipc_port_t fileport;
 	mach_port_name_t name;
 
 	if (!task->xnu_task.active) {
+		if (release) {
+			release(context);
+		}
 		return -3; /* ESRCH */
 	}
 
 	file = kalloc(sizeof(*file));
 	if (!file) {
+		if (release) {
+			release(context);
+		}
 		return -35; /* EAGAIN: resource shortage */
 	}
 	file->fd = *fd;
+	file->release = release;
+	file->context = context;
 
 	fileport = fileport_alloc((struct fileglob*)file);
 	if (fileport == IPC_PORT_NULL) {
 		kfree(file, sizeof(*file));
+		if (release) {
+			release(context);
+		}
 		return -35; /* EAGAIN */
 	}
 	*fd = -1;

@@ -19,12 +19,17 @@
  */
 
 #define _GNU_SOURCE 1
+#include <darlingserver/launch-requirement.h>
+#include <signal.h>
 #include <darlingserver/call.hpp>
 #include <darlingserver/port-batch.h>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
 #include <sys/mman.h>
 #include <darlingserver/mach-sq.h>
+#include <cstddef>
+#include <array>
+#include <optional>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/frame-trace.hpp>
@@ -35,7 +40,20 @@
 #include <darlingserver/config.hpp>
 #include <sys/fcntl.h>
 #include <sys/syscall.h>
+#include <sys/random.h>
+#include <darlingserver/rpc-ring-lane.hpp>
+#include <darlingserver/kernel-control.hpp>
 #include <darlingserver/kqchan.hpp>
+#include <darlingserver/system-config.hpp>
+#include <darlingserver/platform-identity.hpp>
+#include <darlingserver/iosurface.hpp>
+#include <darlingserver/code-signing.hpp>
+#include <darlingserver/trust-store.hpp>
+#include <darling-config.h>
+#include <kern/cs_blobs.h>
+#include <limits.h>
+#include <list>
+#include <map>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -60,6 +78,8 @@
 #include <unistd.h>
 #include <unordered_map>
 #include "../xsim/executable_boothash.hpp"
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 
 static DarlingServer::Log callLog("calls");
 
@@ -2602,6 +2622,18 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	}
 
+	uint32_t rpcRingOffer = 0;
+	if (header->number == dserver_callnum_host_self_trap &&
+		requestMessage.data().size() == sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer) &&
+		requestMessage.descriptors().empty()) {
+		dserver_rpc_ring_offer offer;
+		memcpy(&offer, requestMessage.data().data() + sizeof(dserver_rpc_call_host_self_trap_t), sizeof(offer));
+		if (offer.magic == DSERVER_RPC_RING_MAGIC &&
+			(offer.version == DSERVER_RPC_RING_VERSION || offer.version == DSERVER_RPC_RING_FUTEX_VERSION)) {
+			rpcRingOffer = offer.version;
+		}
+	}
+
 	// finally, let's construct the call class
 
     const bool isCsopsStatus = header->number == dserver_callnum_csops_status;
@@ -2695,6 +2727,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
     if (isMainImageCommit) {
         result->_descriptorShapeValid = mainDescriptorShape;
     }
+	result->_rpcRingOffer = rpcRingOffer;
 	if (thread) {
 		try {
 			if (requestMessage.receivedAt) result->profile.decoded(requestMessage.receivedAt, RpcProfile::now());
@@ -2714,6 +2747,42 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		return nullptr;
 	}
 };
+
+bool DarlingServer::Call::submitRingRequest(const std::shared_ptr<Thread>& thread,
+	const std::shared_ptr<RpcRingLane>& lane, dserver_rpc_callhdr_t header)
+{
+	auto process = thread->process();
+	if (!process) {
+		return false;
+	}
+	header.pid = process->nsid();
+	header.tid = thread->nsid();
+	header.architecture = static_cast<dserver_rpc_architecture_t>(process->architecture());
+
+	std::shared_ptr<Call> call;
+	switch (header.number) {
+		case dserver_callnum_host_self_trap: {
+			dserver_rpc_call_host_self_trap_t request{};
+			request.header = header;
+			call = std::make_shared<HostSelfTrap>(thread, &request, Message(0, 0));
+			break;
+		}
+		case dserver_callnum_thread_self_trap: {
+			dserver_rpc_call_thread_self_trap_t request{};
+			request.header = header;
+			call = std::make_shared<ThreadSelfTrap>(thread, &request, Message(0, 0));
+			break;
+		}
+		default:
+			return false;
+	}
+	call->_rpcRingReply = lane;
+	if (!thread->armRingCall(call, lane)) {
+		return false;
+	}
+	Server::sharedInstance().dispatchRingCall(thread);
+	return true;
+}
 
 DarlingServer::Call::Call(std::shared_ptr<Thread> thread, Address replyAddress, dserver_rpc_callhdr_t* callHeader):
 	_thread(thread),
@@ -2884,64 +2953,341 @@ void DarlingServer::Call::Checkin::processCall() {
 	_sendReply(code);
 };
 
+using SpawnPorts = std::unique_ptr<dtape_spawn_port_actions_t, decltype(&dtape_spawn_port_actions_destroy)>;
+
+// Prepares the replacement of the program in `process` and watches the pipe that tells how execve() ended.
+// `portActions`, when given, belong to the process as soon as the replacement is prepared.
+static int checkOutForExec(dtape_thread_t* thread,
+		const std::shared_ptr<DarlingServer::Process>& process, int& pipe, bool managed,
+		uintptr_t path, uint64_t pathSize, std::optional<DarlingServer::Process::SpawnExecOptions> options,
+		uint64_t& transaction, SpawnPorts* portActions = nullptr) {
+	using namespace DarlingServer;
+
+	// The path of the new program: others may ask for it as soon as the image is replaced,
+	// which is before the loader of the new program can say anything.
+	std::string executablePath;
+	if (pathSize > PATH_MAX) {
+		return -ENAMETOOLONG;
+	}
+	if (pathSize > 0) {
+		int error = 0;
+		executablePath.resize(pathSize);
+		if (!process->readMemory(path, executablePath.data(), executablePath.size(), &error)) {
+			return -error;
+		}
+	}
+
+	int flags = fcntl(pipe, F_GETFL);
+	if (flags < 0 || fcntl(pipe, F_SETFL, flags | O_NONBLOCK) < 0) {
+		return -errno;
+	}
+
+	auto fd = std::make_shared<FD>(pipe);
+	pipe = -1; // the shared FD owns the incoming descriptor
+
+	struct xsim_credentials execCredential{};
+	bool execOverride = dtape_thread_credential_override(thread, &execCredential);
+	int code = process->prepareExec(managed, transaction, fd, execOverride ? &execCredential : nullptr,
+		std::move(executablePath), std::move(options));
+	if (code != 0) {
+		return code;
+	}
+	if (portActions) {
+		portActions->release(); // the prepared replacement owns them until it is committed or cancelled
+	}
+
+	std::weak_ptr<Process> weakProcess = process;
+	int error = 0;
+	try {
+		Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true,
+			[weakProcess, transaction](std::shared_ptr<Monitor> monitor, Monitor::Event) {
+				Server::sharedInstance().removeMonitor(monitor);
+
+				// A check-in or a later checkout can drain the same retained FD first.
+				// A stale callback only carries its old transaction number.
+				if (auto process = weakProcess.lock()) {
+					process->execListenerResult(transaction);
+				}
+			}));
+	} catch (const std::system_error& failure) {
+		error = failure.code().value();
+	} catch (const std::bad_alloc&) {
+		error = ENOMEM;
+	} catch (const std::length_error&) {
+		error = ENOMEM;
+	}
+	if (error != 0) {
+		process->cancelExec(transaction);
+	}
+	return -error;
+}
+
+void DarlingServer::Call::SpawnExecCheckout::processCall() {
+	uint64_t generation = 0;
+	auto checkout = [&]() -> int {
+		if (_body.dataless_policy < -1 || _body.dataless_policy > 1 ||
+				(_body.dataless_policy == -1 && !_body.ports_ticket && !_body.requirement_size)) {
+			return -EINVAL;
+		}
+		if (_body.requirement_size &&
+				(_body.requirement_size < 2 || _body.requirement_size > DSERVER_LAUNCH_REQUIREMENT_MAX)) {
+			return -EINVAL;
+		}
+		auto thread = _thread.lock();
+		auto process = thread ? thread->process() : nullptr;
+		if (!process) {
+			return -ESRCH;
+		}
+
+		Process::SpawnExecOptions options;
+		if (_body.requirement_size) {
+			std::vector<uint8_t> bytes(_body.requirement_size);
+			iovec destination{bytes.data(), bytes.size()};
+			iovec source{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.requirement)), bytes.size()};
+			ssize_t copied = process_vm_readv(process->id(), &destination, 1, &source, 1, 0);
+			if (copied < 0 || static_cast<size_t>(copied) != bytes.size()) {
+				return copied < 0 ? -errno : -EFAULT;
+			}
+			options.launchRequirement = std::move(bytes);
+		}
+		if (_body.dataless_policy != -1) {
+			options.datalessPolicy = _body.dataless_policy == 1;
+		}
+		SpawnPorts actions(nullptr, dtape_spawn_port_actions_destroy);
+		if (_body.ports_ticket) {
+			std::unique_lock lock(thread->_rwlock);
+			if (thread->_dead) {
+				return -ESRCH;
+			}
+			if (!thread->_spawnPorts || thread->_spawnPorts->ticket != _body.ports_ticket) {
+				return -ENOENT;
+			}
+			actions.reset(thread->_takeSpawnPortsLocked());
+			options.portActions = actions.get();
+		}
+
+		int code = checkOutForExec(thread->_dtapeThread, process, _body.exec_listener_pipe, true, _body.executable_path,
+			_body.executable_path_size, options, generation, &actions);
+		if (code == 0) {
+			std::unique_lock lock(thread->_rwlock);
+			actions.reset(thread->_takeSpawnPortsLocked());
+		}
+		return code;
+	};
+	int code = checkout();
+	_sendReply(code, generation);
+};
+
+void DarlingServer::Call::SpawnExecCancel::processCall() {
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			process->cancelExec(_body.generation);
+			_sendReply(0);
+			return;
+		}
+	}
+	_sendReply(-ESRCH);
+};
+
+// Read through the recorded proc directory rather than reopening a numeric PID or TID.
+// The directory continues to refer to the same Linux task if its ID is reused.
+static std::optional<pid_t> liveProcParent(int procDirectory) {
+	if (procDirectory < 0) {
+		return std::nullopt;
+	}
+	DarlingServer::FD stat(openat(procDirectory, "stat", O_RDONLY | O_CLOEXEC));
+	if (!stat) {
+		return std::nullopt;
+	}
+
+	char buffer[512];
+	ssize_t bytes;
+	do {
+		bytes = read(stat.fd(), buffer, sizeof(buffer) - 1);
+	} while (bytes < 0 && errno == EINTR);
+	if (bytes <= 0) {
+		return std::nullopt;
+	}
+	buffer[bytes] = '\0';
+
+	// comm is parenthesized and can itself contain parentheses.
+	const char* fields = std::strrchr(buffer, ')');
+	char state;
+	pid_t parent;
+	if (!fields || std::sscanf(fields + 1, " %c %d", &state, &parent) != 2 ||
+	    state == 'Z' || state == 'X' || state == 'x') {
+		return std::nullopt;
+	}
+	return parent;
+}
+
+void DarlingServer::Call::SpawnPortsPrepare::processCall() {
+	uint64_t ticket = 0;
+	auto prepare = [&]() -> int {
+		// A 16 KiB Darwin port-action block holds at most 682 action records.
+		std::array<uint32_t, 682> names;
+		if (_body.bootstrap_count > names.size() || _body.registered_count > names.size() - _body.bootstrap_count ||
+				(_body.bootstrap_count == 0 && _body.registered_count == 0)) {
+			return -EINVAL;
+		}
+		const uint32_t count = _body.bootstrap_count + _body.registered_count;
+		const size_t size = count * sizeof(names[0]);
+		if (_body.names == 0 || _body.names > UINTPTR_MAX - (size - 1)) {
+			return -EFAULT;
+		}
+
+		auto thread = _thread.lock();
+		auto process = thread ? thread->process() : nullptr;
+		if (!process || process->isDead() || thread->id() <= 0 || process->procDirectory() < 0) {
+			return -ESRCH;
+		}
+		auto threadPath = "task/" + std::to_string(thread->id());
+		FD origin(openat(process->procDirectory(), threadPath.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+		if (!liveProcParent(origin.fd())) {
+			return -ESRCH;
+		}
+
+		// Unlike Process::readMemory, require a complete snapshot before interpreting any names.
+		iovec local{names.data(), size};
+		iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.names)), size};
+		ssize_t bytes = process_vm_readv(process->id(), &local, 1, &remote, 1, 0);
+		if (bytes < 0) {
+			return -errno;
+		}
+		if (static_cast<size_t>(bytes) != size) {
+			return -EFAULT;
+		}
+
+		dtape_spawn_port_actions_t* actions;
+		int code = dtape_spawn_port_actions_prepare(names.data(), _body.bootstrap_count,
+			_body.registered_count, &actions);
+		if (code != 0) {
+			return code;
+		}
+		SpawnPorts prepared(actions, dtape_spawn_port_actions_destroy);
+
+		uint64_t candidate;
+		do {
+			do {
+				bytes = getrandom(&candidate, sizeof(candidate), 0);
+			} while (bytes < 0 && errno == EINTR);
+			if (bytes != static_cast<ssize_t>(sizeof(candidate))) {
+				return bytes < 0 ? -errno : -EIO;
+			}
+		} while (candidate == 0);
+
+		std::unique_lock lock(thread->_rwlock);
+		if (thread->_dead) {
+			return -ESRCH;
+		}
+		if (thread->_spawnPorts) {
+			return -EBUSY;
+		}
+		thread->_spawnPorts.emplace(Thread::PendingSpawnPorts{
+			candidate, prepared.release(), process->id(), std::move(origin),
+		});
+		ticket = candidate;
+		return 0;
+	};
+	int result = prepare();
+	_sendReply(result, ticket);
+};
+
+void DarlingServer::Call::SpawnPortsApply::processCall() {
+	auto apply = [&]() -> int {
+		if (_body.parent_tid <= 0 || _body.ticket == 0) {
+			return -EINVAL;
+		}
+		auto childThread = _thread.lock();
+		auto child = childThread ? childThread->process() : nullptr;
+		auto maybeOrigin = threadRegistry().lookupEntryByNSID(_body.parent_tid);
+		auto origin = maybeOrigin ? *maybeOrigin : nullptr;
+		if (!child || !origin) {
+			return -ESRCH;
+		}
+		if (childThread->nsid() != child->nsid()) {
+			return -EPERM;
+		}
+		const auto reportedParent = liveProcParent(child->procDirectory());
+		if (!reportedParent) {
+			return -ESRCH;
+		}
+		SpawnPorts actions(nullptr, dtape_spawn_port_actions_destroy);
+		std::unique_lock childLock(child->_rwlock);
+		if (child->_dead) {
+			return -ESRCH;
+		}
+		if (!child->_spawnPortsEligible) {
+			return -EPERM;
+		}
+		{
+			std::unique_lock originLock(origin->_rwlock);
+			if (origin->_dead) {
+				return -ESRCH;
+			}
+			auto& prepared = origin->_spawnPorts;
+			if (!prepared || prepared->ticket != _body.ticket) {
+				return -ENOENT;
+			}
+			if (*reportedParent != prepared->originPID) {
+				return -EPERM;
+			}
+			if (!liveProcParent(prepared->origin.fd())) {
+				return -ESRCH;
+			}
+			actions.reset(origin->_takeSpawnPortsLocked());
+		}
+
+		int result = dtape_spawn_port_actions_apply(child->_dtapeTask, actions.get());
+		if (result == 0) {
+			child->_spawnPortsEligible = false;
+		}
+		return result;
+	};
+	_sendReply(apply());
+};
+
+void DarlingServer::Call::SpawnPortsCancel::processCall() {
+	auto cancel = [&]() -> int {
+		if (_body.ticket == 0) {
+			return -EINVAL;
+		}
+		auto thread = _thread.lock();
+		if (!thread) {
+			return -ESRCH;
+		}
+		SpawnPorts actions(nullptr, dtape_spawn_port_actions_destroy);
+		{
+			std::unique_lock lock(thread->_rwlock);
+			if (!thread->_spawnPorts) {
+				return 0; // the child already consumed it, or teardown discarded it
+			}
+			if (thread->_spawnPorts->ticket != _body.ticket) {
+				return -ENOENT;
+			}
+			actions.reset(thread->_takeSpawnPortsLocked());
+		}
+		return 0;
+	};
+	_sendReply(cancel());
+};
+
 void DarlingServer::Call::Checkout::processCall() {
 	int code = 0;
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
 			if (_body.exec_listener_pipe >= 0) {
-				// this is actually an execve;
-				// let's monitor the FD we got
-
-				// The path of the new program: others may ask for it as soon as the image is replaced,
-				// which is before the loader of the new program can say anything.
-				std::string executablePath;
-				if (_body.executable_path_size > PATH_MAX) {
-					code = -ENAMETOOLONG;
-				} else if (_body.executable_path_size > 0) {
-					executablePath.resize(_body.executable_path_size);
-					if (!process->readMemory((uintptr_t)_body.executable_path, executablePath.data(), executablePath.size(), &code)) {
-						code = -code;
+				uint64_t transaction;
+				code = checkOutForExec(thread->_dtapeThread, process, _body.exec_listener_pipe, _body.executing_macho,
+					_body.executable_path, _body.executable_path_size, std::nullopt, transaction);
+				if (code == 0) {
+					dtape_spawn_port_actions_t* pending;
+					{
+						std::unique_lock lock(thread->_rwlock);
+						pending = thread->_takeSpawnPortsLocked();
 					}
-				}
-
-				// make it non-blocking
-				int flags = code == 0 ? fcntl(_body.exec_listener_pipe, F_GETFL) : -1;
-				if (code != 0) {
-					// nothing was prepared; the program that called execve() goes on
-				} else if (flags < 0) {
-					code = -errno;
-				} else {
-					flags |= O_NONBLOCK;
-					if (fcntl(_body.exec_listener_pipe, F_SETFL, flags) < 0) {
-						code = -errno;
-					} else {
-                        auto fd = std::make_shared<FD>(_body.exec_listener_pipe);
-                        _body.exec_listener_pipe = -1; // shared FD owns the incoming descriptor
-                        uint64_t transaction = 0;
-                        struct xsim_credentials execCredential{};
-                        bool execOverride = dtape_thread_credential_override(thread->_dtapeThread, &execCredential);
-                        code = process->prepareExec(_body.executing_macho, transaction, fd,
-                                                    execOverride ? &execCredential : nullptr, std::move(executablePath));
-                        if (code == 0) {
-
-						std::weak_ptr<Process> weakProcess = process;
-						Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, [fd, weakProcess, transaction](std::shared_ptr<Monitor> monitor, Monitor::Event events) {
-							Server::sharedInstance().removeMonitor(monitor);
-
-							auto process = weakProcess.lock();
-
-							if (!process) {
-								// the process died...
-								return;
-							}
-
-                            // Checkin/Checkout can drain the same retained FD first.
-                            // A stale callback only carries its old transaction ID.
-                            process->execListenerResult(transaction);
-						}));
-                        }
-					}
+					dtape_spawn_port_actions_destroy(pending);
 				}
 			} else {
 				thread->notifyDead();
@@ -2974,10 +3320,11 @@ void DarlingServer::Call::VchrootPath::processCall() {
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
 			if (_body.buffer_size > 0) {
-				auto tmpstr = process->vchrootPath().substr(0, _body.buffer_size - 1);
+				auto path = process->vchrootPath();
+				auto tmpstr = path.substr(0, _body.buffer_size - 1);
 				auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
 
-				fullLength = process->vchrootPath().length();
+				fullLength = path.length();
 
 				if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) {
 					// writeMemory returns a positive error code, but we want a negative one
@@ -3072,6 +3419,42 @@ void DarlingServer::Call::TaskSelfTrap::processCall() {
 
 void DarlingServer::Call::HostSelfTrap::processCall() {
 	const auto hostSelfPort = dtape_host_self_trap();
+	static const uint32_t ringVersion = [] {
+		const char* value = getenv("DSERVER_RPC_RING");
+		if (value && strcmp(value, "2") == 0) {
+			return DSERVER_RPC_RING_FUTEX_VERSION;
+		}
+		return value && strcmp(value, "1") == 0 ? DSERVER_RPC_RING_VERSION : 0U;
+	}();
+	if (_rpcRingOffer && ringVersion) {
+		auto thread = _thread.lock();
+		auto process = thread ? thread->process() : nullptr;
+		if (process) {
+			std::shared_ptr<RpcRingLane> lane;
+			std::optional<Message> extendedReply;
+			try {
+				lane = std::make_shared<RpcRingLane>(thread, process->id(), std::min(ringVersion, _rpcRingOffer));
+				if (thread->attachRpcRingLane(lane)) {
+					extendedReply.emplace(sizeof(dserver_rpc_reply_host_self_trap_t), 2);
+					extendedReply->setAddress(_replyAddress);
+					auto* body = reinterpret_cast<dserver_rpc_reply_host_self_trap_t*>(extendedReply->data().data());
+					body->header.number = dserver_callnum_host_self_trap;
+					body->header.code = 0;
+					body->body.port_name = hostSelfPort;
+					lane->attach(*extendedReply);
+				}
+			} catch (const std::exception&) {
+				if (lane) {
+					thread->dropRpcRingLane(lane.get());
+				}
+				extendedReply.reset();
+			}
+			if (extendedReply) {
+				thread->pushCallReply(shared_from_this(), std::move(*extendedReply));
+				return;
+			}
+		}
+	}
 	_sendReply(0, hostSelfPort);
 };
 
@@ -3133,8 +3516,13 @@ void DarlingServer::Call::StartedSuspended::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			suspended = process->startSuspended();
-			process->setStartSuspended(false);
+			if (process->stoppedAtStart()) {
+				process->setStoppedAtStart(false);
+			} else {
+				suspended = process->startSuspended();
+				process->setStartSuspended(false);
+				process->setStoppedAtStart(suspended);
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -3143,6 +3531,76 @@ void DarlingServer::Call::StartedSuspended::processCall() {
 	}
 
 	_sendReply(code, suspended);
+};
+
+void DarlingServer::Call::StoppedAtStart::processCall() {
+	int code = 0;
+	bool stopped = false;
+	std::shared_ptr<Process> targetProcess = nullptr;
+
+	if (_body.target == 0) {
+		if (auto thread = _thread.lock()) {
+			targetProcess = thread->process();
+		}
+	} else if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		targetProcess = *maybeTargetProcess;
+	}
+
+	if (targetProcess) {
+		stopped = targetProcess->stoppedAtStart();
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, stopped);
+};
+
+void DarlingServer::Call::DatalessMaterialization::processCall() {
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.set) {
+				process->setDatalessMaterialization(_body.allow);
+				_sendReply(0, _body.allow);
+			} else {
+				_sendReply(0, process->datalessMaterialization());
+			}
+			return;
+		}
+	}
+
+	_sendReply(-ESRCH, false);
+};
+
+void DarlingServer::Call::TakeSigexcStop::processCall() {
+	int code = 0;
+	int32_t signal = 0;
+
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		auto targetProcess = *maybeTargetProcess;
+		std::shared_ptr<Process> caller;
+
+		if (auto thread = _thread.lock()) {
+			caller = thread->process();
+		}
+
+		if (caller && caller == targetProcess->tracerProcess()) {
+			int bsdSignal = 0;
+			std::shared_lock lock(targetProcess->_rwlock);
+
+			// a process that is being torn down has no task any more
+			if (!targetProcess->_dtapeTask) {
+				code = -ESRCH;
+			} else if (dtape_task_take_sigexc_stop(targetProcess->_dtapeTask, &bsdSignal)) {
+				signal = bsdSignal;
+			}
+		} else {
+			code = -EPERM;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, signal);
 };
 
 void DarlingServer::Call::GetTracer::processCall() {
@@ -3205,15 +3663,18 @@ void DarlingServer::Call::Vchroot::processCall() {
 	try {
 		if (auto thread = _thread.lock()) {
 			if (auto process = thread->process()) {
-				process->setVchrootDirectory(std::make_shared<FD>(_body.directory_fd));
+				// Allocation must succeed before consuming the call-owned fd.
+				// Detach it before the setter can throw during preparation.
+				auto directory = std::make_shared<FD>(_body.directory_fd);
 				_body.directory_fd = -1;
+				process->setVchrootDirectory(std::move(directory));
 			} else {
 				code = -ESRCH;
 			}
 		} else {
 			code = -ESRCH;
 		}
-	} catch (std::system_error err) {
+	} catch (const std::system_error& err) {
 		code = -err.code().value();
 	} catch (...) {
 		code = std::numeric_limits<int>::min();
@@ -3263,6 +3724,83 @@ void DarlingServer::Call::PthreadKill::processCall() {
 			targetThread->sendSignal(_body.signal);
 		} catch (std::system_error e) {
 			code = -e.code().value();
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::HostPid::processCall() {
+	int code = 0;
+	int32_t hostPID = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			hostPID = process->id();
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, hostPID);
+};
+
+void DarlingServer::Call::PidForHostPid::processCall() {
+	int code = 0;
+	int32_t pid = 0;
+
+	if (_body.host_pid <= 0) {
+		code = -ESRCH;
+	} else if (auto maybeProcess = processRegistry().lookupEntryByID(_body.host_pid)) {
+		pid = (*maybeProcess)->nsid();
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, pid);
+};
+
+void DarlingServer::Call::ProcessUidgid::processCall() {
+	int code = 0;
+	int uid = -1;
+	int gid = -1;
+
+	if (auto thread = _thread.lock()) {
+		if (thread->process()) {
+			if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
+				auto targetProcess = *maybeTargetProcess;
+				// read-only (-1, -1): the guest credentials the target's audit token
+				// carries, which is what XNU reports per process.
+				std::shared_lock lock(targetProcess->_rwlock);
+				if (targetProcess->_dtapeTask) {
+					dtape_task_uidgid(targetProcess->_dtapeTask, -1, -1, &uid, &gid);
+				} else {
+					code = ESRCH;
+				}
+			} else {
+				// not negated: the target may have exited, as in GetExecutablePath
+				code = ESRCH;
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, uid, gid);
+}
+
+void DarlingServer::Call::PthreadTestcancel::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (!dtape_thread_pthread_testcancel(thread->_dtapeThread)) {
+			code = -EINVAL;
 		}
 	} else {
 		code = -ESRCH;
@@ -3354,6 +3892,223 @@ void DarlingServer::Call::KqchanProcOpen::processCall() {
 	}
 
 	_sendReply(code, socket);
+};
+
+void DarlingServer::Call::RegisterSharedMemory::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.memory < 0) {
+				code = -EBADF;
+			} else {
+				// The task map takes ownership of the received descriptor.
+				int memory = _body.memory;
+				_body.memory = -1;
+				code = -dtape_task_register_shared_memory(process->_dtapeTask, memory,
+					_body.address, _body.size);
+			}
+		}
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::UnregisterSharedMemory::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = -dtape_task_unregister_shared_memory(process->_dtapeTask,
+				_body.address, _body.size);
+		}
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::WorkIntervalCtl::processCall() {
+	_sendReply(0, dtape_work_interval_ctl(_body.operation, _body.interval, _body.argument, _body.length));
+};
+
+void DarlingServer::Call::WorkIntervalInstance::processCall() {
+	_sendReply(0, dtape_work_interval_instance(_body.phase, _body.interval, _body.start, _body.deadline,
+		_body.finish, _body.complexity));
+};
+
+static DarlingServer::Log systemConfigLog("sysconfig");
+
+// raised once by the first accepted push. every waiter passes the count on when it wakes up,
+// so the latch stays raised for later waiters too.
+static dtape_semaphore_t* systemConfigLatch(dtape_task_t* kernelTask) {
+	static std::once_flag once;
+	static dtape_semaphore_t* latch = nullptr;
+	std::call_once(once, [kernelTask]() {
+		latch = dtape_semaphore_create(kernelTask, 0);
+	});
+	return latch;
+};
+
+void DarlingServer::Call::SetSystemConfig::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			int uid = -1;
+			dtape_task_uidgid(process->_dtapeTask, -1, -1, &uid, nullptr);
+
+			// the configuration comes from the root-owned `/Library/Preferences`, so only root may push it.
+			// this is checked before the caller's memory is looked at.
+			if (uid != 0) {
+				code = -EPERM;
+			} else if (_body.config_size != sizeof(dserver_system_config_t)) {
+				code = -EINVAL;
+			} else if (auto latch = systemConfigLatch(Process::kernelProcess()->_dtapeTask); !latch) {
+				code = -ENOMEM;
+			} else {
+				dserver_system_config_t config;
+				bool isFirst = false;
+
+				if (!process->readMemory(_body.config, &config, sizeof(config), &code)) {
+					// readMemory returns a positive error code, but we want a negative one
+					code = -code;
+				} else {
+					code = SystemConfig::sharedInstance().apply(config, isFirst);
+				}
+
+				if (code == 0) {
+					systemConfigLog.info() << "Process " << process->id() << " (" << process->nsid() << ") set the system configuration" << systemConfigLog.endLog;
+					if (isFirst) {
+						dtape_semaphore_up(latch);
+					}
+				} else {
+					systemConfigLog.warning() << "Rejected the system configuration from process " << process->id() << " (" << process->nsid() << "): " << code << systemConfigLog.endLog;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::GetSystemConfig::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.config_size != sizeof(dserver_system_config_t)) {
+				code = -EINVAL;
+			} else {
+				auto config = SystemConfig::sharedInstance().current();
+				if (!process->writeMemory(_body.config, &config, sizeof(config), &code)) {
+					// writeMemory returns a positive error code, but we want a negative one
+					code = -code;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::WaitSystemConfig::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (thread->process()) {
+			if (SystemConfig::sharedInstance().current().generation == 0) {
+				if (auto latch = systemConfigLatch(Process::kernelProcess()->_dtapeTask); !latch) {
+					code = -ENOMEM;
+				} else if (dtape_semaphore_down_simple(latch)) {
+					// wake up the next waiter (or leave the latch raised for later ones)
+					dtape_semaphore_up(latch);
+				} else {
+					code = -EINTR;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::SetPlatformIdentity::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			int uid = -1;
+			dtape_task_uidgid(process->_dtapeTask, -1, -1, &uid, nullptr);
+
+			// the identity comes from the root-owned `/Library/Preferences`, so only root may push it.
+			// this is checked before the caller's memory is looked at.
+			if (uid != 0) {
+				code = -EPERM;
+			} else if (_body.identity_size != sizeof(dserver_platform_identity_t)) {
+				code = -EINVAL;
+			} else {
+				dserver_platform_identity_t identity;
+
+				if (!process->readMemory(_body.identity, &identity, sizeof(identity), &code)) {
+					// readMemory returns a positive error code, but we want a negative one
+					code = -code;
+				} else {
+					code = PlatformIdentity::sharedInstance().apply(identity, [](const dserver_platform_identity_t& applied) {
+						// `host_info()` reports the configured memory size, as `hw.memsize` does
+						dtape_host_set_memory_size(applied.memory_size);
+					});
+				}
+
+				if (code == 0) {
+					systemConfigLog.info() << "Process " << process->id() << " (" << process->nsid() << ") set the platform identity" << systemConfigLog.endLog;
+				} else {
+					systemConfigLog.warning() << "Rejected the platform identity from process " << process->id() << " (" << process->nsid() << "): " << code << systemConfigLog.endLog;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::GetPlatformIdentity::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.identity_size != sizeof(dserver_platform_identity_t)) {
+				code = -EINVAL;
+			} else {
+				auto identity = PlatformIdentity::sharedInstance().current();
+				if (!process->writeMemory(_body.identity, &identity, sizeof(identity), &code)) {
+					// writeMemory returns a positive error code, but we want a negative one
+					code = -code;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
 };
 
 void DarlingServer::Call::ForkWaitForChild::processCall() {
@@ -3564,6 +4319,7 @@ void DarlingServer::Call::InterruptExit::processCall() {
 
 	_sendReply(0);
 
+	std::deque<Message> savedReplies;
 	{
 		std::unique_lock lock(thread->_rwlock);
 
@@ -3578,16 +4334,19 @@ void DarlingServer::Call::InterruptExit::processCall() {
 			return;
 		}
 
-		auto tmp = std::move(thread->_interrupts.top());
+		savedReplies = std::move(thread->_interrupts.top().savedReplies);
+		for (auto& savedReply: savedReplies) {
+			thread->_recordReply("send-saved", &savedReply);
+		}
 
 		thread->_recordReply("interrupt-pop");
 		thread->_interrupts.pop();
+	}
 
-		for (auto& savedReply : tmp.savedReplies) {
-			callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
-			thread->_recordReply("send-saved", &savedReply);
-			Server::sharedInstance().sendMessage(std::move(savedReply));
-		}
+	// not under `_rwlock`: a send can run a message's failure callback, which takes it
+	for (auto& savedReply: savedReplies) {
+		callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
+		Server::sharedInstance().sendMessage(std::move(savedReply));
 	}
 };
 
@@ -3749,7 +4508,18 @@ void DarlingServer::Call::SetTracer::processCall() {
 
 	if (targetProcess) {
 		if (_body.tracer == 0) {
-			// leave tracer process as nullptr
+			// detach: the calling process stops being the tracer. Only the tracer itself may do this.
+			if (_body.target == 0) {
+				code = EPERM;
+			} else if (auto thread = _thread.lock()) {
+				if (!targetProcess->clearTracerProcess(thread->process())) {
+					code = EPERM;
+				}
+			} else {
+				code = -ESRCH;
+			}
+			_sendReply(code);
+			return;
 		} else {
 			if (auto maybeTracerProcess = processRegistry().lookupEntryByNSID(_body.tracer)) {
 				tracerProcess = *maybeTracerProcess;
@@ -3758,6 +4528,10 @@ void DarlingServer::Call::SetTracer::processCall() {
 				// this is a perfectly valid case
 				code = ESRCH;
 			}
+		}
+
+		if (code == 0 && tracerProcess) {
+			code = _mediateAttach(targetProcess, tracerProcess);
 		}
 
 		if (code == 0) {
@@ -3795,8 +4569,11 @@ void DarlingServer::Call::PtraceSigexc::processCall() {
 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.target)) {
 		auto process = *maybeProcess;
 
-		dtape_task_set_sigexc_enabled(process->_dtapeTask, _body.enabled);
-		dtape_task_try_resume(process->_dtapeTask);
+		code = _mediateTracing(process);
+		if (code == 0) {
+			dtape_task_set_sigexc_enabled(process->_dtapeTask, _body.enabled);
+			dtape_task_try_resume(process->_dtapeTask);
+		}
 	} else {
 		// not negated because this isn't an internal error
 		code = ESRCH;
@@ -3810,8 +4587,12 @@ void DarlingServer::Call::PtraceThupdate::processCall() {
 
 	if (auto maybeThread = threadRegistry().lookupEntryByNSID(_body.target)) {
 		auto thread = *maybeThread;
+		auto process = thread->process();
 
-		thread->setPendingSignal(_body.signum);
+		code = process ? _mediateTracing(process) : 0;
+		if (code == 0) {
+			thread->setPendingSignal(_body.signum);
+		}
 	} else {
 		// not negated because this isn't an internal error
 		code = ESRCH;
@@ -3868,6 +4649,276 @@ void DarlingServer::Call::SetExecutablePath::processCall() {
 	}
 
 	_sendReply(code);
+}
+
+namespace {
+
+	// The last known path of each file that has been given a file reference. References are shared
+	// between processes, so this can't live in any one of them. The server only remembers these paths:
+	// it never accesses them, and the process asking for a path checks that it still leads to the file.
+	class FileRefPaths {
+	public:
+		void remember(uint64_t device, uint64_t inode, std::string path) {
+			std::unique_lock lock(_mutex);
+			const Key key(device, inode);
+			auto found = _entries.find(key);
+
+			if (found != _entries.end()) {
+				_order.erase(found->second);
+				_entries.erase(found);
+			}
+
+			_order.emplace_front(key, std::move(path));
+			_entries.emplace(key, _order.begin());
+
+			if (_entries.size() > maximumEntries) {
+				_entries.erase(_order.back().first);
+				_order.pop_back();
+			}
+		};
+
+		bool lookup(uint64_t device, uint64_t inode, std::string& path) {
+			std::unique_lock lock(_mutex);
+			auto found = _entries.find(Key(device, inode));
+
+			if (found == _entries.end()) {
+				return false;
+			}
+
+			_order.splice(_order.begin(), _order, found->second);
+			path = found->second->second;
+			return true;
+		};
+
+	private:
+		using Key = std::pair<uint64_t, uint64_t>;
+		using Entry = std::pair<Key, std::string>;
+
+		static constexpr size_t maximumEntries = 65536;
+
+		std::mutex _mutex;
+		std::list<Entry> _order; // most recently used first
+		std::map<Key, std::list<Entry>::iterator> _entries;
+	};
+
+	FileRefPaths fileRefPaths;
+
+};
+
+void DarlingServer::Call::FileRefRegister::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.path_length == 0) {
+				code = -EINVAL;
+			} else if (_body.path_length >= PATH_MAX) {
+				code = -ENAMETOOLONG;
+			} else {
+				std::string path;
+				path.resize(_body.path_length);
+
+				if (!process->readMemory((uintptr_t)_body.path, path.data(), _body.path_length, &code)) {
+					code = -code;
+				} else {
+					fileRefPaths.remember(_body.device, _body.inode, std::move(path));
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::FileRefPath::processCall() {
+	int code = 0;
+	uint64_t fullLength = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::string path;
+
+			if (!fileRefPaths.lookup(_body.device, _body.inode, path)) {
+				code = -ENOENT;
+			} else {
+				fullLength = path.length();
+
+				if (path.length() >= _body.buffer_size) {
+					code = -ENAMETOOLONG;
+				} else if (!process->writeMemory((uintptr_t)_body.buffer, path.c_str(), path.length() + 1, &code)) {
+					code = -code;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, fullLength);
+};
+
+void DarlingServer::Call::SetExecutableUuid::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::array<uint8_t, 16> uuid;
+			if (!process->readMemory((uintptr_t)_body.uuid, uuid.data(), uuid.size(), &code)) {
+				// readMemory returns a positive error code, but we want a negative one
+				code = -code;
+			} else {
+				process->setExecutableUuid(uuid);
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::GetExecutableUuid::processCall() {
+	int code = 0;
+
+	if (auto callingThread = _thread.lock()) {
+		if (auto callingProcess = callingThread->process()) {
+			if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
+				auto uuid = (*maybeTargetProcess)->executableUuid();
+				if (!callingProcess->writeMemory((uintptr_t)_body.uuid, uuid.data(), uuid.size(), &code)) {
+					code = -code;
+				}
+			} else {
+				// not negated because this is an acceptable case (see GetExecutablePath).
+				code = ESRCH;
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::SetProcessResponsibility::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH);
+		return;
+	}
+	if (_body.pid <= 0 || _body.responsible_pid <= 0) {
+		_sendReply(-EINVAL);
+		return;
+	}
+	// The authenticated caller supplies its own identity as the responsible process.
+	if (_body.responsible_pid != caller->nsid() || !caller->maySetProcessResponsibility()) {
+		_sendReply(-EPERM);
+		return;
+	}
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target || (*target)->isDead()) {
+		_sendReply(-ESRCH);
+		return;
+	}
+	_sendReply((*target)->setResponsibleProcess(caller) ? 0 : -EPERM);
+};
+
+void DarlingServer::Call::GetProcessResponsibility::processCall() {
+	auto thread = _thread.lock();
+	if (!thread || !thread->process()) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	if (_body.pid <= 0) {
+		_sendReply(-EINVAL, 0);
+		return;
+	}
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target || (*target)->isDead()) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	_sendReply(0, (*target)->responsibleProcessID());
+};
+
+void DarlingServer::Call::SetExecutablePlatform::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH);
+		return;
+	}
+
+	process->setExecutablePlatform(_body.platform);
+	_sendReply(0);
+};
+
+void DarlingServer::Call::GetExecutablePlatform::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH);
+		return;
+	}
+
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target) {
+		_sendReply(-ESRCH);
+		return;
+	}
+
+	uint32_t platform = (*target)->executablePlatform();
+	int error;
+	if (!caller->writeMemory((uintptr_t)_body.platform, &platform, sizeof(platform), &error)) {
+		_sendReply(-error);
+		return;
+	}
+	_sendReply(0);
+};
+
+void DarlingServer::Call::GetProcessUniqueIdentifiers::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target) {
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+
+	auto& process = **target;
+	std::shared_lock lock(process._rwlock);
+	if (!process._dtapeTask) {
+		lock.unlock();
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+	uint64_t uniqueId, parentUniqueId;
+	int32_t pidVersion;
+	dtape_task_get_proc_identifiers(process._dtapeTask, &uniqueId, &parentUniqueId, &pidVersion);
+	auto uuid = process._executableUuid;
+	lock.unlock();
+
+	int error;
+	if (!caller->writeMemory((uintptr_t)_body.uuid, uuid.data(), uuid.size(), &error)) {
+		_sendReply(-error, 0, 0, 0);
+		return;
+	}
+	_sendReply(0, uniqueId, parentUniqueId, pidVersion);
 }
 
 void DarlingServer::Call::GetExecutablePath::processCall() {
@@ -4180,6 +5231,764 @@ void DarlingServer::Call::Watchports::processCall() {
   }
  } else code = -22;
  _sendReply(code, value);
+}
+
+static DarlingServer::Log codeSigningLog("codesign");
+
+// where the trust store is in the prefix when `TrustStorePath` is not set
+static constexpr const char* defaultTrustStorePath = "/private/var/db/darling/trustcache";
+
+// the key that signs the trust store, in the Darling installation (outside the prefix's writable layer)
+static std::string trustStorePublicKeyPath() {
+	return DarlingServer::Config::libexecPath() + "/private/var/db/darling/trustcache.pub";
+}
+
+static bool trustStoreContains(const uint8_t* cdhash) {
+	auto config = DarlingServer::SystemConfig::sharedInstance().current();
+	std::string path = defaultTrustStorePath;
+	std::string error;
+
+	if (config.trust_store_path[0] != '\0') {
+		path.assign(config.trust_store_path, strnlen(config.trust_store_path, sizeof(config.trust_store_path)));
+	}
+
+	bool found = DarlingServer::TrustStore::sharedInstance().contains(DarlingServer::Server::sharedInstance().prefix(), path, trustStorePublicKeyPath(), cdhash, error);
+
+	if (!error.empty()) {
+		codeSigningLog.warning() << "Cannot use the trust store " << path << ": " << error << codeSigningLog.endLog;
+	}
+
+	return found;
+};
+
+// looks up the process `pid` (0 for the caller); anyone may read the state of any process,
+// only root may change that of another process
+static int lookUpCodeSigningTarget(const std::shared_ptr<DarlingServer::Process>& caller, int32_t pid, bool modify, std::shared_ptr<DarlingServer::Process>& target) {
+	if (pid == 0 || pid == caller->nsid()) {
+		target = caller;
+		return 0;
+	}
+
+	auto maybeTarget = DarlingServer::processRegistry().lookupEntryByNSID(pid);
+	if (!maybeTarget) {
+		return -ESRCH;
+	}
+	target = *maybeTarget;
+
+	return (!modify || caller->guestUID() == 0) ? 0 : -EPERM;
+};
+
+int DarlingServer::Call::_mediateAttach(std::shared_ptr<Process> target, std::shared_ptr<Process> tracer) {
+	using namespace CodeSigning;
+
+	auto state = target->codeSigningState();
+	if (state.code_signing_policy == dserver_code_signing_policy_off) {
+		return 0;
+	}
+
+	bool isSelf = (tracer == target);
+	std::shared_ptr<Process> caller;
+	if (auto thread = _thread.lock()) {
+		caller = thread->process();
+	}
+
+	// only the tracer itself (attaching) or the target (asking to be traced) may set a tracer
+	bool fromParty = caller && (caller == tracer || caller == target);
+
+	auto csr = SystemConfig::sharedInstance().current().csr_active_config;
+	bool allowed = fromParty && attachRule(isSelf, tracer->guestUID(), target->guestUID(), state, csr);
+	auto verdict = applyPolicy(state.code_signing_policy, allowed);
+
+	if (verdict == Verdict::Denied) {
+		codeSigningLog.warning() << "Attaching " << *tracer << " to " << *target << " denied" << codeSigningLog.endLog;
+		// not negated, like the other errors of this call; ptrace() reports EBUSY for a process that denied attachment
+		return (state.darling_flags & DSERVER_CS_DENY_ATTACH) ? EBUSY : EPERM;
+	} else if (verdict == Verdict::WouldDeny) {
+		codeSigningLog.info() << "Attaching " << *tracer << " to " << *target << " would be denied under enforcement" << codeSigningLog.endLog;
+	}
+
+	return 0;
+};
+
+int DarlingServer::Call::_mediateTracing(std::shared_ptr<Process> target) {
+	using namespace CodeSigning;
+
+	auto state = target->codeSigningState();
+	if (state.code_signing_policy == dserver_code_signing_policy_off) {
+		return 0;
+	}
+
+	std::shared_ptr<Process> caller;
+	if (auto thread = _thread.lock()) {
+		caller = thread->process();
+	}
+
+	// only the process's tracer, or the process itself, may change how it is traced
+	bool allowed = caller && (caller == target || caller == target->tracerProcess());
+	auto verdict = applyPolicy(state.code_signing_policy, allowed);
+
+	if (verdict == Verdict::Denied) {
+		codeSigningLog.warning() << "Tracing request for " << *target << " from a process that is not its tracer denied" << codeSigningLog.endLog;
+		// not negated, like the other errors of these calls
+		return EPERM;
+	} else if (verdict == Verdict::WouldDeny) {
+		codeSigningLog.info() << "Tracing request for " << *target << " from a process that is not its tracer would be denied under enforcement" << codeSigningLog.endLog;
+	}
+
+	return 0;
+};
+
+void DarlingServer::Call::CsRegisterImage::processCall() {
+	int code = 0;
+	uint32_t flags = 0;
+
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	if (!process->imageLaunchRequirement().second.empty()) {
+		// An older loader cannot enforce a requirement. Stop it before it can enter the image.
+		thread->sendSignal(SIGKILL);
+		_sendReply(-EPERM, 0);
+		return;
+	}
+
+	// read before anything is recorded; the descriptor stays ours (and is closed with the call).
+	// pages and the CMS signature are only checked when the process's policy asks for it.
+	auto policy = process->codeSigningState().code_signing_policy;
+	// The image can be on a file system that a guest process serves (such as a mounted disk image), and that
+	// process may need this server before it can answer, so the image is read beside the call loop. The call
+	// (with the descriptor) is kept alive in case the guest thread goes away meanwhile.
+	auto call = std::static_pointer_cast<CsRegisterImage>(thread->activeCall());
+	process.reset();
+	thread.reset();
+	auto image = std::make_shared<CodeSigning::Image>();
+	Thread::runBlocking([call = std::move(call), image, policy] {
+		*image = CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains);
+	});
+
+	thread = _thread.lock();
+	process = thread ? thread->process() : nullptr;
+	if (!process) {
+		code = -ESRCH;
+	} else if (!process->registerCodeSigningImage(image)) {
+		code = -EPERM;
+	} else {
+		flags = image->state.flags;
+		if (image->state.status == dserver_cs_status_invalid && !image->error.empty()) {
+			codeSigningLog.info() << *process << ": the image's signature is not valid: " << image->error << codeSigningLog.endLog;
+		} else if (policy == dserver_code_signing_policy_warn && !image->error.empty()) {
+			codeSigningLog.warning() << *process << ": the image's signature would not be valid under enforcement: " << image->error << codeSigningLog.endLog;
+		}
+	}
+
+	_sendReply(code, flags);
+};
+
+void DarlingServer::Call::CsHasLaunchRequirement::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	_sendReply(process ? 0 : -ESRCH, process && !process->imageLaunchRequirement().second.empty());
+}
+
+void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	auto [generation, bytes] = process->imageLaunchRequirement();
+	if (bytes.empty()) {
+		_sendReply(-EINVAL, 0);
+		return;
+	}
+
+	// read beside the call loop, as in CsRegisterImage
+	auto call = std::static_pointer_cast<CsRegisterLaunchImage>(thread->activeCall());
+	process.reset();
+	thread.reset();
+	auto image = std::make_shared<CodeSigning::Image>();
+	auto result = std::make_shared<int>(-EIO);
+	Thread::runBlocking([call = std::move(call), image, result, requirement = std::move(bytes)] {
+		*result = CodeSigning::verifyLaunchImage(call->_body.image, call->_body.image_offset,
+			{requirement.data(), requirement.size()}, trustStoreContains, *image);
+	});
+
+	thread = _thread.lock();
+	process = thread ? thread->process() : nullptr;
+	int code = process ? *result : -ESRCH;
+	if (code == 0 && !process->registerCodeSigningImage(image, generation)) {
+		code = -EPERM;
+	}
+	_sendReply(code, code == 0 ? image->state.flags : 0);
+}
+
+void DarlingServer::Call::CsGetState::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::shared_ptr<Process> target;
+
+			if (_body.state_size != sizeof(dserver_cs_state_t)) {
+				code = -EINVAL;
+			} else if ((code = lookUpCodeSigningTarget(process, _body.pid, false, target)) == 0) {
+				auto state = target->codeSigningState();
+				if (!process->writeMemory(_body.state, &state, sizeof(state), &code)) {
+					code = -code;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+// XNU's executable boothash binds the selected CodeDirectory to a boot session.
+static int executableHashes(const dserver_cs_state_t& state, dserver_executable_hashes_t& hashes) {
+	// Permissive signature reporting can mark an image valid before it has a CodeDirectory.
+	if (state.status != dserver_cs_status_valid || state.hash_type == 0) {
+		return -ENOENT;
+	}
+
+	// A darlingserver instance serves one boot of the prefix. Keep a random key
+	// for its lifetime so that the same executable sees a stable value across execs.
+	using BootKey = std::array<unsigned char, 32>;
+	static const auto bootKey = []() -> std::optional<BootKey> {
+		BootKey key;
+		if (RAND_bytes(key.data(), key.size()) != 1) {
+			return std::nullopt;
+		}
+		return key;
+	}();
+
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int digestSize = 0;
+	if (!bootKey || !HMAC(EVP_sha256(), bootKey->data(), bootKey->size(), state.cdhash, sizeof(state.cdhash),
+	          digest, &digestSize) || digestSize < sizeof(hashes.boothash)) {
+		return -EIO;
+	}
+
+	memcpy(hashes.cdhash, state.cdhash, sizeof(hashes.cdhash));
+	memcpy(hashes.boothash, digest, sizeof(hashes.boothash));
+	return 0;
+};
+
+void DarlingServer::Call::CsGetExecutableHashes::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			dserver_executable_hashes_t hashes;
+			code = executableHashes(process->codeSigningState(), hashes);
+			if (code == 0 && !process->writeMemory(_body.hashes, &hashes, sizeof(hashes), &code)) {
+				code = -code;
+			}
+		}
+	}
+
+	_sendReply(code);
+};
+
+static int copyCodeSigningEntitlements(const std::shared_ptr<DarlingServer::Process>& caller,
+		const std::shared_ptr<const DarlingServer::CodeSigning::Image>& image,
+		bool der, uintptr_t buffer, uint64_t size, uint64_t& length) {
+	if (!image) {
+		return 0;
+	}
+
+	const auto& blob = der ? image->derEntitlements : image->entitlements;
+	length = blob.size();
+	if (length > size) {
+		return -ERANGE;
+	}
+	int code = 0;
+	if (length > 0 && !caller->writeMemory(buffer, blob.data(), blob.size(), &code)) {
+		return -code;
+	}
+	return 0;
+};
+
+void DarlingServer::Call::CsCopyEntitlements::processCall() {
+	int code = 0;
+	uint64_t length = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::shared_ptr<Process> target;
+
+			if ((code = lookUpCodeSigningTarget(process, _body.pid, false, target)) == 0) {
+				code = copyCodeSigningEntitlements(process, target->codeSigningImage(), _body.der,
+					_body.buffer, _body.buffer_size, length);
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, length);
+};
+
+void DarlingServer::Call::CsCopyEntitlementsByAudit::processCall() {
+	int code = -ESRCH;
+	uint64_t length = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::shared_ptr<Process> target;
+			code = lookUpCodeSigningTarget(process, _body.pid, false, target);
+			if (code == 0) {
+				std::shared_ptr<const CodeSigning::Image> image;
+				if (target->codeSigningImageForAuditVersion(_body.pidversion, image)) {
+					code = copyCodeSigningEntitlements(process, image, _body.der,
+						_body.buffer, _body.buffer_size, length);
+				} else {
+					code = -ESRCH;
+				}
+			}
+		}
+	}
+
+	_sendReply(code, length);
+};
+
+void DarlingServer::Call::CsUpdateFlags::processCall() {
+	int code = 0;
+	uint32_t flags = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::shared_ptr<Process> target;
+
+			if ((_body.set_flags & ~CodeSigning::settableFlags()) != 0 || (_body.clear_flags & ~CodeSigning::clearableFlags()) != 0) {
+				code = -EINVAL;
+			} else if ((code = lookUpCodeSigningTarget(process, _body.pid, true, target)) == 0) {
+				if ((_body.clear_flags & CodeSigning::libraryValidationFlags()) != 0) {
+					// a process can only turn its own library validation off
+					auto image = target->codeSigningImage();
+					if (target != process || !CodeSigning::clearLibraryValidationRule(target->codeSigningState().code_signing_policy, image ? *image : CodeSigning::Image())) {
+						code = -EPERM;
+					}
+				}
+				if (code == 0) {
+					flags = target->updateCodeSigningFlags(_body.set_flags, _body.clear_flags);
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, flags);
+};
+
+void DarlingServer::Call::CsDenyAttach::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			process->denyAttach();
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::CsMarkSandboxed::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			process->markSandboxed();
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::CsVerifyImage::processCall() {
+	int code = 0;
+	uint32_t status = dserver_cs_status_invalid;
+	uint32_t flags = 0;
+	uint64_t codeLimit = 0;
+	uint32_t pageSizeLog2 = 0;
+	bool libraryValidationOk = false;
+
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, status, flags, codeLimit, pageSizeLog2, libraryValidationOk);
+		return;
+	}
+	auto policy = process->codeSigningState().code_signing_policy;
+	// read beside the call loop, as in CsRegisterImage
+	auto call = std::static_pointer_cast<CsVerifyImage>(thread->activeCall());
+	process.reset();
+	thread.reset();
+	auto library = std::make_shared<CodeSigning::Image>();
+	auto inSharedCache = std::make_shared<bool>(false);
+	Thread::runBlocking([call = std::move(call), library, inSharedCache, policy] {
+		auto sharedCache = CodeSigning::verifySharedCache(call->_body.image, call->_body.image_offset);
+		*inSharedCache = sharedCache.has_value();
+		*library = sharedCache ? std::move(*sharedCache) :
+			CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains);
+	});
+
+	thread = _thread.lock();
+	process = thread ? thread->process() : nullptr;
+	if (process) {
+		auto state = process->codeSigningState();
+		bool enforced = state.code_signing_policy == dserver_code_signing_policy_enforce;
+		auto mainImage = process->codeSigningImage();
+		std::string error;
+
+		status = library->state.status;
+		flags = library->state.flags;
+		codeLimit = library->state.code_limit;
+		pageSizeLog2 = library->pageSizeLog2;
+		// library validation only refuses anything under enforcement
+		libraryValidationOk = !enforced || (!*inSharedCache &&
+			CodeSigning::libraryValidationAllows(state, mainImage ? *mainImage : CodeSigning::Image(), *library, error));
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, status, flags, codeLimit, pageSizeLog2, libraryValidationOk);
+};
+
+void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
+	uint64_t signedEnd = 0;
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, signedEnd);
+		return;
+	}
+
+	// read beside the call loop, as in CsRegisterImage
+	auto call = std::static_pointer_cast<CsVerifySimulatorLoader>(thread->activeCall());
+	process.reset();
+	thread.reset();
+	auto result = std::make_shared<std::pair<int, uint64_t>>(-EIO, 0);
+	Thread::runBlocking([call = std::move(call), result] {
+		result->first = CodeSigning::verifySimulatorLoader(call->_body.image, call->_body.image_offset,
+			call->_body.signature_offset, call->_body.signature_size, result->second);
+	});
+	_sendReply(result->first, result->second);
+}
+
+void DarlingServer::Call::CsVerifyDyldCache::processCall() {
+	auto thread = _thread.lock();
+	if (!thread || !thread->process()) {
+		_sendReply(-ESRCH);
+		return;
+	}
+
+	// Keep the request and its file descriptor alive if the guest thread
+	// exits while the blocking worker is still reading the cache.
+	auto call = std::static_pointer_cast<CsVerifyDyldCache>(thread->activeCall());
+	thread.reset();
+	auto result = std::make_shared<int>(-EIO);
+	Thread::runBlocking([call = std::move(call), result] {
+		*result = CodeSigning::verifyDyldCache(call->_body.file, call->_body.signature_offset, call->_body.signature_size);
+	});
+	_sendReply(*result);
+}
+
+//
+// IOSurface service (see "IOSurface service" in rpc-supplement.h)
+//
+
+void DarlingServer::Call::IosurfaceRetain::processCall() {
+	int code = 0;
+	uint32_t surfaceID = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = IOSurfaceRegistry::sharedInstance().retain(process->id(), _body.memory, _body.id_hint, _body.flags, _body.counter_offset, &surfaceID);
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, surfaceID);
+};
+
+void DarlingServer::Call::IosurfaceRelease::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = IOSurfaceRegistry::sharedInstance().release(process->id(), _body.surface_id);
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::IosurfaceLookup::processCall() {
+	int code = 0;
+	int memory = -1;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = IOSurfaceRegistry::sharedInstance().lookup(process->id(), _body.surface_id, &memory);
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	// the reply takes ownership of the new descriptor
+	_sendReply(code, memory);
+};
+
+void DarlingServer::Call::IosurfacePublishGpuBuffer::processCall() {
+	int code = 0;
+	int published = -1;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			dserver_iosurface_gpu_buffer_t info;
+			if (_body.info_size != sizeof(info)) {
+				code = -EINVAL;
+			} else if (!process->readMemory(_body.info, &info, sizeof(info), &code)) {
+				code = -code;
+			} else {
+				dserver_iosurface_gpu_buffer_t publishedInfo;
+				code = IOSurfaceRegistry::sharedInstance().publishGPUBuffer(process->id(), _body.surface_id, _body.buffer, info, &published, &publishedInfo);
+				if (code == 0 && !process->writeMemory(_body.info, &publishedInfo, sizeof(publishedInfo), &code)) {
+					code = -code;
+					close(published);
+					published = -1;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, published);
+};
+
+void DarlingServer::Call::IosurfaceCopyGpuBuffer::processCall() {
+	int code = 0;
+	int buffer = -1;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			dserver_iosurface_gpu_buffer_t info;
+			if (_body.info_size != sizeof(info)) {
+				code = -EINVAL;
+			} else {
+				code = IOSurfaceRegistry::sharedInstance().copyGPUBuffer(process->id(), _body.surface_id, &buffer, &info);
+				if (code == 0 && !process->writeMemory(_body.info, &info, sizeof(info), &code)) {
+					code = -code;
+					close(buffer);
+					buffer = -1;
+				}
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, buffer);
+};
+
+void DarlingServer::Call::IosurfaceSetUsage::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = IOSurfaceRegistry::sharedInstance().setUsage(process->id(), _body.surface_id, _body.usage);
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::IosurfaceGetState::processCall() {
+	int code = 0;
+	IOSurfaceRegistry::State state {};
+
+	if (auto thread = _thread.lock()) {
+		if (thread->process()) {
+			code = IOSurfaceRegistry::sharedInstance().getState(_body.surface_id, &state);
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, state.holders, state.memoryUsers, state.flags);
+};
+
+void DarlingServer::Call::IosurfaceCreatePort::processCall() {
+	uint32_t portName = 0;
+	int code = -ESRCH;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			int exported = -1;
+			code = IOSurfaceRegistry::sharedInstance().exportPort(process->id(), _body.surface_id, _body.memory, &exported);
+			if (code == 0) {
+				// The use is given back exactly once, also on failure; the descriptor only becomes the fileport's on success.
+				auto release = [](void* context) {
+					IOSurfaceRegistry::sharedInstance().releasePort(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context)));
+				};
+				code = dtape_fileport_makeport_with_release(process->_dtapeTask, &exported, &portName,
+					release, reinterpret_cast<void*>(static_cast<uintptr_t>(_body.surface_id)));
+				if (exported >= 0) {
+					close(exported);
+				}
+			}
+		}
+	}
+
+	_sendReply(code, portName);
+};
+
+void DarlingServer::Call::IosurfacePortUseCount::processCall() {
+	uint32_t count = 0;
+	int code = -ESRCH;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = IOSurfaceRegistry::sharedInstance().portUseCount(process->id(), _body.surface_id, &count);
+		}
+	}
+	_sendReply(code, count);
+};
+
+void DarlingServer::Call::KernelControlOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = KernelControl::openSocket(client);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::KernelControlChannelId::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	KernelControl::ChannelID id = {};
+	uint64_t first = 0;
+	uint64_t second = 0;
+	int status = process ? KernelControl::getChannelID(_body.socket, id) : -ESRCH;
+	if (status == 0) {
+		memcpy(&first, id.data(), sizeof first);
+		memcpy(&second, id.data() + sizeof first, sizeof second);
+	}
+	_sendReply(status, first, second);
+}
+
+void DarlingServer::Call::KernelControlAttachUtun::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t unit = 0;
+	int status = -ESRCH;
+	if (process) {
+		FD tunnel(_body.tunnel);
+		_body.tunnel = -1;
+		try {
+			status = KernelControl::attachUtun(_body.socket, std::move(tunnel), unit);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, unit);
+}
+
+void DarlingServer::Call::KernelControlQuery::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t unit = 0;
+	int status = process ? KernelControl::querySocket(_body.socket, unit) : -ESRCH;
+	_sendReply(status, unit);
+}
+
+void DarlingServer::Call::KernelControlSetChannel::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = _body.enabled
+				? KernelControl::enableChannel(_body.socket, process->procDirectory(), process->eternalID())
+				: KernelControl::disableChannel(_body.socket);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		} catch (const std::system_error& error) {
+			status = -error.code().value();
+		}
+	}
+	_sendReply(status);
+}
+
+void DarlingServer::Call::SkywalkOpenChannel::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	KernelControl::ChannelID id;
+	memcpy(id.data(), &_body.id_first, sizeof _body.id_first);
+	memcpy(id.data() + sizeof _body.id_first, &_body.id_second, sizeof _body.id_second);
+	FD channel;
+	int status = -ESRCH;
+	if (process) {
+		// The UTUN kernel pipe has a single client port.
+		if (_body.port != 0) {
+			_sendReply(-EINVAL, -1);
+			return;
+		}
+		try {
+			status = KernelControl::openChannel(id, process->eternalID(), channel);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		} catch (const std::system_error& error) {
+			status = -error.code().value();
+		}
+	}
+	_sendReply(status, channel.extract());
 }
 
 // Hold the task across descriptor transfer even if the process exits or execs.

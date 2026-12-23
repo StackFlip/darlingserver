@@ -33,7 +33,7 @@ static void imq_unlock(Queue* q) { assert(q->busy); q->busy = false; }
 struct Header { int code, number; };
 struct dserver_kqchan_reply_mach_port_read_t { Header header; kevent_qos_s kev; };
 struct dserver_kqchan_reply_mach_port_modify_t { Header header; };
-enum { dserver_kqchan_msgnum_mach_port_read, dserver_kqchan_msgnum_mach_port_modify };
+enum dserver_kqchan_msgnum_t { dserver_kqchan_msgnum_mach_port_read, dserver_kqchan_msgnum_mach_port_modify, dserver_kqchan_msgnum_mach_port_read_stack };
 #include "kqtry.inc"
 namespace DarlingServer {
 struct Thread {};

@@ -38,6 +38,15 @@ struct dtape_task {
  struct dtape_sync_loop *sync_ipc_loops;
  int dataless_policy;
  uint32_t cached_self_port_name;
+	// the signal exceptions (EXC_SOFTWARE with EXC_SOFT_SIGNAL) that threads of the task wait on right now. XNU holds a
+	// traced process stopped (SSTOP) while the debugger handles one, and wait4(2) reports that stop once
+	// (bsd/kern/kern_sig.c issignal(), bsd/kern/kern_exit.c wait1continue()): `sigexc_stop_unreported` is the inverse of the P_LWAITED
+	// bit, set when a stop starts and cleared by dtape_task_take_sigexc_stop(). The stop ends when the debugger replies
+	// to the exception; XNU ends it at PT_CONTINUE/PT_THUPDATE (bsd/kern/mach_process.c), a little later
+	libsimple_lock_t sigexc_stop_lock;
+	unsigned sigexc_stops;
+	int sigexc_stop_signal;
+	bool sigexc_stop_unreported;
 };
 
 __attribute__((always_inline))
@@ -50,6 +59,11 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 
 dtape_task_t* dtape_task_for_proc(struct proc* proc);
 void dtape_task_init(void);
+
+// brackets a thread's wait for the debugger's reply to a signal exception (bsd_signal_number: the BSD signal number)
+void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number);
+void dtape_task_sigexc_stop_end(dtape_task_t* task);
+
 void dtape_task_sync_credentials(dtape_task_t* task);
 void dtape_task_credential_state_init(dtape_task_t* task);
 void dtape_task_credential_state_fork(dtape_task_t* task, dtape_task_t* parent);

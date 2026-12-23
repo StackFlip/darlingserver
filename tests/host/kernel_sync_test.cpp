@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -19,7 +20,13 @@ struct Thread {
 	static void kernelAsync(std::function<void()> function) {
 		// Model work that finishes before submission returns. Joining here keeps
 		// this native positive case safe even with the unmodified implementation.
-		std::thread worker(std::move(function));
+		std::thread worker([function = std::move(function)] {
+			try {
+				function();
+			} catch (...) {
+				// Match the async runner, which catches and drops failed work.
+			}
+		});
 		worker.join();
 	}
 	static void kernelSync(std::function<void()>);
@@ -47,6 +54,24 @@ static bool throws() {
 		return true;
 	}
 	return false;
+}
+
+static bool runThrowing() {
+	unsigned calls = 0;
+	bool onWorker = false;
+	const auto caller = std::this_thread::get_id();
+	try {
+		DarlingServer::Thread::kernelSync([&] {
+			++calls;
+			onWorker = std::this_thread::get_id() != caller;
+			throw 73; // Also require propagation of non-std::exception failures.
+		});
+		return false;
+	} catch (int value) {
+		return value == 73 && calls == 1 && onWorker && run();
+	} catch (...) {
+		return false;
+	}
 }
 }
 
@@ -129,5 +154,8 @@ int main() {
 	std::fflush(stdout);
 	const bool controlled = ControlledCompletion::run();
 	std::printf("%s notification completes before the caller destroys its completion state\n", controlled ? "PASS" : "FAIL");
-	return native && thrown && controlled ? 0 : 1;
+	std::fflush(stdout);
+	const bool throwing = NativeCompletion::runThrowing();
+	std::printf("%s callback failure reaches the caller and subsequent work completes\n", throwing ? "PASS" : "FAIL");
+	return native && thrown && controlled && throwing ? 0 : 1;
 }

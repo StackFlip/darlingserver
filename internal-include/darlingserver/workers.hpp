@@ -49,6 +49,7 @@ namespace DarlingServer {
 		std::atomic<size_t> _spinningWorkers{0};
 		const bool _allowSpin;
 		bool _dying = false;
+		const bool _unlimitedThreads;
 
 		static constexpr unsigned int minimumThreads() {
 			return (Config::singleThreadedWorkQueue) ? 1 : 2;
@@ -66,6 +67,19 @@ namespace DarlingServer {
 			}
 
 			return minimumThreads();
+		};
+
+		size_t batchLimit() const {
+			return _unlimitedThreads ? 1 : 16;
+		};
+
+		// Must be called with the queue mutex held, after the new work was added.
+		bool needsWorker(size_t spinning) const {
+			if (_unlimitedThreads) {
+				// free workers that were already woken for earlier work still count as available
+				return _workItems.size() > _threadsAvailable + spinning;
+			}
+			return _threadsAvailable == 0 && spinning == 0 && _workerThreads.size() < maximumThreads();
 		};
 
 		static constexpr std::chrono::seconds temporaryWorkerWaitPeriod() {
@@ -127,7 +141,7 @@ namespace DarlingServer {
 				}
 
 				if (!_workItems.empty()) {
-					while (!_workItems.empty() && localBatch.size() < 16) {
+					while (!_workItems.empty() && localBatch.size() < batchLimit()) {
 						localBatch.push_back(std::move(_workItems.front()));
 						_workItems.pop();
 					}
@@ -160,7 +174,7 @@ namespace DarlingServer {
 
 					// if we have a work item ready, take it and stop waiting
 					if (!_workItems.empty()) {
-						while (!_workItems.empty() && localBatch.size() < 16) {
+						while (!_workItems.empty() && localBatch.size() < batchLimit()) {
 							localBatch.push_back(std::move(_workItems.front()));
 							_workItems.pop();
 						}
@@ -212,8 +226,13 @@ namespace DarlingServer {
 		};
 
 	public:
-		WorkQueue(std::function<void(WorkItem)> workerFunction, bool allowSpin = true):
-			_workerFunction(workerFunction), _allowSpin(allowSpin)
+		/**
+		 * With `unlimitedThreads`, a temporary worker is started whenever no worker is free, however many there are
+		 * already, and a worker takes one item at a time. This is for work that can wait for a long time (such as
+		 * reading a file served by a guest process), where new work must not wait behind work that is stuck.
+		 */
+		WorkQueue(std::function<void(WorkItem)> workerFunction, bool allowSpin = true, bool unlimitedThreads = false):
+			_workerFunction(workerFunction), _allowSpin(allowSpin), _unlimitedThreads(unlimitedThreads)
 		{
 			std::scoped_lock lock(_queueMutex);
 
@@ -249,7 +268,7 @@ namespace DarlingServer {
 			// if there are no threads available to perform the work AND we have less than the
 			// maximum number of worker threads currently active, spawn a temporary worker thread.
 			const auto spinning = _spinningWorkers.load(std::memory_order_acquire);
-			if (_threadsAvailable == 0 && spinning == 0 && _workerThreads.size() < maximumThreads()) {
+			if (needsWorker(spinning)) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
 			}
@@ -273,7 +292,7 @@ namespace DarlingServer {
 			_hasWork.store(true, std::memory_order_release);
 
 			const auto spinning = _spinningWorkers.load(std::memory_order_acquire);
-			if (_threadsAvailable == 0 && spinning == 0 && _workerThreads.size() < maximumThreads()) {
+			if (needsWorker(spinning)) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
 			}

@@ -38,6 +38,7 @@
 struct dtape_task;
 
 namespace DarlingServer {
+	class RpcRingLane;
 	class CallWithReply;
 
 	struct InlineMachMsgState {
@@ -84,6 +85,14 @@ namespace DarlingServer {
 		static void sendReply(Message&& reply);
 		static void sendReplyRaw(const Address& address, const void* data, size_t size);
 		void sendInlineMachReply(const std::shared_ptr<Call>& self, InlineMachMsgState& state, int resultCode);
+		uint32_t _rpcRingOffer = 0;
+		std::shared_ptr<RpcRingLane> _rpcRingReply;
+
+		// under the target's code signing policy, whether `tracer` may trace `target`; 0, EPERM or EBUSY
+		int _mediateAttach(std::shared_ptr<Process> target, std::shared_ptr<Process> tracer);
+
+		// under the target's code signing policy, whether the caller may change how `target` is traced; 0 or EPERM
+		int _mediateTracing(std::shared_ptr<Process> target);
 
 	public:
 		Call(std::shared_ptr<Thread> thread, Address replyAddress, dserver_rpc_callhdr_t* callHeader);
@@ -98,6 +107,9 @@ namespace DarlingServer {
 		static void recordInlineMachSendHit();
 		static void recordInlineMachRecvHit();
 		static void recordInlineMachRecvFlush();
+		static bool submitRingRequest(const std::shared_ptr<Thread>& thread,
+			const std::shared_ptr<RpcRingLane>& lane, dserver_rpc_callhdr_t header);
+		const std::shared_ptr<RpcRingLane>& rpcRingReply() const { return _rpcRingReply; }
 
 		virtual Number number() const = 0;
         // Diagnostic-only immutable metadata: never participates in call routing.

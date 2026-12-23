@@ -38,21 +38,21 @@ typedef LIST_HEAD(dtape_thread_user_state_head, dtape_thread_user_state) dtape_t
  * including across server microthread suspension; never Linux thread-local. */
 struct xsim_mach_aux_context {
  uint64_t send_msg, send_aux, recv_aux;
- uint32_t send_aux_size, recv_aux_size, main_capacity;
+ uint32_t send_aux_size, recv_aux_size;
  uint32_t required_aux_size, delivered_aux_size;
- bool receiving, linear;
- bool* kq_has_more_events;
+ bool receiving;
 };
 extern mach_msg_return_t xsim_mach_aux_copyin(ipc_kmsg_t, uint64_t);
-extern mach_msg_return_t xsim_mach_aux_copyout(ipc_kmsg_t, uint64_t, uint32_t);
-extern bool xsim_mach_aux_too_large(ipc_kmsg_t, thread_t, uint32_t);
+extern mach_msg_return_t xsim_mach_aux_copyout(ipc_kmsg_t);
+extern bool xsim_mach_aux_too_large(ipc_kmsg_t, thread_t);
 extern void xsim_mach_aux_begin_receive(void);
-extern uint32_t xsim_mach_aux_linear_size(ipc_kmsg_t);
 extern void xsim_mach_aux_free(ipc_kmsg_t);
 
 struct dtape_thread {
 	void* context;
 	struct xsim_mach_aux_context* mach_aux_context;
+	/* while a kqueue channel receives on this thread: whether the queue still held messages when it was unlocked */
+	bool* kq_has_more_events;
 	const char* name;
 	uintptr_t pthread_handle;
 	uintptr_t dispatch_qaddr;
@@ -67,6 +67,7 @@ struct dtape_thread {
 	// buffer still validates that the queued message has no auxiliary data.
 	struct {
 		bool enabled;
+		bool linear;
 		uint64_t address;
 		uint32_t capacity;
 		uint32_t required;
@@ -128,13 +129,20 @@ static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
 	return (dtape_thread_t*)((char*)xnu_thread - offsetof(dtape_thread_t, xnu_thread));
 };
 
-static inline bool dtape_receive_auxiliary_too_large(dtape_thread_t* thread, mach_msg_size_t size)
+/* Use the same capacity and required-size rules in ordinary and shared queues. */
+static inline bool dtape_receive_message_too_large(dtape_thread_t* thread, mach_msg_size_t auxiliary_size,
+    mach_msg_size_t message_size, mach_msg_size_t trailer_size, mach_msg_size_t capacity)
 {
-	if (thread == NULL || !thread->receive_auxiliary.enabled) {
-		return false;
+	uint64_t needed = (uint64_t)message_size + trailer_size;
+	if (thread != NULL && thread->receive_auxiliary.enabled) {
+		thread->receive_auxiliary.required = auxiliary_size;
+		if (thread->receive_auxiliary.linear) {
+			needed += auxiliary_size;
+		} else if (auxiliary_size > thread->receive_auxiliary.capacity) {
+			return true;
+		}
 	}
-	thread->receive_auxiliary.required = size;
-	return size > thread->receive_auxiliary.capacity;
+	return needed > capacity;
 }
 
 __attribute__((always_inline))

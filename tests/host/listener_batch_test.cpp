@@ -51,9 +51,12 @@ static struct Log {
 	Log& error() { return *this; }
 	template<class T> Log& operator<<(const T&) { return *this; }
 } serverLog;
+static uint64_t unroutableDropped = 0;
 struct Listener {
 	int _listenerSocket, _epollFD;
 	MessageQueue _inbox;
+	std::atomic<bool> _stateDumpRequested{false};
+	void _dumpState() { assert(false); }
 	bool _canRead = false;
 	using WorkItem = int;
 	struct Queue {

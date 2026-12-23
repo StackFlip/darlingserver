@@ -141,9 +141,49 @@ void dtape_iokit_power_init(void);
 void dtape_iokit_power_publish(uint64_t inhibit_delay_max_usec, uint32_t flags);
 void dtape_iokit_power_event(uint16_t type, uint32_t flags, int32_t status, uint64_t sequence, uint64_t value);
 
+// These run in a microthread. Copy resolves a send right in the current task and preserves literal null/dead names.
+// Set consumes a real right on success. A null right clears the child's bootstrap port.
+typedef struct dtape_spawn_port_actions dtape_spawn_port_actions_t;
+int dtape_spawn_port_actions_prepare(const uint32_t* names, uint32_t bootstrap_count,
+	uint32_t registered_count, dtape_spawn_port_actions_t** prepared);
+int dtape_spawn_port_actions_apply(dtape_task_t* child, dtape_spawn_port_actions_t* actions);
+void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
+/**
+ * Records the shared-memory object mapped at @p address in @p task. The
+ * descriptor must cover @p size bytes from offset zero. The task map takes
+ * ownership of @p fd, including on failure.
+ *
+ * Returns zero or an errno value.
+ */
+int dtape_task_register_shared_memory(dtape_task_t* task, int fd, uint64_t address, uint64_t size);
+
+/**
+ * Forgets or trims every registered shared-memory range overlapping the
+ * page-aligned half-open range [address, address + size).
+ *
+ * Returns zero or an errno value.
+ */
+int dtape_task_unregister_shared_memory(dtape_task_t* task, uint64_t address, uint64_t size);
+
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
+/**
+ * Makes `host_info()` report @p memory_size bytes of memory; 0 reports the host's memory again.
+ */
+void dtape_host_set_memory_size(uint64_t memory_size);
+
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);
+
+/**
+ * Internal variant of dtape_fileport_makeport() for descriptors carrying an additional service hold.
+ * release(context) runs exactly once, also if allocation or publication fails.
+ */
+int dtape_fileport_makeport_with_release(dtape_task_t* task, int* fd, uint32_t* out_port_name,
+    void (*release)(void*), void* context);
+
+int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argument, uint64_t length);
+int dtape_work_interval_instance(uint32_t phase, uint64_t interval, uint64_t start, uint64_t deadline,
+                                uint64_t finish, uint64_t complexity);
 
 void dtape_kqchan_mach_port_destroy(dtape_kqchan_mach_port_t* kqchan);
 void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
@@ -204,6 +244,15 @@ void dtape_task_release(dtape_task_t* task);
 void dtape_task_dying(dtape_task_t* task);
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
+
+/**
+ * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
+ * Returns true at most once per stop and sets *bsd_signal_number to the signal.
+ */
+bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
+void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
+	uint64_t* parent_unique_id, int32_t* pid_version);
+uint32_t dtape_task_pidversion(dtape_task_t* task);
 bool dtape_task_try_resume(dtape_task_t* task);
 
 /**
@@ -217,7 +266,7 @@ bool dtape_kqchan_mach_port_try_modify(dtape_kqchan_mach_port_t* channel, uint64
 bool dtape_kqchan_mach_port_try_fill(dtape_kqchan_mach_port_t* channel, dserver_kqchan_reply_mach_port_read_t* reply, bool* filled, bool* out_has_more_events);
 void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, bool* out_has_more_events);
 void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan);
-bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size, bool* out_has_more_events);
+bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dtape_thread_t* requester, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size, bool stack_data, bool* out_has_more_events);
 bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
 bool dtape_thread_is_waiting(dtape_thread_t* thread);
 

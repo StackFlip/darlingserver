@@ -1,4 +1,5 @@
 #include <darlingserver/duct-tape/stubs.h>
+#include <darlingserver/duct-tape.h>
 #include <darlingserver/duct-tape/memory.h>
 #include <darlingserver/duct-tape/locks.h>
 #include <darlingserver/duct-tape/task.h>
@@ -11,6 +12,7 @@
 #include <vm/vm_kern.h>
 
 #include <stdlib.h>
+#include <sys/errno.h>
 
 #include <mach_debug/mach_debug.h>
 #include <kern/ipc_kobject.h>
@@ -68,6 +70,7 @@ int fcntl(int fd, int cmd, ...);
 #define MAP_SHARED 0x01
 #define MAP_PRIVATE 0x02
 
+#define PROT_NONE 0x0
 #define PROT_READ 0x1
 #define PROT_WRITE 0x2
 #define PROT_EXEC 0x4
@@ -78,8 +81,33 @@ int fcntl(int fd, int cmd, ...);
 
 #define MFD_CLOEXEC 0x1
 
-void dtape_memory_init(void) {
+// Descriptors whose memfd is mapped by tasks, looked up by the identity the host reports for such a mapping.
+// This lets memory that is already a mapping of such an object (in this task or in a task it was forked from) be
+// remapped, or get a named entry, as the same object instead of a snapshot of it.
+// A descriptor leaves the tree when its last reference is dropped, under the same lock as lookups.
+static dtape_mutex_t dtape_descriptor_identity_lock;
 
+// the fewest shared entries a map has before an insert checks all of them
+#define DTAPE_SHARED_ENTRY_SWEEP_MIN 64
+
+static int dtape_map_shared_descriptor_compare(dtape_map_shared_descriptor_t* first, dtape_map_shared_descriptor_t* second) {
+	if (first->device != second->device) {
+		return first->device < second->device ? -1 : 1;
+	}
+	if (first->inode != second->inode) {
+		return first->inode < second->inode ? -1 : 1;
+	}
+	return 0;
+};
+
+RB_HEAD(dtape_map_shared_descriptor_head, dtape_map_shared_descriptor);
+static struct dtape_map_shared_descriptor_head dtape_descriptors_by_identity;
+RB_PROTOTYPE_SC(static, dtape_map_shared_descriptor_head, dtape_map_shared_descriptor, identity_link, dtape_map_shared_descriptor_compare);
+RB_GENERATE(dtape_map_shared_descriptor_head, dtape_map_shared_descriptor, identity_link, dtape_map_shared_descriptor_compare);
+
+void dtape_memory_init(void) {
+	RB_INIT(&dtape_descriptors_by_identity);
+	dtape_mutex_init(&dtape_descriptor_identity_lock);
 };
 
 static uint64_t dtape_byte_count_to_page_count_round_up(uint64_t byte_count) {
@@ -118,6 +146,9 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
 
 	RB_INIT(&map->shared_entries);
 	dtape_mutex_init(&map->shared_entry_lock);
+	map->shared_entry_serial = 0;
+	map->shared_entry_count = 0;
+	map->shared_entry_sweep_at = DTAPE_SHARED_ENTRY_SWEEP_MIN;
  dtape_mutex_init(&map->named_vm_lock);
  map->named_mappings = NULL;
 	map->backing_cache = NULL;
@@ -125,6 +156,11 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
 	map->backing_cache_prune_watermark = 256;
 
 	return map;
+};
+
+// the device of a region's object, in the form of dtape_hooks->fd_identity
+static uint64_t dtape_region_device(const dtape_memory_region_info_t* region) {
+	return ((uint64_t)region->dev_major << 32) | region->dev_minor;
 };
 
 static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int memfd, uint64_t size) {
@@ -137,8 +173,37 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
 
 	desc->memfd = memfd;
 	desc->size = size;
+	desc->identified = false;
+
+	if (dtape_hooks->fd_identity && dtape_hooks->fd_identity(memfd, &desc->device, &desc->inode)) {
+		dtape_mutex_lock(&dtape_descriptor_identity_lock);
+		desc->identified = RB_INSERT(dtape_map_shared_descriptor_head, &dtape_descriptors_by_identity, desc) == NULL;
+		dtape_mutex_unlock(&dtape_descriptor_identity_lock);
+	}
 
 	return desc;
+};
+
+// returns a retained descriptor for the memfd with the given identity, or NULL
+static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_find(uint64_t device, uint64_t inode) {
+	dtape_map_shared_descriptor_t key;
+	dtape_map_shared_descriptor_t* found;
+
+	if (inode == 0) {
+		return NULL;
+	}
+
+	key.device = device;
+	key.inode = inode;
+
+	dtape_mutex_lock(&dtape_descriptor_identity_lock);
+	found = RB_FIND(dtape_map_shared_descriptor_head, &dtape_descriptors_by_identity, &key);
+	if (found) {
+		os_ref_retain(&found->refcount);
+	}
+	dtape_mutex_unlock(&dtape_descriptor_identity_lock);
+
+	return found;
 };
 
 static void dtape_map_shared_descriptor_retain(dtape_map_shared_descriptor_t* desc) {
@@ -146,9 +211,16 @@ static void dtape_map_shared_descriptor_retain(dtape_map_shared_descriptor_t* de
 };
 
 static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* desc) {
+	// dropping the last reference and leaving the identity tree are one step for lookups
+	dtape_mutex_lock(&dtape_descriptor_identity_lock);
 	if (os_ref_release(&desc->refcount) != 0) {
+		dtape_mutex_unlock(&dtape_descriptor_identity_lock);
 		return;
 	}
+	if (desc->identified) {
+		RB_REMOVE(dtape_map_shared_descriptor_head, &dtape_descriptors_by_identity, desc);
+	}
+	dtape_mutex_unlock(&dtape_descriptor_identity_lock);
 
 	close(desc->memfd);
 	free(desc);
@@ -175,47 +247,274 @@ static void dtape_map_shared_entry_destroy(dtape_map_shared_entry_t* shared_entr
 	free(shared_entry);
 };
 
-static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
-	RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
-};
+static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry);
 
-static void dtape_map_insert_shared_entry(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
-	dtape_mutex_lock(&map->shared_entry_lock);
-	dtape_map_insert_shared_entry_locked(map, shared_entry);
-	dtape_mutex_unlock(&map->shared_entry_lock);
-};
-
-/**
- * Returns entries in-order.
- * If the number of entries returned is equal to the space provided and the address of the last entry returned still falls
- * within the target region, there may be additional entries intersecting the region. You can call this function again with
- * the address just after the last entry to continue searching.
- */
-static size_t dtape_map_find_shared_entries_locked(dtape_map_t* map, uint64_t address, uint64_t size, dtape_map_shared_entry_t** out_entries, size_t entry_count) {
+static void dtape_map_unregister_shared_memory(vm_map_t map, uint64_t address, uint64_t size) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+	const uint64_t end = address + size;
 	dtape_map_shared_entry_t* entry;
-	size_t count = 0;
+	dtape_map_shared_entry_t* next;
 
-	if (entry_count == 0) {
-		return count;
-	}
+	dtape_mutex_lock(&map->shared_entry_lock);
+	RB_FOREACH_SAFE(entry, dtape_map_shared_entry_head, &map->shared_entries, next) {
+		const uint64_t entry_end = entry->address + entry->size;
+		if (entry_end <= address || entry->address >= end)
+			continue;
 
-	RB_FOREACH(entry, dtape_map_shared_entry_head, &map->shared_entries) {
-		if (entry->address + entry->size < address || entry->address > address + size) {
+		if (address <= entry->address && end >= entry_end) {
+			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+			--map->shared_entry_count;
+			dtape_map_shared_entry_destroy(entry);
 			continue;
 		}
 
-		out_entries[count++] = entry;
-
-		if (count == entry_count) {
-			break;
+		if (address <= entry->address) {
+			const uint64_t removed = end - entry->address;
+			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+			entry->address = end;
+			entry->size -= removed;
+			entry->page_offset += removed / page_size;
+			RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, entry);
+			continue;
 		}
+
+		if (end >= entry_end) {
+			entry->size = address - entry->address;
+			continue;
+		}
+
+		// The removed range is in the middle. If the second tree node cannot be
+		// allocated, discard the registration rather than leave a stale range.
+		dtape_map_shared_entry_t* right = dtape_map_shared_entry_create(end,
+			entry_end - end,
+			entry->page_offset + (end - entry->address) / page_size,
+			entry->descriptor);
+		if (!right) {
+			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+			--map->shared_entry_count;
+			dtape_map_shared_entry_destroy(entry);
+			continue;
+		}
+		entry->size = address - entry->address;
+		dtape_map_insert_shared_entry_locked(map, right);
+	}
+	dtape_mutex_unlock(&map->shared_entry_lock);
+}
+
+// Whether every byte in the entry is still mapped from the expected object
+// offset. This guards against replacement paths that did not send an explicit
+// unregister notification.
+static bool dtape_map_shared_object_mapped(dtape_map_t* map, uint64_t address, uint64_t size,
+		uint64_t page_offset, dtape_map_shared_descriptor_t* descriptor) {
+	const uint64_t end = address + size;
+	dtape_memory_region_info_t region_info;
+	uint64_t expected_offset = page_offset * sysconf(_SC_PAGESIZE);
+
+	if (!descriptor->identified) {
+		return true;
 	}
 
-	return count;
+	while (address < end) {
+		uint64_t region_end;
+
+		if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, address, &region_info))
+			return false;
+
+		// a shared mapping whose object the region lookup could not identify: don't guess
+		if (region_info.shared && region_info.inode == 0)
+			return true;
+
+		region_end = region_info.start_address + region_info.page_count * sysconf(_SC_PAGESIZE);
+		if (region_info.start_address > address || region_end <= address ||
+				!region_info.shared || dtape_region_device(&region_info) != descriptor->device ||
+				region_info.inode != descriptor->inode ||
+				region_info.map_offset + (address - region_info.start_address) != expected_offset)
+			return false;
+
+		uint64_t next = region_end < end ? region_end : end;
+		expected_offset += next - address;
+		address = next;
+	}
+
+	return true;
 };
 
-// TODO: we should have the process inform us when it unmaps a shared entry that we remapped;
-//       right now, we only close the memfd when the process dies (so the memory is potentially in-use needlessly).
+/**
+ * Drops the shared entries that overlap the given range and whose object the task no longer maps anywhere in the entry's range.
+ *
+ * The server is not told when a task unmaps a shared entry (or maps something else over it), so such an entry would
+ * otherwise keep its object (and the memfd behind it) until the task dies, and a later remap or memory entry of new memory
+ * at the same address would share the old object instead of the task's memory.
+ */
+static void dtape_map_sweep_shared_entries(dtape_map_t* map, uint64_t address, uint64_t size) {
+	typedef struct {
+		uint64_t address;
+		uint64_t size;
+		uint64_t serial;
+		uint64_t page_offset;
+		dtape_map_shared_descriptor_t* descriptor;
+		bool mapped;
+	} candidate_t;
+	const uint64_t end = (size > UINT64_MAX - address) ? UINT64_MAX : address + size;
+	dtape_map_shared_entry_t* entry;
+	candidate_t* candidates;
+	size_t count = 0;
+
+	// the task's memory is looked up without holding the lock (a lookup may block), so note the entries first...
+	dtape_mutex_lock(&map->shared_entry_lock);
+	if (map->shared_entry_count == 0) {
+		dtape_mutex_unlock(&map->shared_entry_lock);
+		return;
+	}
+	candidates = malloc(map->shared_entry_count * sizeof(*candidates));
+	if (!candidates) {
+		dtape_mutex_unlock(&map->shared_entry_lock);
+		return;
+	}
+	RB_FOREACH(entry, dtape_map_shared_entry_head, &map->shared_entries) {
+		if (count == map->shared_entry_count) {
+			break;
+		}
+		if (entry->address + entry->size <= address || entry->address >= end) {
+			continue;
+		}
+		candidates[count++] = (candidate_t) { entry->address, entry->size, entry->serial,
+			entry->page_offset, entry->descriptor, true };
+		dtape_map_shared_descriptor_retain(entry->descriptor);
+	}
+	dtape_mutex_unlock(&map->shared_entry_lock);
+
+	for (size_t i = 0; i < count; ++i) {
+		candidates[i].mapped = dtape_map_shared_object_mapped(map, candidates[i].address,
+			candidates[i].size, candidates[i].page_offset, candidates[i].descriptor);
+	}
+
+	// ...and drop the unmapped ones that are still there
+	dtape_mutex_lock(&map->shared_entry_lock);
+	for (size_t i = 0; i < count; ++i) {
+		dtape_map_shared_entry_t key;
+
+		if (candidates[i].mapped) {
+			continue;
+		}
+		key.address = candidates[i].address;
+		entry = RB_FIND(dtape_map_shared_entry_head, &map->shared_entries, &key);
+		if (entry && entry->serial == candidates[i].serial) {
+			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+			--map->shared_entry_count;
+			dtape_map_shared_entry_destroy(entry);
+		}
+	}
+	dtape_mutex_unlock(&map->shared_entry_lock);
+
+	for (size_t i = 0; i < count; ++i) {
+		dtape_map_shared_descriptor_release(candidates[i].descriptor);
+	}
+	free(candidates);
+};
+
+static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
+	dtape_map_shared_entry_t* replaced;
+
+	shared_entry->serial = map->shared_entry_serial++;
+	replaced = RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	if (replaced) {
+		// the task mapped the new entry's object over the one that was mapped at this address
+		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, replaced);
+		dtape_map_shared_entry_destroy(replaced);
+		RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	} else {
+		++map->shared_entry_count;
+	}
+};
+
+static void dtape_map_insert_shared_entry(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
+	bool sweep;
+
+	dtape_mutex_lock(&map->shared_entry_lock);
+	dtape_map_insert_shared_entry_locked(map, shared_entry);
+	sweep = map->shared_entry_count >= map->shared_entry_sweep_at;
+	dtape_mutex_unlock(&map->shared_entry_lock);
+
+	if (sweep) {
+		// Each time the count doubles, every entry is checked, so the entries the task no longer maps are dropped
+		// with an amount of work proportional to the number of inserts.
+		dtape_map_sweep_shared_entries(map, 0, UINT64_MAX);
+
+		dtape_mutex_lock(&map->shared_entry_lock);
+		map->shared_entry_sweep_at = map->shared_entry_count * 2;
+		if (map->shared_entry_sweep_at < DTAPE_SHARED_ENTRY_SWEEP_MIN) {
+			map->shared_entry_sweep_at = DTAPE_SHARED_ENTRY_SWEEP_MIN;
+		}
+		dtape_mutex_unlock(&map->shared_entry_lock);
+	}
+};
+
+bool dtape_vm_map_inherit_shared_entries(vm_map_t map, vm_map_t parent_map) {
+	dtape_map_shared_entry_t* parent_entry;
+	bool success = true;
+
+	if (!parent_map) {
+		return true;
+	}
+	// Do not copy registrations invalidated by an unreported host replacement.
+	dtape_map_sweep_shared_entries(parent_map, 0, UINT64_MAX);
+
+	dtape_mutex_lock(&parent_map->shared_entry_lock);
+	RB_FOREACH(parent_entry, dtape_map_shared_entry_head, &parent_map->shared_entries) {
+		dtape_map_shared_entry_t* entry = dtape_map_shared_entry_create(parent_entry->address,
+			parent_entry->size, parent_entry->page_offset, parent_entry->descriptor);
+		if (!entry) {
+			success = false;
+			break;
+		}
+		dtape_map_insert_shared_entry_locked(map, entry);
+	}
+	dtape_mutex_unlock(&parent_map->shared_entry_lock);
+
+	return success;
+};
+
+int dtape_task_register_shared_memory(dtape_task_t* task, int fd, uint64_t address, uint64_t size) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+	dtape_map_shared_descriptor_t* descriptor;
+	dtape_map_shared_entry_t* entry;
+
+	if (fd < 0) {
+		return EBADF;
+	}
+	if (size == 0 || (address & (page_size - 1)) != 0 ||
+		(size & (page_size - 1)) != 0 || address + size < address) {
+		close(fd);
+		return EINVAL;
+	}
+
+	descriptor = dtape_map_shared_descriptor_create(fd, size);
+	if (!descriptor) {
+		close(fd);
+		return ENOMEM;
+	}
+	entry = dtape_map_shared_entry_create(address, size, 0, descriptor);
+	if (!entry) {
+		dtape_map_shared_descriptor_release(descriptor);
+		return ENOMEM;
+	}
+
+	dtape_map_insert_shared_entry(task->xnu_task.map, entry);
+	dtape_map_shared_descriptor_release(descriptor);
+	return 0;
+};
+
+int dtape_task_unregister_shared_memory(dtape_task_t* task, uint64_t address, uint64_t size) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+
+	if (size == 0 || (address & (page_size - 1)) != 0 ||
+			(size & (page_size - 1)) != 0 || address + size < address)
+		return EINVAL;
+
+	dtape_map_unregister_shared_memory(task->xnu_task.map, address, size);
+	return 0;
+}
 
 void dtape_vm_map_destroy(vm_map_t map) {
  while (map->named_mappings) {
@@ -476,9 +775,14 @@ int (copyin)(const user_addr_t user_addr, void* kernel_addr, vm_size_t nbytes) {
 	return (copyinmap(current_map(), user_addr, kernel_addr, nbytes) == KERN_SUCCESS) ? 0 : 1;
 };
 
-int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
+/* explicit destination map (see memory.h). */
+int dtape_copyout_on_map(vm_map_t map, const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
 	// it doesn't actually modify kernel_addr
-	return (copyoutmap(current_map(), (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : 1;
+	return (copyoutmap(map, (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : 1;
+};
+
+int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
+	return dtape_copyout_on_map(current_map(), kernel_addr, user_addr, nbytes);
 };
 
 // XNU's ARM pmap.h also defines these two as macros, but files that do not include it need the functions.
@@ -486,8 +790,12 @@ int (copyinmsg)(const user_addr_t user_addr, char* kernel_addr, mach_msg_size_t 
 	return (copyin)(user_addr, kernel_addr, nbytes);
 };
 
+int dtape_copyoutmsg_on_map(vm_map_t map, const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
+	return dtape_copyout_on_map(map, kernel_addr, user_addr, nbytes);
+};
+
 int (copyoutmsg)(const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
-	return (copyout)(kernel_addr, user_addr, nbytes);
+	return dtape_copyoutmsg_on_map(current_map(), kernel_addr, user_addr, nbytes);
 };
 
 kern_return_t kmem_suballoc(vm_map_t parent, vm_offset_t* addr, vm_size_t size, boolean_t pageable, int flags, vm_map_kernel_flags_t vmk_flags, vm_tag_t tag, vm_map_t* new_map) {
@@ -1107,6 +1415,7 @@ static kern_return_t vm_map_remove_xsim_unlocked(vm_map_t map, vm_map_offset_t s
 		if (dtape_hooks->task_free_pages(map->dtape_task->context, start, dtape_byte_count_to_page_count_round_down(end - start)) < 0) {
 			return KERN_FAILURE;
 		}
+		dtape_map_unregister_shared_memory(map, start, end - start);
 		return KERN_SUCCESS;
 	}
 };
@@ -1268,6 +1577,20 @@ static int dtape_open_region_backing(vm_map_t target_map, const dtape_memory_reg
 		}
 	}
 
+	// an object the server keeps for a mapping of a task: shared anonymous memory or a remapped range
+	if (region->shared && region->inode != 0) {
+		dtape_map_shared_descriptor_t* descriptor = dtape_map_shared_descriptor_find(dtape_region_device(region), region->inode);
+		if (descriptor) {
+			int known_fd = writable ? fcntl(descriptor->memfd, DTAPE_F_DUPFD_CLOEXEC, 0)
+			                        : dtape_reopen_descriptor_readonly(descriptor->memfd);
+			dtape_map_shared_descriptor_release(descriptor);
+			if (known_fd >= 0) {
+				if (out_kind) *out_kind = 3;
+				return known_fd;
+			}
+		}
+	}
+
 	if (!dtape_map_files_blocked && dtape_hooks->task_map_files_blocked && dtape_hooks->task_map_files_blocked()) {
 		dtape_map_files_blocked = true;
 	}
@@ -1370,6 +1693,32 @@ static int dtape_open_region_backing(vm_map_t target_map, const dtape_memory_reg
 	*cursor = '\0';
 
 	return open(path, (writable ? DTAPE_O_RDWR : DTAPE_O_RDONLY) | DTAPE_O_CLOEXEC);
+};
+
+// A host mapping can begin inside a shared descriptor, for example after mprotect
+// splits the mapping or a caller maps only part of a named entry.
+static dtape_map_shared_descriptor_t* dtape_descriptor_for_region(
+		const dtape_memory_region_info_t* region, uintptr_t address, size_t size,
+		uint64_t* byte_offset) {
+	if (!region->shared || address < region->start_address)
+		return NULL;
+
+	uint64_t relative = address - region->start_address;
+	if (relative > UINT64_MAX - region->map_offset)
+		return NULL;
+
+	uint64_t offset = region->map_offset + relative;
+	dtape_map_shared_descriptor_t* descriptor =
+		dtape_map_shared_descriptor_find(dtape_region_device(region), region->inode);
+	if (!descriptor)
+		return NULL;
+	if (offset > descriptor->size || size > descriptor->size - offset) {
+		dtape_map_shared_descriptor_release(descriptor);
+		return NULL;
+	}
+
+	*byte_offset = offset;
+	return descriptor;
 };
 
 static vm_prot_t dtape_region_vm_protection(const dtape_memory_region_info_t* region) {
@@ -2564,7 +2913,11 @@ static kern_return_t mach_vm_protect_xsim_unlocked(vm_map_t map, mach_vm_offset_
 		prot |= PROT_EXEC;
 	}
 
-	if (!dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot)) {
+	int error = dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot);
+	if (error == 13 /* Linux EACCES */) {
+		return KERN_PROTECTION_FAILURE;
+	}
+	if (error != 0) {
 		return KERN_FAILURE;
 	}
 

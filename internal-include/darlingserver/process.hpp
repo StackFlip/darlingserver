@@ -20,6 +20,7 @@
 #ifndef _DARLINGSERVER_PROCESS_HPP_
 #define _DARLINGSERVER_PROCESS_HPP_
 
+#include <array>
 #include <sys/types.h>
 #include <exec_witness.hpp>
 #include <startup_binding.hpp>
@@ -34,6 +35,8 @@
 #include <atomic>
 #include <vector>
 #include <mutex>
+#include <string>
+#include <optional>
 #include <utility>
 #include <shared_mutex>
 #include <unordered_map>
@@ -45,11 +48,16 @@
 #include <darlingserver/rpc.h>
 #include <darlingserver/logging.hpp>
 #include <darlingserver/registry.hpp>
+#include <darlingserver/rpc-supplement.h>
 
 struct DTapeHooks;
 
 namespace DarlingServer {
 	class Thread;
+
+	namespace CodeSigning {
+		struct Image;
+	};
 	class Server;
 	class Call;
 
@@ -61,6 +69,13 @@ namespace DarlingServer {
 		friend class Registry<Process>;
 
 	public:
+		struct SpawnExecOptions {
+			std::optional<bool> datalessPolicy;
+			dtape_spawn_port_actions_t* portActions = nullptr;
+			// The launch requirement the new image must satisfy; see CodeSigning::checkLaunchRequirement.
+			std::vector<uint8_t> launchRequirement;
+		};
+
 		enum class Architecture {
 			Invalid = dserver_rpc_architecture_invalid,
 			i386 = dserver_rpc_architecture_i386,
@@ -148,6 +163,7 @@ namespace DarlingServer {
 		pid_t _nspid;
 		EternalID _eid = 0;
 		std::shared_ptr<FD> _pidfd;
+		FD _procDirectory;
 		bool registrationAlive() const;
 		mutable std::mutex _procFdLock;
 		mutable std::shared_ptr<FD> _mapsFd;
@@ -185,6 +201,9 @@ namespace DarlingServer {
 		mutable std::mutex _taskPublicationLock;
 		dtape_task_t* _dtapeTask;
 		std::weak_ptr<Process> _parentProcess;
+		std::weak_ptr<Process> _responsibleProcess;
+		// Only the checked-in fork image can receive a spawn bootstrap action.
+		bool _spawnPortsEligible = false;
 		bool _startSuspended = false;
 		bool _pendingReplacement = false;
         Xsim::StartupBinding _startupBinding;
@@ -216,6 +235,14 @@ namespace DarlingServer {
 		std::unordered_map<uint64_t, SandboxFork> _sandboxForks;
 		void _initializeSandboxRoot();
 		void _publishSandbox();
+		bool _stoppedAtStart = false;
+		// Process-scoped I/O policy, inherited at fork and kept across exec.
+		bool _materializeDatalessFiles = true;
+		// Belongs to _execTransaction: applied when that exec's new image checks in, discarded when the exec fails.
+		std::optional<SpawnExecOptions> _execSpawnOptions;
+		std::vector<uint8_t> _imageLaunchRequirement;
+		void _applySpawnExecOptionsLocked();
+		dtape_spawn_port_actions_t* _discardSpawnExecOptionsLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -225,9 +252,18 @@ namespace DarlingServer {
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
+		std::array<uint8_t, 16> _executableUuid = {};
+		uint32_t _executablePlatform = 0;
 		// The path of the program of _execTransaction, published when the kernel has replaced the image.
 		std::string _execPath;
 		std::atomic<bool> _dead{false};
+
+		// code signing state; see `dserver_cs_state_t`
+		dserver_cs_state_t _csState;
+		std::shared_ptr<const CodeSigning::Image> _csImage;
+		bool _csMayRegister = false;
+		void _resetCodeSigningState();
+
 		std::shared_ptr<Process> _selfReference = nullptr;
 		// Duct-taped tasks whose context is this object. Exec adds one while others can still hold the previous one.
 		std::atomic<uint32_t> _dtapeTaskCount{1};
@@ -299,23 +335,40 @@ namespace DarlingServer {
 
 		EternalID eternalID() const;
 
+		// A borrowed descriptor for the original process, valid for this Process's lifetime.
+		int procDirectory() const;
+
 		std::vector<std::shared_ptr<Thread>> threads() const;
 
 		std::string vchrootPath() const;
+		// Prepare before publishing the descriptor/path pair under _rwlock.
+		// Preparation failure leaves the previous pair and its ownership intact.
 		void setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor);
 
 		std::shared_ptr<Process> parentProcess() const;
 
+		NSID responsibleProcessID() const;
+		bool setResponsibleProcess(const std::shared_ptr<Process>& responsible);
+		bool maySetProcessResponsibility() const;
+
 		bool startSuspended() const;
 		void setStartSuspended(bool startSuspended);
+		bool stoppedAtStart() const;
+		void setStoppedAtStart(bool stoppedAtStart);
+		bool datalessMaterialization() const;
+		void setDatalessMaterialization(bool allowed);
 
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 
 		int notifyCheckin(Architecture architecture, bool mainThread, bool forkChild);
+        // On success the process owns options->portActions.
         int prepareExec(bool darling, uint64_t& transaction, std::shared_ptr<FD> listener,
-                        const struct xsim_credentials* execCredential, std::string path);
+                        const struct xsim_credentials* execCredential, std::string path,
+                        std::optional<SpawnExecOptions> options = std::nullopt);
         void execListenerResult(uint64_t transaction);
+        // The execve of a checkout will not happen or has failed; `transaction` is the one of its prepareExec().
+        void cancelExec(uint64_t transaction);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
@@ -363,12 +416,69 @@ namespace DarlingServer {
 
 		std::shared_ptr<Process> tracerProcess() const;
 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
+		/**
+		 * Forgets the tracer, but only if it is `tracerProcess`. Returns whether the process has no tracer afterwards.
+		 */
+		bool clearTracerProcess(std::shared_ptr<Process> tracerProcess);
+
+		/**
+		 * The process's (guest) user ID, as the process itself set it.
+		 */
+		uint32_t guestUID() const;
+
+		/**
+		 * The process's code signing state.
+		 */
+		dserver_cs_state_t codeSigningState() const;
+
+		/**
+		 * The image the process registered, if a signed one was.
+		 */
+		std::shared_ptr<const CodeSigning::Image> codeSigningImage() const;
+		bool codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const;
+
+		/**
+		 * Records the image the process starts from.
+		 *
+		 * @returns `false` if, under the `enforce` policy, the process may not register an image (a
+		 *          forked process, or one that already registered since it started).
+		 */
+		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+			std::optional<uint64_t> launchGeneration = std::nullopt);
+		std::pair<uint64_t, std::vector<uint8_t>> imageLaunchRequirement() const;
+
+		/**
+		 * Sets and clears `CS_*` flags; the caller decides which ones may be changed.
+		 *
+		 * @returns The new flags.
+		 */
+		uint32_t updateCodeSigningFlags(uint32_t set, uint32_t clear);
+
+		/**
+		 * Records that the process called ptrace(PT_DENY_ATTACH).
+		 */
+		void denyAttach();
+
+		/**
+		 * Records that the process applied a sandbox profile. This cannot be undone; the
+		 * process's forked children and the images it execs stay marked.
+		 */
+		void markSandboxed();
 
 		std::string executablePath() const;
 		void setExecutablePath(std::string path);
 		// The path of the program the process runs now: an execve() that the kernel has completed counts,
 		// although the loader of the new program has not checked in yet.
 		std::string currentExecutablePath();
+
+
+		/**
+		 * The LC_UUID of the main executable (all zeros when it has none).
+		 */
+		std::array<uint8_t, 16> executableUuid() const;
+		void setExecutableUuid(const std::array<uint8_t, 16>& uuid);
+		uint32_t executablePlatform() const;
+		void setExecutablePlatform(uint32_t platform);
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);

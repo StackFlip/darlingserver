@@ -57,6 +57,15 @@ const struct sockaddr_un& DarlingServer::Address::raw() const {
 	return _address;
 };
 
+bool DarlingServer::Address::isEmpty() const {
+	for (size_t i = 0; i < sizeof(_address.sun_path); ++i) {
+		if (_address.sun_path[i] != '\0') {
+			return false;
+		}
+	}
+	return true;
+};
+
 size_t DarlingServer::Address::rawSize() const {
 	return _size;
 };
@@ -175,6 +184,7 @@ void DarlingServer::Message::resetForRecv(size_t bufferSpace, size_t descriptorS
 	_isRecvUnfilled = true;
 	receivedAt = 0;
 	_sendNotificationCallback = nullptr;
+	_sendFailureCallback = nullptr;
 	_buffer.resize(bufferSpace);
 
 	_header.msg_name = &_socketAddress.raw();
@@ -193,6 +203,8 @@ void DarlingServer::Message::_initWithOther(Message&& other) {
 	receivedAt = other.receivedAt;
 	_sendNotificationCallback = std::move(other._sendNotificationCallback);
 	other._sendNotificationCallback = nullptr;
+	_sendFailureCallback = std::move(other._sendFailureCallback);
+	other._sendFailureCallback = nullptr;
 	_isRecvUnfilled = other._isRecvUnfilled;
 	other._isRecvUnfilled = false;
 
@@ -334,7 +346,7 @@ const std::vector<uint8_t>& DarlingServer::Message::data() const {
 	return _buffer;
 };
 
-DarlingServer::Address DarlingServer::Message::address() const {
+const DarlingServer::Address& DarlingServer::Message::address() const {
 	return _socketAddress;
 };
 
@@ -658,6 +670,14 @@ void DarlingServer::Message::setSendNotificationCallback(std::function<void()> s
 	_sendNotificationCallback = sendNotificationCallback;
 };
 
+std::function<void(int)> DarlingServer::Message::sendFailureCallback() const {
+	return _sendFailureCallback;
+};
+
+void DarlingServer::Message::setSendFailureCallback(std::function<void(int)> sendFailureCallback) {
+	_sendFailureCallback = sendFailureCallback;
+};
+
 //
 // message queue
 //
@@ -689,6 +709,17 @@ std::optional<DarlingServer::Message> DarlingServer::MessageQueue::pop() {
 	}
 };
 
+static std::atomic<uint64_t> outgoingDropped{0};
+static std::atomic<uint64_t> incomingDropped{0};
+
+uint64_t DarlingServer::MessageQueue::outgoingDropCount() {
+	return outgoingDropped;
+};
+
+uint64_t DarlingServer::MessageQueue::incomingDropCount() {
+	return incomingDropped;
+};
+
 void DarlingServer::MessageQueue::drainTo(std::vector<Message>& out) {
 	out.clear();
 	std::scoped_lock lock(_lock);
@@ -715,7 +746,7 @@ bool DarlingServer::MessageQueue::waitsAfter(int error) {
 			// The client is gone. Nobody waits for this message.
 			return false;
 		default:
-			messageLog.error() << "Dropping outgoing message (its client gets no reply): " << strerror(error) << messageLog.endLog;
+			messageLog.error() << "Dropping outgoing message (its client gets no reply): " << strerror(error) << " (" << ++outgoingDropped << " so far)" << messageLog.endLog;
 			return false;
 	}
 };
@@ -737,9 +768,7 @@ bool DarlingServer::MessageQueue::trySendDirect(int socket, Message& message) {
 		hdr.msg_controllen = 0;
 	}
 	if (hdr.msg_name != nullptr) {
-		auto address = reinterpret_cast<const sockaddr_un*>(hdr.msg_name);
-		static constexpr char emptyPath[sizeof(address->sun_path)] = {};
-		if (memcmp(address->sun_path, emptyPath, sizeof(emptyPath)) == 0) {
+		if (message.address().isEmpty()) {
 			hdr.msg_name = nullptr;
 			hdr.msg_namelen = 0;
 		}
@@ -757,12 +786,22 @@ bool DarlingServer::MessageQueue::trySendDirect(int socket, Message& message) {
 		if (errno == EINTR) {
 			continue;
 		}
-		return !waitsAfter(errno);
+		const int error = errno;
+		if (waitsAfter(error)) {
+			return false;
+		}
+		if (auto failureCallback = message.sendFailureCallback()) {
+			failureCallback(error);
+		}
+		return true;
 	}
 };
 
 bool DarlingServer::MessageQueue::sendMany(int socket) {
 	bool canSendMore = true;
+	// run after `_lock` is released: a failure callback may wake a thread that pushes to this queue
+	std::vector<std::pair<std::function<void(int)>, int>> failures;
+	{
 	std::scoped_lock lock(_lock);
 	const bool wasOutOfMemory = _outOfMemory;
 	_outOfMemory = false;
@@ -781,10 +820,7 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 			}
 
 			// some systems report EINVAL when sending to an address filled with null bytes.
-			auto address = reinterpret_cast<sockaddr_un*>(mmsgs[i].msg_hdr.msg_name);
-			static constexpr char emptyPath[sizeof(address->sun_path)] = {};
-			const bool isAddressEmpty = memcmp(address->sun_path, emptyPath, sizeof(emptyPath)) == 0;
-			if (isAddressEmpty) {
+			if (_messages[i].address().isEmpty()) {
 				mmsgs[i].msg_hdr.msg_name = nullptr;
 				mmsgs[i].msg_hdr.msg_namelen = 0;
 			}
@@ -810,6 +846,9 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 					canSendMore = false;
 					break;
 				}
+				if (auto failureCb = _messages.front().sendFailureCallback()) {
+					failures.emplace_back(std::move(failureCb), err);
+				}
 				// sendmmsg() reports an error only for the first message. Drop it and send the others.
 				_messages.pop_front();
 			}
@@ -824,8 +863,19 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 			}
 		}
 	}
-
 	_hasQueued.store(!_messages.empty(), std::memory_order_release);
+	}
+
+	for (auto& [failureCb, err] : failures) {
+		try {
+			failureCb(err);
+		} catch (const std::exception& e) {
+			messageLog.error() << "Send failure callback threw: " << e.what() << messageLog.endLog;
+		} catch (...) {
+			messageLog.error() << "Send failure callback threw an unknown exception" << messageLog.endLog;
+		}
+	}
+
 	return canSendMore;
 };
 
@@ -890,7 +940,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket, size_t budget) {
 			if (_recvMmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
 				// The body or the descriptors did not fit, or this process has no free descriptor. The descriptors
 				// that did arrive would be taken for others, so they close with the replaced buffer.
-				messageLog.warning() << "Dropping an incoming message that did not fit (flags " << _recvMmsgs[i].msg_hdr.msg_flags << ")" << messageLog.endLog;
+				messageLog.warning() << "Dropping an incoming message that did not fit (flags " << _recvMmsgs[i].msg_hdr.msg_flags << "; " << ++incomingDropped << " so far)" << messageLog.endLog;
 				_recvScratch[i] = Message::createRecvBuffer(_recvBufSize, 4);
 				continue;
 			}

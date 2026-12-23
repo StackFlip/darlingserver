@@ -348,6 +348,12 @@ struct DarlingServer::Kqchan::MachPort::MachPortState {
 		uint64_t arg0 = 0;
 		uint64_t arg1 = 0;
 		uint64_t arg2 = 0;
+		// Read only: the buffer is a stack that the message fills from its end (KEVENT_FLAG_STACK_DATA)
+		bool stackData = false;
+
+		dserver_kqchan_msgnum_t readNumber() const {
+			return stackData ? dserver_kqchan_msgnum_mach_port_read_stack : dserver_kqchan_msgnum_mach_port_read;
+		};
 	};
 
 	dtape_kqchan_mach_port_t* dtapeKqchan = nullptr;
@@ -444,14 +450,16 @@ void DarlingServer::Kqchan::MachPort::_processMessages() {
 				_modify(modify->receive_buffer, modify->receive_buffer_size, modify->saved_filter_flags, modify->header.tid);
 			} break;
 
-			case dserver_kqchan_msgnum_mach_port_read: {
+			case dserver_kqchan_msgnum_mach_port_read:
+			case dserver_kqchan_msgnum_mach_port_read_stack: {
 				if (msg->data().size() < sizeof(dserver_kqchan_call_mach_port_read_t)) {
 					throw std::invalid_argument("Message buffer was too small for dserver_kqchan_call_mach_port_read");
 				}
 
 				auto read = reinterpret_cast<dserver_kqchan_call_mach_port_read_t*>(callhdr);
 
-				_read(read->default_buffer, read->default_buffer_size, read->header.tid);
+				_read(read->default_buffer, read->default_buffer_size, read->header.tid,
+					callhdr->number == dserver_kqchan_msgnum_mach_port_read_stack);
 			} break;
 
 			default:
@@ -497,7 +505,7 @@ bool DarlingServer::Kqchan::MachPort::_tryDrain(const std::shared_ptr<MachPortSt
 			reply.header.number = dserver_kqchan_msgnum_mach_port_modify;
 			op.owner->_sendRaw(&reply, sizeof(reply));
 		} else {
-			read.header.number = dserver_kqchan_msgnum_mach_port_read;
+			read.header.number = op.readNumber();
 			read.header.code = filled ? 0 : 0xdead;
 			op.owner->_sendRaw(&read, sizeof(read));
 		}
@@ -530,8 +538,8 @@ void DarlingServer::Kqchan::MachPort::_drain(const std::shared_ptr<MachPortState
 		}
 
 		bool hasMoreEvents = false;
-		auto runner = Thread::currentThread();
 		if (op.kind == MachPortState::Op::Kind::Modify) {
+			auto runner = Thread::currentThread();
 			runner->impersonate(op.thread);
 			dtape_kqchan_mach_port_modify(state->dtapeKqchan, op.arg0, op.arg1, op.arg2, &hasMoreEvents);
 			runner->impersonate(nullptr);
@@ -546,13 +554,11 @@ void DarlingServer::Kqchan::MachPort::_drain(const std::shared_ptr<MachPortState
 
 		dserver_kqchan_reply_mach_port_read_t reply{};
 		reply.header.code = 0;
-		reply.header.number = dserver_kqchan_msgnum_mach_port_read;
-		runner->impersonate(op.thread);
-		if (!dtape_kqchan_mach_port_fill(state->dtapeKqchan, &reply, op.arg0, op.arg1, &hasMoreEvents)) {
+		reply.header.number = op.readNumber();
+		if (!op.thread->fillMachPortChannel(state->dtapeKqchan, &reply, op.arg0, op.arg1, op.stackData, &hasMoreEvents)) {
 			kqchanMachPortLog.debug() << *op.owner << ": no events to read" << kqchanMachPortLog.endLog;
 			reply.header.code = 0xdead;
 		}
-		runner->impersonate(nullptr);
 
 		op.owner->_sendRaw(&reply, sizeof(reply));
 		if (hasMoreEvents) {
@@ -594,7 +600,7 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 	}
 };
 
-void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid) {
+void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid, bool stackData) {
 	kqchanMachPortLog.debug() << *this << ": received read request with {defaultBuffer=" << defaultBuffer << ",defaultBufferSize=" << defaultBufferSize << "}" << kqchanMachPortLog.endLog;
 
 	{
@@ -624,8 +630,9 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 
 	auto maybeThread = threadRegistry().lookupEntryByNSID(nstid);
 
-	if (!maybeThread) {
-		throw std::runtime_error("No thread for Mach port kqchan read?");
+	auto process = _process.lock();
+	if (!process || !maybeThread || (*maybeThread)->process() != process) {
+		throw std::runtime_error("Unknown Mach port channel reader");
 	}
 
 	auto thread = *maybeThread;
@@ -639,6 +646,7 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 		op.thread = std::move(thread);
 		op.arg0 = defaultBuffer;
 		op.arg1 = defaultBufferSize;
+		op.stackData = stackData;
 		_state->queue.push_back(std::move(op));
 		if (!_state->draining) {
 			_state->draining = true;

@@ -33,10 +33,12 @@
 #include <array>
 #include <darlingserver/registry.hpp>
 #include <sys/eventfd.h>
+#include <sstream>
 #include <darlingserver/duct-tape.h>
 #include <sys/timerfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -545,6 +547,16 @@ struct DTapeHooks {
 		}
 	};
 
+	static bool dtape_hook_fd_identity(int fd, uint64_t* device, uint64_t* inode) {
+		struct stat st;
+		if (fstat(fd, &st) < 0) {
+			return false;
+		}
+		*device = ((uint64_t)major(st.st_dev) << 32) | minor(st.st_dev);
+		*inode = st.st_ino;
+		return true;
+	};
+
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
 		// a dead process has no regions; getNextRegion()'s ESRCH must not be thrown through the duct-tape's C code
 		try {
@@ -554,12 +566,12 @@ struct DTapeHooks {
 		}
 	};
 
-	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
+	static int dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
 		try {
 			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection);
-			return true;
-		} catch (std::system_error e) {
-			return false;
+			return 0;
+		} catch (const std::system_error& e) {
+			return e.code().value() ? e.code().value() : EIO;
 		}
 	};
 
@@ -658,6 +670,7 @@ struct DTapeHooks {
 		.task_allocate_pages = dtape_hook_task_allocate_pages,
 		.task_free_pages = dtape_hook_task_free_pages,
 		.task_map_file = dtape_hook_task_map_file,
+		.fd_identity = dtape_hook_fd_identity,
 		.task_get_next_region = dtape_hook_task_get_next_region,
 		.task_change_protection = dtape_hook_task_change_protection,
 		.task_sync_memory = dtape_hook_task_sync_memory,
@@ -691,6 +704,14 @@ struct DTapeHooks {
 #endif
 	};
 };
+
+// bind() uses sun_path as a NUL-terminated string and strncpy() would silently cut a longer path, leaving the socket under the cut name
+void DarlingServer::checkSocketPathLength(const std::string& path) {
+	struct sockaddr_un addr;
+	if (path.size() >= sizeof(addr.sun_path)) {
+		throw std::runtime_error("darlingserver socket path is " + std::to_string(path.size()) + " bytes, over the " + std::to_string(sizeof(addr.sun_path) - 1) + "-byte limit of sun_path: " + path + "; use a shorter prefix path");
+	}
+}
 
 DarlingServer::Server::Server(std::string prefix):
 	_prefix(prefix),
@@ -726,6 +747,8 @@ DarlingServer::Server::Server(std::string prefix):
 	if (_wakeupFD < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to create eventfd for on-demand epoll wakeups");
 	}
+	// until this is set the handler's write fails harmlessly with EBADF
+	_stateDumpWakeFD = _wakeupFD;
 
 	_epollFD = epoll_create1(EPOLL_CLOEXEC);
 	if (_epollFD < 0) {
@@ -771,6 +794,8 @@ DarlingServer::Server::Server(std::string prefix):
 };
 
 DarlingServer::Server::~Server() {
+	// the SIGUSR1 handler writes to this descriptor from any thread; once it is closed the number can belong to anything else
+	_stateDumpWakeFD = -1;
 	close(_epollFD);
 	close(_wakeupFD);
 	close(_listenerSocket);
@@ -779,8 +804,21 @@ DarlingServer::Server::~Server() {
 
 extern "C" int dtape_min_log_level;
 
+uint64_t DarlingServer::Server::monotonicNs() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+};
+
 static std::atomic<int> profileEventFD{-1};
 static_assert(std::atomic<int>::is_always_lock_free);
+
+// inbound messages whose Call::callFromMessage threw; touched only by the main loop
+static uint64_t unroutableDropped = 0;
+
+uint64_t DarlingServer::Server::unroutableDropCount() {
+	return unroutableDropped;
+};
 
 // SIGUSR1 can interrupt a stats writer. Only wake the listener here.
 void DarlingServer::Server::requestProfileDump() {
@@ -802,6 +840,33 @@ void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monit
 	} catch (const std::exception& e) {
 		// The callback may have closed its descriptor already.
 		serverLog.error() << "The monitor could not be removed (" << e.what() << ")" << serverLog.endLog;
+	}
+};
+
+void DarlingServer::Server::requestStateDump() {
+	_stateDumpRequested = true;
+	// the loop may be asleep in epoll_wait; the result is ignored, a full eventfd already means a wake-up is pending
+	(void)!eventfd_write(_stateDumpWakeFD, 1);
+};
+
+void DarlingServer::Server::_dumpState() {
+	try {
+		// one string, one log call: log messages are written without a lock and would interleave with other threads' lines
+		std::ostringstream out;
+		const auto threads = threadRegistry().copyEntries();
+		out << "state dump: server pid=" << getpid() << " prefix=" << _prefix
+			<< " uptimeMs=" << (monotonicNs() - _startNs) / 1000000
+			<< " processes=" << processRegistry().size() << " threads=" << threads.size()
+			<< " outgoingDrops=" << MessageQueue::outgoingDropCount()
+			<< " receiveBufferDrops=" << MessageQueue::incomingDropCount()
+			<< " unroutableDrops=" << unroutableDropped << "\n";
+		for (const auto& thread: threads) {
+			thread->describeState(out);
+			out << "\n";
+		}
+		serverLog.error() << out.str() << serverLog.endLog;
+	} catch (const std::exception& e) {
+		serverLog.error() << "state dump failed: " << e.what() << serverLog.endLog;
 	}
 };
 
@@ -833,6 +898,8 @@ void DarlingServer::Server::start() {
 
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
+
+	_startNs = monotonicNs();
 
 	xsimIOKitPowerStart();
 	catalogInitThread.join();
@@ -872,6 +939,11 @@ void DarlingServer::Server::start() {
 	bool registrationReady = false;
 
 	while (true) {
+		// first, before any path that `continue`s: the EINTR path below skips everything after `epoll_wait`
+		if (_stateDumpRequested.exchange(false)) {
+			_dumpState();
+		}
+
 		bool first = false;
 		if (!ready && registrationReady) {
 			registrationReady = false;
@@ -919,8 +991,7 @@ void DarlingServer::Server::start() {
 					if (ready && ready->process->_dead) break;
 					call = Call::callFromMessage(std::move(msg), registrations, first && &msg == inboxBatch.data());
 				} catch (const std::exception& e) {
-					static uint64_t dropped = 0;
-					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
+					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++unroutableDropped << " so far)" << serverLog.endLog;
 					continue;
 				}
 				if (call) {
@@ -1129,6 +1200,10 @@ void DarlingServer::Server::_worker(WorkItem item) {
 void DarlingServer::Server::scheduleInline(std::function<void()> work) {
 	_workQueue.push(std::move(work));
 };
+
+void DarlingServer::Server::dispatchRingCall(std::shared_ptr<Thread> thread) {
+	scheduleThread(std::move(thread));
+}
 
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
 	_workQueue.push(std::move(thread));

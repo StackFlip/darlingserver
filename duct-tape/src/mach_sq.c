@@ -1221,8 +1221,7 @@ static int sq_receive_node(dtape_sq_slot_t* slot, ipc_port_t port, const dsq_set
 		}
 		msize = ipc_kmsg_copyout_size(first, thread->map);
 		auxiliary_size = first->ikm_aux_size;
-		xsim_too_large = xsim_mach_aux_too_large(first, thread,
-		    msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option));
+		xsim_too_large = xsim_mach_aux_too_large(first, thread);
 	} else if ((flags & DSQ_NODE_INLINE) && index < DSQ_TNODES) {
 		msize = node.size;
 	} else {
@@ -1241,9 +1240,9 @@ static int sq_receive_node(dtape_sq_slot_t* slot, ipc_port_t port, const dsq_set
 		return SQ_R_RETRY;
 	}
 
-	const bool auxiliary_too_large = xsim_too_large || dtape_receive_auxiliary_too_large(dtape_thread_for_xnu_thread(thread),
-	    auxiliary_size);
-	too_large = auxiliary_too_large || msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size;
+	dtape_thread_t* dthread = dtape_thread_for_xnu_thread(thread);
+	const mach_msg_size_t trailer_size = REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option);
+	too_large = dtape_receive_message_too_large(dthread, auxiliary_size, msize, trailer_size, max_size) || xsim_too_large;
 	if (too_large && (option & MACH_RCV_LARGE)) {
 		// left queued, as ipc_mqueue_select_on_thread() does; the receiver learns the member's name
 		thread->ith_receiver_name = mqueue->imq_receiver_name;
@@ -1277,7 +1276,7 @@ static int sq_receive_node(dtape_sq_slot_t* slot, ipc_port_t port, const dsq_set
 	}
 
 	msize = ipc_kmsg_copyout_size(kmsg, thread->map);
-	too_large = auxiliary_too_large || msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size;
+	too_large = dtape_receive_message_too_large(dthread, auxiliary_size, msize, trailer_size, max_size) || xsim_too_large;
 
 	thread->ith_kmsg = kmsg;
 	thread->ith_seqno = seqno;

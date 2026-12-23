@@ -23,7 +23,7 @@ endfunction()
 
 # tests that compile the real source files unchanged
 
-foreach(topic message_recv message_recv_reuse message_send message_send_stall message_direct_send message_credentials)
+foreach(topic message_recv message_recv_reuse message_send message_send_stall message_send_drop message_direct_send message_credentials)
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
 endforeach()
 
@@ -118,10 +118,26 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/socket_path_length.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/socket_path_length.inc
+		${host}/extract-static.sh ${root}/src/server.cpp DarlingServer::checkSocketPathLength
+	DEPENDS ${host}/extract-static.sh ${root}/src/server.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/launchd_handshake.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/launchd_handshake.inc
 		${host}/extract-static.sh ${root}/src/darlingserver.cpp sendReadyByte readReadyByte
+	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/overlay_usable.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/overlay_usable.inc
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -160,6 +176,13 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/process-ctor-inc.sh ${root} ${gen}/process_ctor.inc
 	DEPENDS ${host}/process-ctor-inc.sh ${root}/src/process.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/vchroot/process.inc ${gen}/vchroot/call.inc ${gen}/vchroot/destructor.inc ${gen}/vchroot/include/darlingserver/rpc.h
+	COMMAND sh ${host}/vchroot-inc.sh ${root} ${gen}/vchroot
+	DEPENDS ${host}/vchroot-inc.sh ${host}/extract-static.sh ${root}/src/process.cpp ${root}/src/call.cpp
+		${root}/scripts/generate-rpc-wrappers.py
 	VERBATIM
 )
 add_custom_command(
@@ -230,6 +253,29 @@ target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/
 dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc ${root}/src/utility.cpp)
 target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc" PROCESS_OWNS_LIFETIME_FD=1)
 
+add_custom_command(
+	OUTPUT ${gen}/process_memory.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_memory.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
+dserver_host_test(process_memory_transfer SOURCES ${host}/process_memory_transfer_test.cpp ${gen}/process_memory.inc)
+target_compile_definitions(dserver_process_memory_transfer_test PRIVATE PROCESS_MEMORY_INC="${gen}/process_memory.inc")
+
+dserver_host_test(vchroot TEMP_DIR SOURCES ${host}/vchroot_test.cpp ${gen}/vchroot/process.inc ${gen}/vchroot/call.inc
+	${gen}/vchroot/destructor.inc ${gen}/vchroot/include/darlingserver/rpc.h)
+target_include_directories(dserver_vchroot_test BEFORE PRIVATE ${gen}/vchroot/include)
+target_compile_definitions(dserver_vchroot_test PRIVATE VCHROOT_PROCESS_INC="${gen}/vchroot/process.inc"
+	VCHROOT_CALL_INC="${gen}/vchroot/call.inc" VCHROOT_DESTRUCTOR_INC="${gen}/vchroot/destructor.inc"
+	VCHROOT_UTILITY_SOURCE="${root}/src/utility.cpp")
+if (DSERVER_ASAN OR DSERVER_UBSAN)
+	target_compile_options(dserver_vchroot_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-sanitize-recover=undefined)
+	target_link_options(dserver_vchroot_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+set_tests_properties(darlingserver_vchroot PROPERTIES TIMEOUT 25 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")
 
@@ -238,8 +284,13 @@ target_compile_definitions(dserver_prefix_preinit_test PRIVATE PREFIX_PREINIT_IN
 
 dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp ${gen}/launchd_handshake.inc)
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
+
+dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc)
+target_compile_definitions(dserver_overlay_usable_test PRIVATE OVERLAY_USABLE_INC="${gen}/overlay_usable.inc")
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")
+dserver_host_test(socket_path_length TEMP_DIR SOURCES ${host}/socket_path_length_test.cpp ${gen}/socket_path_length.inc)
+target_compile_definitions(dserver_socket_path_length_test PRIVATE SOCKET_PATH_LENGTH_INC="${gen}/socket_path_length.inc")
 
 dserver_host_test(thread_discovery SOURCES ${host}/thread_discovery_test.cpp ${gen}/thread_discovery.inc)
 target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVERY_INC="${gen}/thread_discovery.inc")
@@ -285,10 +336,15 @@ target_compile_definitions(dserver_pthread_cancel_test PRIVATE
 	PTHREAD_CANCEL_FNS_INC="${gen}/pthread_cancel_fns.inc"
 )
 
-dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc)
+dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc ${root}/duct-tape/src/arm64-step.c)
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
-target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
+target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include ${root}/duct-tape/internal-include)
+
+# the A64 successor-PC decoder used to single-step arm64 threads
+dserver_host_test(arm64_step SOURCES ${host}/arm64_step_test.c ${root}/duct-tape/src/arm64-step.c)
+target_compile_options(dserver_arm64_step_test PRIVATE -std=gnu11)
+target_include_directories(dserver_arm64_step_test PRIVATE ${root}/duct-tape/internal-include)
 
 # the perf events behind the x86 debug registers
 dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)
@@ -301,3 +357,7 @@ set_source_files_properties(${gen}/rpc/src/rpc.c PROPERTIES HEADER_FILE_ONLY TRU
 target_include_directories(dserver_rpc_reply_fd_test BEFORE PRIVATE ${gen}/rpc/include ${gen}/rpc/internal-include ${host})
 target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w)
 target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")
+
+dserver_host_test(rpc_ring SOURCES ${host}/rpc_ring_test.c ${root}/rpc/rpc-ring-memory.c)
+target_compile_options(dserver_rpc_ring_test PRIVATE -std=gnu11)
+set_tests_properties(darlingserver_rpc_ring PROPERTIES TIMEOUT 20)

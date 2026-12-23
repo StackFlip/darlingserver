@@ -25,6 +25,10 @@
 #include <darlingserver/registry.hpp>
 #include <darlingserver/exit_status.hpp>
 #include <darlingserver/frame-trace.hpp>
+#include <darlingserver/code-signing.hpp>
+#include <darlingserver/system-config.hpp>
+#include <darlingserver/iosurface.hpp>
+#include <kern/cs_blobs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <sys/uio.h>
@@ -57,6 +61,7 @@ std::atomic<uint64_t> DarlingServer::Process::_watchBirthCounter{0};
 DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
+	_spawnPortsEligible(forkChild),
 	_architecture(architecture)
 {
 	FD pidfd(pipe ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
@@ -68,6 +73,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
     // _pidfd can be a lifetime pipe. This separately owns a real Linux pidfd.
     if (int error = _execWitness.initialize(id))
         throw std::system_error(error, std::generic_category(), "Cannot retain actual process lifetime");
+	_procDirectory = FD(open(("/proc/" + std::to_string(id)).c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
 
 	// we could use stat instead of status, but it's more complicated with comm potentially getting in the way of parsing (it can include whitespace and parentheses)
 	std::ifstream statusFile("/proc/" + std::to_string(id) + "/status");
@@ -112,12 +118,30 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 			if (forkChild && (!forkParentNSID || parentProcess->nsid() == forkParentNSID)) {
 				_architecture = parentProcess->_architecture;
 				_executablePath = parentProcess->_executablePath;
+				_executableUuid = parentProcess->_executableUuid;
+				_executablePlatform = parentProcess->_executablePlatform;
 			}
 
 			// inherit vchroot from parent process
 			_vchrootDescriptor = parentProcess->_vchrootDescriptor;
 			_cachedVchrootPath = parentProcess->_cachedVchrootPath;
+
+			_responsibleProcess = parentProcess->_responsibleProcess;
+			_materializeDatalessFiles = parentProcess->_materializeDatalessFiles;
+
+			// a forked process runs the same code as its parent, in the same sandbox,
+			// but has not denied attachment itself
+			_csState = parentProcess->_csState;
+			_csState.darling_flags = CodeSigning::darlingFlagsInheritedByFork(_csState.darling_flags);
+			_csImage = parentProcess->_csImage;
 		}
+	}
+
+	if (!parentProcess) {
+		_resetCodeSigningState();
+
+		// the first process has no parent to inherit from, so it may register once
+		_csMayRegister = (_nspid == 1);
 	}
 
 	struct xsim_credentials initialCredentials{};
@@ -158,6 +182,7 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
 #else
 	#error Unknown architecture
 #endif
+	_resetCodeSigningState();
 	_dtapeTask = dtape_task_create(nullptr, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 };
 
@@ -186,6 +211,10 @@ DarlingServer::EternalID DarlingServer::Process::eternalID() const {
 	return _eid;
 };
 
+int DarlingServer::Process::procDirectory() const {
+	return _procDirectory.fd();
+};
+
 void DarlingServer::Process::_setEternalID(EternalID eid) {
 	_eid = eid;
 };
@@ -209,22 +238,25 @@ std::string DarlingServer::Process::vchrootPath() const {
 };
 
 void DarlingServer::Process::setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor) {
-	std::unique_lock lock(_rwlock);
-	_vchrootDescriptor = directoryDescriptor;
+	// Prepare the complete candidate before replacing either published field.
+	// Keep the temporary buffer owned if readlink or string allocation fails.
+	std::unique_ptr<char[]> tmp(new char[4096]);
 
-	char* tmp = new char[4096];
-
-	auto fdPath = "/proc/self/fd/" + std::to_string(_vchrootDescriptor->fd());
-	auto len = readlink(fdPath.c_str(), tmp, 4095);
+	auto fdPath = "/proc/self/fd/" + std::to_string(directoryDescriptor->fd());
+	auto len = readlink(fdPath.c_str(), tmp.get(), 4095);
 
 	if (len < 0) {
 		throw std::system_error(errno, std::generic_category(), "readlink");
 	}
 
-	tmp[len] = '\0';
-
-	_cachedVchrootPath = std::string(tmp);
-	delete[] tmp;
+	std::string path(tmp.get(), len);
+	{
+		std::unique_lock lock(_rwlock);
+		_vchrootDescriptor.swap(directoryDescriptor);
+		_cachedVchrootPath.swap(path);
+	}
+	// The former descriptor and path are released after unlocking. Readers
+	// which retained the old descriptor continue to own that reference.
 };
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::currentProcess() {
@@ -238,6 +270,61 @@ std::shared_ptr<DarlingServer::Process> DarlingServer::Process::currentProcess()
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::parentProcess() const {
 	return _parentProcess.lock();
+};
+
+DarlingServer::Process::NSID DarlingServer::Process::responsibleProcessID() const {
+	std::shared_ptr<Process> responsible;
+	{
+		std::shared_lock lock(_rwlock);
+		responsible = _responsibleProcess.lock();
+	}
+	return responsible && !responsible->isDead() ? responsible->nsid() : nsid();
+};
+
+namespace {
+
+std::optional<DarlingServer::Process::ID> kernelParentID(DarlingServer::Process::ID processID) {
+	std::ifstream status("/proc/" + std::to_string(processID) + "/status");
+	std::string line;
+	while (std::getline(status, line)) {
+		if (line.compare(0, 5, "PPid:") == 0) {
+			std::istringstream parentField(line.substr(5));
+			DarlingServer::Process::ID parentID;
+			if (parentField >> parentID && parentID > 0) {
+				return parentID;
+			}
+			break;
+		}
+	}
+	return std::nullopt;
+}
+
+} // namespace
+
+bool DarlingServer::Process::setResponsibleProcess(const std::shared_ptr<Process>& responsible) {
+	if (responsible.get() == this || responsible->isDead() || id() <= 0 ||
+		guestUID() != responsible->guestUID()) {
+		return false;
+	}
+
+	// An entitled service can adopt a child or a service started alongside it by launchd.
+	// Use the kernel parent because fork check-in receives a guest-supplied parent PID.
+	auto parentID = kernelParentID(id());
+	if (!parentID || *parentID != responsible->id()) {
+		auto init = processRegistry().lookupEntryByNSID(1);
+		if (!init || parentID != (*init)->id() || kernelParentID(responsible->id()) != parentID) {
+			return false;
+		}
+	}
+
+	std::unique_lock lock(_rwlock);
+	_responsibleProcess = responsible;
+	return true;
+};
+
+bool DarlingServer::Process::maySetProcessResponsibility() const {
+	std::shared_lock lock(_rwlock);
+	return _csImage && _csImage->maySetProcessResponsibility && (_csState.flags & CS_VALID);
 };
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::kernelProcess() {
@@ -257,6 +344,26 @@ bool DarlingServer::Process::startSuspended() const {
 void DarlingServer::Process::setStartSuspended(bool startSuspended) {
 	std::unique_lock lock(_rwlock);
 	_startSuspended = startSuspended;
+};
+
+bool DarlingServer::Process::stoppedAtStart() const {
+	std::shared_lock lock(_rwlock);
+	return _stoppedAtStart;
+};
+
+void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
+	std::unique_lock lock(_rwlock);
+	_stoppedAtStart = stoppedAtStart;
+};
+
+bool DarlingServer::Process::datalessMaterialization() const {
+	std::shared_lock lock(_rwlock);
+	return _materializeDatalessFiles;
+};
+
+void DarlingServer::Process::setDatalessMaterialization(bool allowed) {
+	std::unique_lock lock(_rwlock);
+	_materializeDatalessFiles = allowed;
 };
 
 bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode, bool alreadyLocked, bool quiet) const {
@@ -1119,6 +1226,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
     if (mainThread && _mainCheckinSeen && !_pendingReplacement) return 0;
     bool didExec = _pendingReplacement;
     if (didExec) _replacementInProgress = true;
+	dtape_spawn_port_actions_t* oldSpawnPorts = nullptr;
 
 	if (didExec) {
 		// exec case
@@ -1150,7 +1258,13 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 		if (!mainThread) {
 			throw std::runtime_error("Main thread for process died?");
 		}
+		mainThread->dropRpcRingLane();
 		_threads[mainThread->nsid()] = mainThread;
+
+		{
+			std::unique_lock threadLock(mainThread->_rwlock);
+			oldSpawnPorts = mainThread->_takeSpawnPortsLocked();
+		}
 
 		// update the process architecture
 		_architecture = architecture;
@@ -1166,11 +1280,21 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 		if (_execCredentialSet) dtape_task_exec_credentials(newTask, &_execCredential);
 		_execCredentialSet = false;
 
+		// Retire the old signature before exposing the new task identity.
+		auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
+		_resetCodeSigningState();
+		_csState.darling_flags |= kept;
+		_csMayRegister = true;
+
 		// now replace the main thread's duct-taped thread with a new one
 		auto oldThread = mainThread->_dtapeThread;
 		++mainThread->_dtapeThreadCount;
 		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
-		mainThread->_dtapeThread = newThread;
+		{
+			// Thread::retainDuctTapeThread() reads it from other threads
+			std::unique_lock threadLock(mainThread->_rwlock);
+			mainThread->_dtapeThread = newThread;
+		}
 		Thread::refreshCurrentDtapeCache();
 		dtape_watchports_transfer(oldTask, newTask, newThread);
   if (_pendingSpawnWatches) {
@@ -1181,6 +1305,10 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
    dtape_watchports_release(_pendingSpawnWatches);
    _pendingSpawnWatches = nullptr;
   }
+
+		// the loader reports the new image's UUID and platform once it has parsed the image
+		_executableUuid = {};
+		_executablePlatform = 0;
 
 		// S2C calls on the replaced image are never answered
 		mainThread->_cancelS2C(false);
@@ -1205,6 +1333,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 	// replaces the architecture inherited at task creation.
 
     if (didExec) {
+        _applySpawnExecOptionsLocked();
         ++_execCount;
         _execWitness.finish(_execTransaction);
         _execTransaction = 0;
@@ -1226,8 +1355,13 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 	const uint64_t execCount = _execCount;
 
 	lock.unlock();
+	// what the replaced image prepared for a child it never spawned
+	dtape_spawn_port_actions_destroy(oldSpawnPorts);
 
 	if (didExec) {
+		// the image the process held IOSurfaces from is gone
+		IOSurfaceRegistry::sharedInstance().forgetProcess(id());
+
 		// notify listeners that we have exec'd (i.e. been replaced)
 		_notifyListeningKqchannels(NOTE_EXEC, 0, execCount);
 	} else {
@@ -1248,6 +1382,32 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 		}
 	}
 	return 0;
+};
+
+void DarlingServer::Process::_applySpawnExecOptionsLocked() {
+	_imageLaunchRequirement.clear();
+	if (!_execSpawnOptions) {
+		return;
+	}
+	_imageLaunchRequirement = std::move(_execSpawnOptions->launchRequirement);
+	if (_execSpawnOptions->datalessPolicy) {
+		_materializeDatalessFiles = *_execSpawnOptions->datalessPolicy;
+	}
+	if (auto* actions = _execSpawnOptions->portActions) {
+		int error = dtape_spawn_port_actions_apply(_dtapeTask, actions);
+		dtape_spawn_port_actions_destroy(actions);
+		if (error != 0) {
+			processLog.warning() << *this << ": Failed to apply spawn port actions after exec (" << error
+				<< ")" << processLog.endLog;
+		}
+	}
+	_execSpawnOptions.reset();
+};
+
+dtape_spawn_port_actions_t* DarlingServer::Process::_discardSpawnExecOptionsLocked() {
+	auto* actions = _execSpawnOptions ? _execSpawnOptions->portActions : nullptr;
+	_execSpawnOptions.reset();
+	return actions;
 };
 
 void DarlingServer::Process::_markExecReplacement() {
@@ -1291,6 +1451,10 @@ Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
         _execTransaction = 0;
         _execListener.reset();
         _execPath.clear();
+        if (auto* actions = _discardSpawnExecOptionsLocked()) {
+            // releasing port rights needs a microthread and must not run under _rwlock
+            Thread::kernelAsync([actions]() { dtape_spawn_port_actions_destroy(actions); });
+        }
         _execCheckinBlocked = true;
         if (!_execWaiters.empty()) {
             if (Thread::currentThread() != nullptr) {
@@ -1304,7 +1468,7 @@ Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
 }
 
 int DarlingServer::Process::prepareExec(bool darling, uint64_t& transaction, std::shared_ptr<FD> listener,
-        const struct xsim_credentials* execCredential, std::string path) {
+        const struct xsim_credentials* execCredential, std::string path, std::optional<SpawnExecOptions> options) {
     std::unique_lock lock(_rwlock);
     if (_dead) return -ESRCH;
     if (_replacementInProgress) return -EBUSY;
@@ -1312,6 +1476,8 @@ int DarlingServer::Process::prepareExec(bool darling, uint64_t& transaction, std
     // Drain its available failure byte before admitting a subsequent Checkout.
     if (_execTransaction) _resolveExecLocked();
     if (_execTransaction || _pendingReplacement) return -EBUSY;
+    // Only a Darling image checks in again to receive the options.
+    if (options && !darling) return -EINVAL;
     uintptr_t address = 0;
     int error = _execWitness.executableAddress(address);
     if (!error) error = _execWitness.prepare(address, transaction);
@@ -1325,6 +1491,8 @@ int DarlingServer::Process::prepareExec(bool darling, uint64_t& transaction, std
     if (execCredential) _execCredential = *execCredential;
     _execListener = std::move(listener);
     _execFailureSeen = false;
+    _execSpawnOptions = std::move(options);
+    _spawnPortsEligible = false;
     processLog.debug() << *this << ": prepared witnessed exec transaction " << transaction << processLog.endLog;
     return 0;
 }
@@ -1347,6 +1515,16 @@ void DarlingServer::Process::execListenerResult(uint64_t transaction) {
             << " error=" << observed.error << processLog.endLog;
     }
     if (nonDarlingReplacement) notifyDead();
+}
+
+void DarlingServer::Process::cancelExec(uint64_t transaction) {
+	std::unique_lock lock(_rwlock);
+	if (!transaction || transaction != _execTransaction || _replacementInProgress) {
+		return; // its listener reported the failure first
+	}
+	// The caller is the old image, so the execve failed whether or not its failure byte has been read.
+	_execFailureSeen = true;
+	_resolveExecLocked();
 }
 
 void DarlingServer::Process::registerKqchan(std::shared_ptr<Kqchan> kqchan) {
@@ -2418,6 +2596,119 @@ bool DarlingServer::Process::setTracerProcess(std::shared_ptr<Process> tracerPro
 	return true;
 };
 
+bool DarlingServer::Process::clearTracerProcess(std::shared_ptr<Process> tracerProcess) {
+	std::unique_lock lock(_rwlock);
+	auto current = _tracerProcess.lock();
+	if (current && current != tracerProcess) {
+		return false;
+	}
+	_tracerProcess.reset();
+	return true;
+};
+
+void DarlingServer::Process::_resetCodeSigningState() {
+	static std::atomic<uint64_t> nextGeneration{1};
+	auto config = SystemConfig::sharedInstance().current();
+
+	memset(&_csState, 0, sizeof(_csState));
+	_csState.version = DSERVER_CS_STATE_VERSION;
+	_csState.size = sizeof(_csState);
+	_csState.status = dserver_cs_status_unregistered;
+	_csState.code_signing_policy = config.code_signing_policy;
+	_csState.csr_active_config = config.csr_active_config;
+	_csState.generation = nextGeneration++;
+	_csImage = nullptr;
+	_csMayRegister = false;
+};
+
+uint32_t DarlingServer::Process::guestUID() const {
+	int uid = -1;
+	std::shared_lock lock(_rwlock);
+	dtape_task_uidgid(_dtapeTask, -1, -1, &uid, nullptr);
+	return static_cast<uint32_t>(uid);
+};
+
+dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
+	std::shared_lock lock(_rwlock);
+	auto state = _csState;
+	state.audit_pidversion = !_dead && _dtapeTask ? dtape_task_pidversion(_dtapeTask) : 0;
+	return state;
+};
+
+std::shared_ptr<const DarlingServer::CodeSigning::Image> DarlingServer::Process::codeSigningImage() const {
+	std::shared_lock lock(_rwlock);
+	return _csImage;
+};
+
+bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const {
+	std::shared_lock lock(_rwlock);
+	if (version == 0 || _dead || !_dtapeTask || dtape_task_pidversion(_dtapeTask) != version) {
+		return false;
+	}
+	image = _csImage;
+	return true;
+};
+
+std::pair<uint64_t, std::vector<uint8_t>> DarlingServer::Process::imageLaunchRequirement() const {
+	std::shared_lock lock(_rwlock);
+	return {_csState.generation, _imageLaunchRequirement};
+}
+
+bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+		std::optional<uint64_t> launchGeneration) {
+	std::unique_lock lock(_rwlock);
+
+	if (launchGeneration) {
+		if (_imageLaunchRequirement.empty() || !_csMayRegister || *launchGeneration != _csState.generation) {
+			return false;
+		}
+	} else if (!_imageLaunchRequirement.empty()) {
+		return false;
+	}
+
+	// registering once per exec only matters when a code signing policy is in effect
+	if (!image || (!_csMayRegister && (_csState.code_signing_policy == dserver_code_signing_policy_enforce ||
+			image->maySetProcessResponsibility))) {
+		return false;
+	}
+	_csMayRegister = false;
+
+	auto policy = _csState.code_signing_policy;
+	auto csr = _csState.csr_active_config;
+	auto generation = _csState.generation;
+	auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
+
+	_csState = image->state;
+	_csState.code_signing_policy = policy;
+	_csState.csr_active_config = csr;
+	_csState.generation = generation;
+	_csState.darling_flags = (image->state.darling_flags & DSERVER_CS_TRUST_STORE) | kept;
+	_csImage = (image->state.status == dserver_cs_status_valid) ? image : nullptr;
+
+	return true;
+};
+
+uint32_t DarlingServer::Process::updateCodeSigningFlags(uint32_t set, uint32_t clear) {
+	std::unique_lock lock(_rwlock);
+
+	// only a validly signed process has flags to change; clearing CS_VALID is permanent
+	if (_csState.status == dserver_cs_status_valid) {
+		_csState.flags = (_csState.flags | set) & ~clear;
+	}
+
+	return _csState.flags;
+};
+
+void DarlingServer::Process::denyAttach() {
+	std::unique_lock lock(_rwlock);
+	_csState.darling_flags |= DSERVER_CS_DENY_ATTACH;
+};
+
+void DarlingServer::Process::markSandboxed() {
+	std::unique_lock lock(_rwlock);
+	_csState.darling_flags |= DSERVER_CS_SANDBOXED;
+};
+
 std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(void) const {
 	if (isDead()) {
 		return nullptr;
@@ -2425,12 +2716,14 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(vo
 
 	// Checkout relinquishes the old RPC socket, including on exec. A retained
 	// Thread object is not evidence that a client can still receive an S2C call.
-	auto eligible = [](const std::shared_ptr<Thread>& thread) {
+	auto checksOut = [](const std::shared_ptr<Call>& call) {
+		return call && (call->number() == Call::Number::Checkout || call->number() == Call::Number::SpawnExecCheckout);
+	};
+	auto eligible = [&checksOut](const std::shared_ptr<Thread>& thread) {
 		if (!thread) return false;
 		std::unique_lock lock(thread->_rwlock);
 		return !thread->_dead && !thread->_terminating &&
-			(!thread->_activeCall || thread->_activeCall->number() != Call::Number::Checkout) &&
-			(!thread->_pendingCall || thread->_pendingCall->number() != Call::Number::Checkout);
+			!checksOut(thread->_activeCall) && !checksOut(thread->_pendingCall);
 	};
 
 	auto current = Thread::currentThread();
@@ -2438,12 +2731,16 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(vo
 		return current;
 	}
 
-	// A kernel microthread receiving for a client thread (kqchan read) impersonates it.
+	// A kernel microthread receiving for a client thread (kqchan read) names it, or impersonates it.
 	// That thread is the receiver of the message being copied out, and XNU copies
 	// out-of-line memory into the receiver's own map from the receiving thread. Prefer
 	// it over an arbitrary sibling, which may itself be impersonated and deferred by
 	// another receive.
 	if (current) {
+		if (current->_channelMemoryTarget && current->_channelMemoryTarget->process().get() == this &&
+		    eligible(current->_channelMemoryTarget)) {
+			return current->_channelMemoryTarget;
+		}
 		if (auto impersonated = current->impersonatingThread()) {
 			if (impersonated->process().get() == this && eligible(impersonated)) {
 				return impersonated;
@@ -2492,6 +2789,26 @@ std::string DarlingServer::Process::currentExecutablePath() {
 void DarlingServer::Process::setExecutablePath(std::string path) {
 	std::unique_lock lock(_rwlock);
 	_executablePath = std::move(path);
+};
+
+uint32_t DarlingServer::Process::executablePlatform() const {
+	std::shared_lock lock(_rwlock);
+	return _executablePlatform;
+};
+
+std::array<uint8_t, 16> DarlingServer::Process::executableUuid() const {
+	std::shared_lock lock(_rwlock);
+	return _executableUuid;
+};
+
+void DarlingServer::Process::setExecutableUuid(const std::array<uint8_t, 16>& uuid) {
+	std::unique_lock lock(_rwlock);
+	_executableUuid = uuid;
+};
+
+void DarlingServer::Process::setExecutablePlatform(uint32_t platform) {
+	std::unique_lock lock(_rwlock);
+	_executablePlatform = platform;
 };
 
 uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
@@ -2594,6 +2911,7 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 
 void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
+	dtape_spawn_port_actions_t* pendingExecPorts;
 	int bsdWaitStatus = 0;
 	bool hasWaitStatus = false;
 	{
@@ -2630,6 +2948,7 @@ void DarlingServer::Process::notifyDead() {
 		XsimTokens::Service::get().retire(_watchBirthSequence);
 		++_sandboxGeneration;
 		threads = _threads;
+		pendingExecPorts = _discardSpawnExecOptionsLocked();
 
 		// clear out all kqchannels we own
 		_kqchannels.clear();
@@ -2647,6 +2966,9 @@ void DarlingServer::Process::notifyDead() {
 
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();
+
+	// a dead process holds no IOSurfaces
+	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
 
 	// Deliver real Darwin wait status when truthfully observed from the exiting process;
 	// omit NOTE_EXITSTATUS when status was unavailable rather than inventing exit code 0.
@@ -2668,7 +2990,8 @@ void DarlingServer::Process::notifyDead() {
 	// schedule the duct-taped task to be released
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	// also destroy the fork-wait semaphore here
-	Thread::kernelAsync([self = shared_from_this()]() {
+	Thread::kernelAsync([self = shared_from_this(), pendingExecPorts]() {
+		dtape_spawn_port_actions_destroy(pendingExecPorts);
 		dtape_semaphore_t* forkWaitSemaphore;
 		dtape_task_t* task;
 		{

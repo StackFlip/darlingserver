@@ -29,6 +29,7 @@
 #include <sys/prctl.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <pwd.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -550,12 +551,41 @@ static void regain_privileges() {
 	}
 };
 
-static void handle_sigusr1(int signum) {
-	DarlingServer::Server::requestProfileDump();
+// A mounted overlay can still be unusable: the kernel mounts it read-only when it cannot use the work
+// directory, and opening proc through it has been seen to fail in a virtual machine.
+static bool overlayIsUsable(int mergedFd) {
+	struct statvfs st;
+	if (fstatvfs(mergedFd, &st) != 0) {
+		fprintf(stderr, "Cannot check the overlay: %s\n", strerror(errno));
+		return false;
+	}
+	if (st.f_flag & ST_RDONLY) {
+		fprintf(stderr, "The kernel mounted the overlay read-only: it cannot use the overlay's work directory (check free space too)\n");
+		return false;
+	}
+	int procFd = openat(mergedFd, "proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (procFd < 0) {
+		fprintf(stderr, "Cannot open proc through the overlay: %s\n", strerror(errno));
+		return false;
+	}
+	close(procFd);
+	return true;
+};
+
 #if DSERVER_ASAN
+static void handle_leak_check(int signum) {
 	__lsan_do_recoverable_leak_check();
+};
 #endif
-}
+
+// a handler can run on any thread, so it does nothing but flag the request and wake the main loop
+static void handle_sigusr1(int signum) {
+#if DSERVER_ASAN
+	handle_leak_check(signum);
+#endif
+	DarlingServer::Server::requestProfileDump();
+	DarlingServer::Server::requestStateDump();
+};
 
 int main(int argc, char** argv) {
 	const char* prefix = NULL;
@@ -591,6 +621,14 @@ int main(int argc, char** argv) {
 	sscanf(argv[2], "%d", &originalUID);
 	sscanf(argv[3], "%d", &originalGID);
 	sscanf(argv[4], "%d", &pipefd);
+
+	// before any work on the prefix: Server binds <prefix>/.darlingserver.sock much later
+	try {
+		DarlingServer::checkSocketPathLength(std::string(prefix) + "/.darlingserver.sock");
+	} catch (const std::exception& e) {
+		fprintf(stderr, "%s\n", e.what());
+		exit(1);
+	}
 
 	if (argv[5][0] == '1') {
 		fix_permissions = true;
@@ -727,6 +765,13 @@ int main(int argc, char** argv) {
 		} else if (mount(prefix, "/v", NULL, MS_BIND, NULL) != 0) {
 			fprintf(stderr, "Warning: cannot bind AF_UNIX prefix alias /v: %s\n", strerror(errno));
 		}
+
+		int mergedFd = open(prefix, O_PATH | O_DIRECTORY | O_CLOEXEC);
+		if (mergedFd < 0 || !overlayIsUsable(mergedFd)) {
+			fprintf(stderr, "Cannot use the overlay on %s. Use this prefix where it last worked, or another prefix here.\n", prefix);
+			exit(1);
+		}
+		close(mergedFd);
 	} else {
 		std::string fromPath = LIBEXEC_PATH;
 		std::string toPath = prefix;
@@ -833,13 +878,18 @@ int main(int argc, char** argv) {
 		(void)Xsim::SignatureCatalog::get();
 	}).detach();
 
-	if (DSERVER_ASAN || DarlingServer::Call::callStatsEnabled()) {
-		struct sigaction action{};
-		action.sa_handler = handle_sigusr1;
-		action.sa_flags = SA_RESTART;
-		sigemptyset(&action.sa_mask);
-		sigaction(SIGUSR1, &action, NULL);
-	}
+	// a client can exit while we are writing to one of its pipes or sockets;
+	// that must fail with EPIPE instead of killing the server.
+	// this is done only here, after launchd's process has been created, because an ignored
+	// SIGPIPE survives execve() and launchd (and every process it spawns) must start with the default.
+	signal(SIGPIPE, SIG_IGN);
+
+	// SIGUSR1 logs the state of every thread and the profile (and, in a sanitizer build, also runs the leak check)
+	struct sigaction state_dump_action{};
+	state_dump_action.sa_handler = handle_sigusr1;
+	state_dump_action.sa_flags = SA_RESTART;
+	sigemptyset(&state_dump_action.sa_mask);
+	sigaction(SIGUSR1, &state_dump_action, NULL);
 
 	// Retain the actual created child before it can execute or send a call.
 	DarlingServer::Process::seedSandboxRoot(launchdGlobalPID);
