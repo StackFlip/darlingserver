@@ -4,6 +4,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/registry.hpp>
+#include <darlingserver/linux_credentials.hpp>
 #include <darlingserver/duct-tape.h>
 #include <xsim-credentials.h>
 #include <algorithm>
@@ -490,8 +491,7 @@ extern "C" int xsim_registered_short_bsd_info(void* context,int32_t pid,uint64_t
 }
 
 /* Only tasks without a registered Darwin parent enter through Linux identity.
- * Fork/exec continue to inherit their parent's separate Darwin state. Linux
- * supplementary groups are not a Darwin group list; it stays unknown. */
+ * Fork/exec continue to inherit their parent's separate Darwin state. */
 int xsim_linux_initial_credentials(pid_t pid,struct xsim_credentials* out)
 {
     if(pid<=0||!out)return -22;
@@ -506,35 +506,7 @@ int xsim_linux_initial_credentials(pid_t pid,struct xsim_credentials* out)
     bool ok=read_proc_fd(fd,stack_buf,sizeof(stack_buf),overflow,65536,data,len);
     ::close(fd);
     if(!ok)return -3;
-    struct xsim_credentials actual{};
-    bool uid=false,gid=false;
-    const char* cur=data;
-    const char* end=data+len;
-    while(cur<end) {
-        const char* nl=static_cast<const char*>(std::memchr(cur,'\n',static_cast<size_t>(end-cur)));
-        const char* line_end=nl?nl:end;
-        const char* p=cur;
-        while(p<line_end&&is_ascii_space(*p))++p;
-        size_t rem=static_cast<size_t>(line_end-p);
-        bool is_uid=(rem>=4&&std::memcmp(p,"Uid:",4)==0&&(rem==4||is_ascii_space(p[4])));
-        bool is_gid=(!is_uid&&rem>=4&&std::memcmp(p,"Gid:",4)==0&&(rem==4||is_ascii_space(p[4])));
-        if(is_uid||is_gid) {
-            uint32_t* target=is_uid?actual.uid:actual.gid;
-            const char* q=p+4;
-            for(int k=0;k<3;++k) {
-                while(q<line_end&&is_ascii_space(*q))++q;
-                const char* tok=q;
-                while(q<line_end&&!is_ascii_space(*q))++q;
-                if(!parse_u32_token(tok,static_cast<size_t>(q-tok),target[k]))return -5;
-            }
-            if(is_uid)uid=true;else gid=true;
-            if(uid&&gid)break;
-        }
-        cur=nl?nl+1:end;
-    }
-    if(!uid||!gid)return -5;
-    actual.group_origin=XSIM_GROUPS_UNKNOWN_AT_ENTRY;actual.gmuid=XSIM_KAUTH_UID_NONE;
-    *out=actual;return 0;
+    return Xsim::parseLinuxCredentials({data,len},*out)?0:-5;
 }
 
 /* XNU proc_info.c:2141-2161,2198-2212,2515-2522: no same-UID gate. */

@@ -27,6 +27,9 @@ foreach(topic message_recv message_recv_reuse message_send message_send_stall me
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
 endforeach()
 
+dserver_host_test(linux_credentials SOURCES ${host}/linux_credentials_test.cpp)
+target_include_directories(dserver_linux_credentials_test PRIVATE ${root}/internal-include ${root}/xsim)
+
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
 dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)

@@ -22,7 +22,7 @@ enum { XSIM_REAL_ID,XSIM_EFFECTIVE_ID,XSIM_SAVED_ID };
 #define XSIM_CRED_FORK_UNRESOLVED 0x4u  /* forking thread's credential was not claimed */
 /* How the group list was established. Inheritance keeps the origin. */
 enum xsim_group_origin {
-    XSIM_GROUPS_UNKNOWN_AT_ENTRY,       /* Linux-entered task: list not represented */
+    XSIM_GROUPS_AT_ENTRY,               /* Linux-entered task: the groups Linux gave it */
     XSIM_GROUPS_SETGROUPS,XSIM_GROUPS_INITGROUPS,XSIM_GROUPS_SETTID
 };
 /* One xnu posix_cred. ngroups 0 means the list is unknown; otherwise
