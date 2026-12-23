@@ -2536,22 +2536,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if (header->number == dserver_callnum_s2c) {
 		// this is an S2C reply
 
-		dtape_semaphore_t* replySema = nullptr;
-		{
-			std::unique_lock lock(thread->_rwlock);
-
-			if (thread->_s2cReply) {
-				throw std::runtime_error("Received S2C reply but thread already had one pending");
-			}
-
-			thread->_s2cReply = std::move(requestMessage);
-			replySema = thread->_s2cReplySempahore;
-		}
-
-		if (replySema) {
-			dtape_semaphore_up(replySema);
-		}
-
+		thread->_s2cReceiveReply(std::move(requestMessage));
 		return nullptr;
 	} else if (header->number == dserver_callnum_push_reply) {
 		// this is a reply push
@@ -3817,13 +3802,7 @@ void DarlingServer::Call::S2CPerform::processCall() {
 	int code = 0;
 
 	if (auto thread = _thread.lock()) {
-		thread->_ensureS2CSemaphores();
-		if (thread->_s2cInterruptEnterSemaphore && thread->_s2cInterruptExitSemaphore) {
-			dtape_semaphore_up(thread->_s2cInterruptEnterSemaphore);
-			dtape_semaphore_down_simple(thread->_s2cInterruptExitSemaphore);
-		} else {
-			code = -ESRCH;
-		}
+		code = thread->_s2cServeInterrupt();
 	} else {
 		code = -ESRCH;
 	}

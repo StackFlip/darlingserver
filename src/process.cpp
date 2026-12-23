@@ -1176,23 +1176,8 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
    _pendingSpawnWatches = nullptr;
   }
 
-		// destroy the main thread's old S2C semaphores
-		if (mainThread->_s2cPerformSempahore) {
-			dtape_semaphore_destroy(mainThread->_s2cPerformSempahore);
-			mainThread->_s2cPerformSempahore = nullptr;
-		}
-		if (mainThread->_s2cReplySempahore) {
-			dtape_semaphore_destroy(mainThread->_s2cReplySempahore);
-			mainThread->_s2cReplySempahore = nullptr;
-		}
-		if (mainThread->_s2cInterruptEnterSemaphore) {
-			dtape_semaphore_destroy(mainThread->_s2cInterruptEnterSemaphore);
-			mainThread->_s2cInterruptEnterSemaphore = nullptr;
-		}
-		if (mainThread->_s2cInterruptExitSemaphore) {
-			dtape_semaphore_destroy(mainThread->_s2cInterruptExitSemaphore);
-			mainThread->_s2cInterruptExitSemaphore = nullptr;
-		}
+		// S2C calls on the replaced image are never answered
+		mainThread->_cancelS2C(false);
 
 		// destroy the fork-wait semaphore
 		dtape_semaphore_destroy(_dtapeForkWaitSemaphore);

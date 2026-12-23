@@ -129,9 +129,11 @@ namespace DarlingServer {
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
-		dtape_semaphore_t* _s2cPerformSempahore = nullptr;
-		dtape_semaphore_t* _s2cReplySempahore = nullptr;
-		std::optional<Message> _s2cReply = std::nullopt;
+		struct S2CChannel;
+		// Leaf lock for the two members below.
+		std::mutex _s2cMutex;
+		std::shared_ptr<S2CChannel> _s2cChannel;
+		bool _s2cRetired = false;
 		std::condition_variable_any _runningCondvar;
 		std::atomic<uint32_t> _runningWaiters{0};
 		static inline void _syncDtapeCurrentCache(Thread* th);
@@ -146,8 +148,6 @@ namespace DarlingServer {
 #endif
 		bool _didSyscallReturnDuringInterrupt = false;
 		bool _handlingInterruptedCall = false;
-		dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
-		dtape_semaphore_t* _s2cInterruptExitSemaphore = nullptr;
 		bool _deferReplyForS2C = false;
 		std::optional<Message> _deferredReply = std::nullopt;
 
@@ -182,8 +182,14 @@ namespace DarlingServer {
 
 		friend struct ::DTapeHooks;
 
-		void _ensureS2CSemaphores();
-		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize);
+		std::shared_ptr<S2CChannel> _ensureS2CChannel();
+		// Fails every S2C call that is under way on this thread. A retired thread accepts no new ones.
+		void _cancelS2C(bool retire);
+		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno);
+		// The client answered an S2C call.
+		void _s2cReceiveReply(Message&& reply);
+		// The client is in the handler of the signal that asks for an S2C call. Returns 0 or a negated Linux errno.
+		int _s2cServeInterrupt();
 
 		uintptr_t _mmap(uintptr_t address, size_t length, int protection, int flags, int fd, off_t offset, int& outErrno);
 		int _munmap(uintptr_t address, size_t length, int& outErrno);

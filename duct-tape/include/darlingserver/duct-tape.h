@@ -148,6 +148,12 @@ dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial
 void dtape_kqchan_mach_port_destroy(dtape_kqchan_mach_port_t* kqchan);
 void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
 
+/**
+ * Ends every current and future wait on the semaphore, but keeps the semaphore itself: the waiters may still use it
+ * until the last of them is done and someone destroys it.
+ */
+void dtape_semaphore_cancel(dtape_semaphore_t* semaphore);
+
 void dtape_thread_entering(dtape_thread_t* thread);
 void dtape_thread_exiting(dtape_thread_t* thread);
 void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, uintptr_t dispatch_qaddr);

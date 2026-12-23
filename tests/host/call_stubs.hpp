@@ -177,16 +177,7 @@ namespace DarlingServer {
 		struct Interrupt { std::deque<Message> savedReplies; };
 		std::shared_ptr<Process> _process; pid_t _nsid; Address address;
 		std::shared_mutex _rwlock;
-		std::optional<Message> _s2cReply;
 		std::deque<Message> _pendingSavedReplies;
-		void* _s2cReplySempahore = nullptr;
-		bool _s2cCallInFlight = false;
-		bool _s2cStaleReplyPending = false;
-		bool _s2cStaleReplyUsedInterrupt = false;
-		size_t _s2cInterruptAbandoned = 0;
-		bool _s2cInterruptEntered = false;
-		void* _s2cInterruptEnterSemaphore = nullptr;
-		void* _s2cInterruptExitSemaphore = nullptr;
 		std::shared_ptr<Call> _pendingCall;
 		std::stack<Interrupt> _interrupts;
 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
@@ -201,9 +192,8 @@ namespace DarlingServer {
 			if (rejectPendingCall) throw std::runtime_error("a call is already pending");
 			_pendingCall = c;
 		}
-		size_t _s2cStaleMappingLength = 0;
-		bool _s2cStaleMappingReusable = false;
-		void _s2cNoteStaleMapping(const Message&, size_t, bool) {}
+		void _s2cReceiveReply(Message&&) {}
+		int _s2cServeInterrupt() { return 0; }
 		void _recordReply(const char*, const Message* = nullptr, bool = false) {}
 		void _dumpReplyCollision(const Message&) {}
 		static void kernelAsync(std::function<void()>) {}

@@ -1611,25 +1611,183 @@ void DarlingServer::Thread::setPendingCallOverride(bool pendingCallOverride) {
 
 static DarlingServer::Log s2cLog("s2c");
 
-void DarlingServer::Thread::_ensureS2CSemaphores() {
-	std::unique_lock lock(_rwlock);
-	if (_s2cPerformSempahore != nullptr) {
-		return;
-	}
-	auto proc = _process;
-	dtape_task_t* task = proc ? proc->_dtapeTask : nullptr;
-	if (!task) {
-		return;
-	}
-	_s2cPerformSempahore = dtape_semaphore_create(task, 1);
-	_s2cReplySempahore = dtape_semaphore_create(task, 0);
-	_s2cInterruptEnterSemaphore = dtape_semaphore_create(task, 0);
-	_s2cInterruptExitSemaphore = dtape_semaphore_create(task, 0);
+// What the callers of S2C calls and the thread they are made on share. Everyone who waits here holds a reference, so the
+// thread can die or exec meanwhile: cancel() then ends the waits, and the last one to leave frees the semaphores.
+struct DarlingServer::Thread::S2CChannel {
+	// one call at a time
+	dtape_semaphore_t* perform;
+	// the client answered
+	dtape_semaphore_t* reply;
+	// the client is in the signal handler and waits for the call
+	dtape_semaphore_t* interruptEnter;
+	// the client may leave the signal handler
+	dtape_semaphore_t* interruptExit;
+	std::atomic<bool> cancelled {false};
+
+	std::mutex lock;
+	std::optional<Message> received;
+	// a caller waits for an answer
+	bool replyAwaited = false;
+	// a caller gave up on an answer that will still come
+	bool replyOwed = false;
+	// the client waits in the signal handler until someone lets it go
+	bool interruptEntered = false;
+	// callers that gave up before the client reached the signal handler
+	size_t interruptsAbandoned = 0;
+
+	explicit S2CChannel(dtape_task_t* task):
+		perform(dtape_semaphore_create(task, 1)),
+		reply(dtape_semaphore_create(task, 0)),
+		interruptEnter(dtape_semaphore_create(task, 0)),
+		interruptExit(dtape_semaphore_create(task, 0))
+	{};
+
+	~S2CChannel() {
+		for (auto semaphore: {perform, reply, interruptEnter, interruptExit}) {
+			if (semaphore) {
+				dtape_semaphore_destroy(semaphore);
+			}
+		}
+	};
+
+	bool valid() const {
+		return perform && reply && interruptEnter && interruptExit;
+	};
+
+	void cancel() {
+		cancelled = true;
+		for (auto semaphore: {perform, reply, interruptEnter, interruptExit}) {
+			dtape_semaphore_cancel(semaphore);
+		}
+	};
+
+	// Takes a count that was or is just being raised. False if the channel was cancelled first.
+	bool take(dtape_semaphore_t* semaphore) {
+		while (!dtape_semaphore_down_simple(semaphore)) {
+			auto current = currentThread();
+			if (cancelled || (current && current->isDead())) {
+				return false;
+			}
+		}
+		return true;
+	};
 };
 
-std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize) {
-	std::optional<Message> reply = std::nullopt;
-	bool usingInterrupt = false;
+std::shared_ptr<DarlingServer::Thread::S2CChannel> DarlingServer::Thread::_ensureS2CChannel() {
+	{
+		std::unique_lock lock(_s2cMutex);
+		if (_s2cChannel || _s2cRetired) {
+			return _s2cChannel;
+		}
+	}
+
+	std::shared_ptr<dtape_task> task;
+	if (auto process = _process) {
+		std::shared_lock lock(process->_rwlock);
+		if (!process->_dead && process->_dtapeTask) {
+			dtape_task_retain(process->_dtapeTask);
+			task = {process->_dtapeTask, dtape_task_release};
+		}
+	}
+	if (!task) {
+		return nullptr;
+	}
+
+	// Creating the semaphores can block, so it must not happen under a lock of ours. Destroying them needs a microthread,
+	// and the last reference may go away outside of one.
+	std::shared_ptr<S2CChannel> created(new S2CChannel(task.get()), [](S2CChannel* channel) {
+		kernelAsync([channel]() {
+			delete channel;
+		});
+	});
+	if (!created->valid()) {
+		return nullptr;
+	}
+
+	std::unique_lock lock(_s2cMutex);
+	if (!_s2cChannel && !_s2cRetired) {
+		_s2cChannel = created;
+	}
+	return _s2cChannel;
+};
+
+void DarlingServer::Thread::_cancelS2C(bool retire) {
+	std::shared_ptr<S2CChannel> channel;
+	{
+		std::unique_lock lock(_s2cMutex);
+		channel = std::move(_s2cChannel);
+		_s2cChannel = nullptr;
+		_s2cRetired = _s2cRetired || retire;
+	}
+	if (channel) {
+		channel->cancel();
+	}
+};
+
+void DarlingServer::Thread::_s2cReceiveReply(Message&& reply) {
+	std::shared_ptr<S2CChannel> channel;
+	{
+		std::unique_lock lock(_s2cMutex);
+		channel = _s2cChannel;
+	}
+	if (!channel) {
+		s2cLog.warning() << *this << ": Dropping an S2C reply that nobody asked for" << s2cLog.endLog;
+		return;
+	}
+
+	{
+		std::unique_lock lock(channel->lock);
+		if (channel->replyOwed) {
+			channel->replyOwed = false;
+			s2cLog.debug() << *this << ": Dropping the reply to an abandoned S2C call" << s2cLog.endLog;
+			return;
+		}
+		if (!channel->replyAwaited) {
+			s2cLog.warning() << *this << ": Dropping an S2C reply that nobody asked for" << s2cLog.endLog;
+			return;
+		}
+		channel->replyAwaited = false;
+		channel->received = std::move(reply);
+	}
+	dtape_semaphore_up(channel->reply);
+};
+
+int DarlingServer::Thread::_s2cServeInterrupt() {
+	auto channel = _ensureS2CChannel();
+	if (!channel) {
+		return -ESRCH;
+	}
+
+	{
+		std::unique_lock lock(channel->lock);
+		if (channel->interruptsAbandoned > 0) {
+			--channel->interruptsAbandoned;
+			return 0;
+		}
+		channel->interruptEntered = true;
+	}
+	dtape_semaphore_up(channel->interruptEnter);
+
+	while (!dtape_semaphore_down_simple(channel->interruptExit)) {
+		if (channel->cancelled || isDead()) {
+			return -ESRCH;
+		}
+		// Interrupted by another signal. Leave, unless the caller is already letting us go: then take that.
+		std::unique_lock lock(channel->lock);
+		if (channel->interruptEntered) {
+			channel->interruptEntered = false;
+			break;
+		}
+	}
+	return 0;
+};
+
+std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno) {
+	// at least for now, in order to wait for the S2C reply, we need the calling thread to be a microthread,
+	// so that waiting on the duct-taped semaphore will work
+	if (!currentThread()) {
+		throw std::runtime_error("Must be in a microthread (any microthread) to wait for S2C reply");
+	}
 
 	// A kernel microthread receiving on behalf of a client thread (Kqchan::MachPort::_read)
 	// impersonates that thread. Every duct-taped wait below registers current_thread() as
@@ -1677,46 +1835,119 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 		ImpersonationHandoff& operator=(const ImpersonationHandoff&) = delete;
 	} handoff(this);
 
-	// make sure we're the only one performing an S2C call on this thread
-	_ensureS2CSemaphores();
-	if (!_s2cPerformSempahore || !dtape_semaphore_down_simple(_s2cPerformSempahore)) {
-		// got interrupted while waiting
+	auto channel = _ensureS2CChannel();
+	if (!channel) {
+		outErrno = ESRCH;
 		return std::nullopt;
+	}
+
+	auto waitError = [&]() {
+		return (channel->cancelled || isDead()) ? ESRCH : EINTR;
+	};
+
+	// make sure we're the only one performing an S2C call on this thread
+	if (!dtape_semaphore_down_simple(channel->perform)) {
+		outErrno = waitError();
+		return std::nullopt;
+	}
+
+	bool usingInterrupt = false;
+	bool deferringReply = false;
+
+	// Every way out from here on goes through this.
+	auto finish = [&]() {
+		if (deferringReply) {
+			// if we had replies deferred, now's the time to send them
+			std::unique_lock lock(_rwlock);
+			_deferReplyForS2C = false;
+			if (_deferredReply) {
+				_recordReply("send-deferred", &*_deferredReply);
+				Server::sharedInstance().sendMessage(std::move(*_deferredReply));
+				_deferredReply = std::nullopt;
+			}
+		}
+
+		bool releaseInterrupt = false;
+		if (usingInterrupt) {
+			std::unique_lock lock(channel->lock);
+			releaseInterrupt = std::exchange(channel->interruptEntered, false);
+		}
+
+		// allow others to have a chance at performing an S2C call on this thread
+		dtape_semaphore_up(channel->perform);
+
+		// Take the impersonation back before the client thread is released from the S2C
+		// interrupt, so that it stays deferred while the executor finishes the receive.
+		handoff.restore();
+
+		if (releaseInterrupt) {
+			// the s2c_perform call is currently waiting for us to finish; let it know that we're done
+			s2cLog.debug() << *this << ": Allowing thread to resume from S2C interrupt" << s2cLog.endLog;
+			dtape_semaphore_up(channel->interruptExit);
+		}
+	};
+	auto fail = [&](int error) {
+		outErrno = error;
+		finish();
+		return std::nullopt;
+	};
+
+	{
+		// The client can be interrupted while it serves a call and serve a newer one first, so the replies of two calls
+		// cannot be told apart. Don't wait for the old one either: it may only come once our own caller returns.
+		std::unique_lock lock(channel->lock);
+		if (channel->replyOwed) {
+			lock.unlock();
+			return fail(EAGAIN);
+		}
 	}
 
 	s2cLog.debug() << *this << ": Going to perform S2C call" << s2cLog.endLog;
 
 	{
 		std::unique_lock lock(_rwlock);
-
 		if (!_activeCall) {
-			// signal the thread that we want to perform an S2C call and wait for it to give us the green light
-			lock.unlock();
-			s2cLog.debug() << *this << ": Sending S2C signal" << s2cLog.endLog;
 			usingInterrupt = true;
-			sendSignal(LINUX_SIGRTMIN + 1);
-			if (!dtape_semaphore_down_simple(_s2cInterruptEnterSemaphore)) {
-				// got interrupted while waiting
-				dtape_semaphore_up(_s2cPerformSempahore);
-				return std::nullopt;
-			}
-			s2cLog.debug() << *this << ": Got green light to perform S2C call" << s2cLog.endLog;
-			lock.lock();
 		} else if (currentThread().get() != this) {
 			// we have an active call, so the client is waiting for a reply and is able to perform an S2C call,
 			// but we're not the active thread. thus, in order to guarantee the client doesn't receive a reply
 			// and stop waiting before we get a chance to perform our S2C call, let's make sure replies are deferred.
 			_deferReplyForS2C = true;
+			deferringReply = true;
 		}
-
-		call.setAddress(_address);
 	}
 
-	// at least for now, in order to wait for the S2C reply, we need the calling thread to be a microthread,
-	// so that waiting on the duct-taped semaphore will work
-	if (!currentThread()) {
-		dtape_semaphore_up(_s2cPerformSempahore);
-		throw std::runtime_error("Must be in a microthread (any microthread) to wait for S2C reply");
+	if (usingInterrupt) {
+		// signal the thread that we want to perform an S2C call and wait for it to give us the green light
+		s2cLog.debug() << *this << ": Sending S2C signal" << s2cLog.endLog;
+		try {
+			sendSignal(LINUX_SIGRTMIN + 1);
+		} catch (const std::system_error& e) {
+			return fail(e.code().value());
+		}
+		if (!dtape_semaphore_down_simple(channel->interruptEnter)) {
+			const int error = waitError();
+			std::unique_lock lock(channel->lock);
+			if (channel->interruptEntered) {
+				// the green light came just as we gave up; it is ours to take back
+				lock.unlock();
+				channel->take(channel->interruptEnter);
+			} else {
+				++channel->interruptsAbandoned;
+				lock.unlock();
+			}
+			return fail(error);
+		}
+		s2cLog.debug() << *this << ": Got green light to perform S2C call" << s2cLog.endLog;
+	}
+
+	{
+		std::unique_lock lock(channel->lock);
+		channel->replyAwaited = true;
+	}
+	{
+		std::unique_lock lock(_rwlock);
+		call.setAddress(_address);
 	}
 
 	s2cLog.debug() << *this << ": Going to send S2C message" << s2cLog.endLog;
@@ -1725,66 +1956,42 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 	Server::sharedInstance().sendMessage(std::move(call));
 
 	// now let's wait for the reply
-	if (!dtape_semaphore_down_simple(_s2cReplySempahore)) {
-		// got interrupted while waiting
-		dtape_semaphore_up(_s2cPerformSempahore);
-		return std::nullopt;
+	if (!dtape_semaphore_down_simple(channel->reply)) {
+		const int error = waitError();
+		std::unique_lock lock(channel->lock);
+		if (channel->replyAwaited) {
+			channel->replyAwaited = false;
+			channel->replyOwed = true;
+			lock.unlock();
+			s2cLog.debug() << *this << ": Abandoning S2C call" << s2cLog.endLog;
+			return fail(error);
+		}
+		// the reply came just as we gave up; use it
+		lock.unlock();
+		channel->take(channel->reply);
 	}
 
 	s2cLog.debug() << *this << ": Received S2C reply" << s2cLog.endLog;
 
 	// extract the reply
+	std::optional<Message> reply = std::nullopt;
 	{
-		std::unique_lock lock(_rwlock);
-
-		if (!_s2cReply) {
-			// impossible, but just in case
-			dtape_semaphore_up(_s2cPerformSempahore);
-			throw std::runtime_error("S2C reply semaphore incremented, but no reply present");
-		}
-
-		reply = std::move(_s2cReply);
-		_s2cReply = std::nullopt;
-
-		// if we had replies deferred, now's the time to send them
-		if (_deferReplyForS2C) {
-			_deferReplyForS2C = false;
-			if (_deferredReply) {
-				_recordReply("send-deferred", &*_deferredReply);
-				Server::sharedInstance().sendMessage(std::move(*_deferredReply));
-				_deferredReply = std::nullopt;
-			}
-		}
+		std::unique_lock lock(channel->lock);
+		reply.swap(channel->received);
 	}
 
 	s2cLog.debug() << *this << ": Done performing S2C call" << s2cLog.endLog;
+	finish();
 
-	// we're done performing the call; allow others to have a chance at performing an S2C call on this thread
-	dtape_semaphore_up(_s2cPerformSempahore);
-
-	// Take the impersonation back before the client thread is released from the S2C
-	// interrupt, so that it stays deferred while the executor finishes the receive.
-	handoff.restore();
-
-	if (usingInterrupt) {
-		// if we used the S2C signal to perform the call, then the s2c_perform call is currently waiting for us to finish;
-		// let it know that we're done
-		s2cLog.debug() << *this << ": Allowing thread to resume from S2C interrupt" << s2cLog.endLog;
-		dtape_semaphore_up(_s2cInterruptExitSemaphore);
+	// partially validate the reply. A bad one fails only this call.
+	if (!reply || reply->data().size() != expectedReplySize ||
+	    reinterpret_cast<const dserver_s2c_replyhdr_t*>(reply->data().data())->s2c_number != expectedReplyNumber) {
+		s2cLog.error() << *this << ": Invalid S2C reply" << s2cLog.endLog;
+		outErrno = EIO;
+		return std::nullopt;
 	}
 
-	// partially validate the reply
-
-	if (reply->data().size() != expectedReplySize) {
-		throw std::runtime_error("Invalid S2C reply: unxpected size");
-	}
-
-	auto replyHeader = reinterpret_cast<dserver_s2c_replyhdr_t*>(reply->data().data());
-	if (replyHeader->s2c_number != expectedReplyNumber) {
-		throw std::runtime_error("Invalid S2C reply: unexpected S2C reply number");
-	}
-
-	return std::move(*reply);
+	return reply;
 };
 
 uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int protection, int flags, int fd, off_t offset, int& outErrno) {
@@ -1825,10 +2032,9 @@ uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int pro
 
 	s2cLog.debug() << "Performing _mmap with address=" << call->address << ", length=" << call->length << ", protection=" << call->protection << ", flags=" << call->flags << ", fd=" << call->fd << " (" << fd << ")" << ", offset=" << call->offset << s2cLog.endLog;
 
-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mmap, sizeof(dserver_s2c_reply_mmap_t));
+	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mmap, sizeof(dserver_s2c_reply_mmap_t), outErrno);
 	if (!maybeReplyMessage) {
-		s2cLog.debug() << "_mmap call interrupted" << s2cLog.endLog;
-		outErrno = EINTR;
+		s2cLog.debug() << "_mmap call failed: " << outErrno << s2cLog.endLog;
 		return (uintptr_t)MAP_FAILED;
 	}
 
@@ -1852,10 +2058,9 @@ int DarlingServer::Thread::_munmap(uintptr_t address, size_t length, int& outErr
 
 	s2cLog.debug() << "Performing _munmap with address=" << call->address << ", length=" << call->length << s2cLog.endLog;
 
-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_munmap, sizeof(dserver_s2c_reply_munmap_t));
+	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_munmap, sizeof(dserver_s2c_reply_munmap_t), outErrno);
 	if (!maybeReplyMessage) {
-		s2cLog.debug() << "_munmap call interrupted" << s2cLog.endLog;
-		outErrno = EINTR;
+		s2cLog.debug() << "_munmap call failed: " << outErrno << s2cLog.endLog;
 		return -1;
 	}
 
@@ -1880,10 +2085,9 @@ int DarlingServer::Thread::_mprotect(uintptr_t address, size_t length, int prote
 
 	s2cLog.debug() << "Performing _mprotect with address=" << call->address << ", length=" << call->length << ", protection=" << call->protection << s2cLog.endLog;
 
-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mprotect, sizeof(dserver_s2c_reply_mprotect_t));
+	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mprotect, sizeof(dserver_s2c_reply_mprotect_t), outErrno);
 	if (!maybeReplyMessage) {
-		s2cLog.debug() << "_mprotect call interrupted" << s2cLog.endLog;
-		outErrno = EINTR;
+		s2cLog.debug() << "_mprotect call failed: " << outErrno << s2cLog.endLog;
 		return -1;
 	}
 
@@ -1908,10 +2112,9 @@ int DarlingServer::Thread::_msync(uintptr_t address, size_t size, int sync_flags
 
 	s2cLog.debug() << "Performing _msync with address=" << call->address << ", size=" << call->size << ", sync_flags=" << call->sync_flags << s2cLog.endLog;
 
-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_msync, sizeof(dserver_s2c_reply_msync_t));
+	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_msync, sizeof(dserver_s2c_reply_msync_t), outErrno);
 	if (!maybeReplyMessage) {
-		s2cLog.debug() << "_msync call interrupted" << s2cLog.endLog;
-		outErrno = EINTR;
+		s2cLog.debug() << "_msync call failed: " << outErrno << s2cLog.endLog;
 		return -1;
 	}
 
@@ -2274,22 +2477,7 @@ void DarlingServer::Thread::_scheduleRelease() {
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	threadLog.debug() << *this << ": scheduling release" << threadLog.endLog;
 	kernelAsync([self = shared_from_this()]() {
-		if (self->_s2cPerformSempahore) {
-			dtape_semaphore_destroy(self->_s2cPerformSempahore);
-			self->_s2cPerformSempahore = nullptr;
-		}
-		if (self->_s2cReplySempahore) {
-			dtape_semaphore_destroy(self->_s2cReplySempahore);
-			self->_s2cReplySempahore = nullptr;
-		}
-		if (self->_s2cInterruptEnterSemaphore) {
-			dtape_semaphore_destroy(self->_s2cInterruptEnterSemaphore);
-			self->_s2cInterruptEnterSemaphore = nullptr;
-		}
-		if (self->_s2cInterruptExitSemaphore) {
-			dtape_semaphore_destroy(self->_s2cInterruptExitSemaphore);
-			self->_s2cInterruptExitSemaphore = nullptr;
-		}
+		self->_cancelS2C(true);
 		dtape_sync_ipc_thread_dying(self->_dtapeThread);
 		dtape_thread_release(self->_dtapeThread);
 		self->_dtapeThread = nullptr;

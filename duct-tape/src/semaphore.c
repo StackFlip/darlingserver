@@ -14,6 +14,7 @@ dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial
 	}
 
 	semaphore->owning_task = owning_task;
+	semaphore->cancelled = false;
 
 	if (semaphore_create(&semaphore->owning_task->xnu_task, &semaphore->xnu_semaphore, 0, initial_value) != KERN_SUCCESS) {
 		free(semaphore);
@@ -25,6 +26,27 @@ dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial
 	return semaphore;
 };
 
+// Whether the semaphore was ended, by us or by the death of its owning task.
+static bool dtape_semaphore_ended(dtape_semaphore_t* semaphore) {
+	if (__atomic_load_n(&semaphore->cancelled, __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+	dtape_task_t* owner = semaphore->owning_task;
+	task_lock(&owner->xnu_task);
+	bool ended = !owner->xnu_task.active;
+	task_unlock(&owner->xnu_task);
+	return ended;
+};
+
+void dtape_semaphore_cancel(dtape_semaphore_t* semaphore) {
+	if (__atomic_exchange_n(&semaphore->cancelled, true, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	// semaphore_destroy() consumes a reference in every case; the wrapper keeps its own until it is destroyed.
+	semaphore_reference(semaphore->xnu_semaphore);
+	semaphore_destroy(&semaphore->owning_task->xnu_task, semaphore->xnu_semaphore);
+};
+
 void dtape_semaphore_destroy(dtape_semaphore_t* semaphore) {
 	dtape_task_t* owner = semaphore->owning_task;
 	kern_return_t result = semaphore_destroy(&owner->xnu_task, semaphore->xnu_semaphore);
@@ -32,11 +54,8 @@ void dtape_semaphore_destroy(dtape_semaphore_t* semaphore) {
 		// XNU semaphore_destroy_all clears owner/active without consuming this
 		// wrapper's reference. A later semaphore_destroy then consumes that
 		// real reference and returns KERN_INVALID_ARGUMENT. This is cancellation
-		// only after actual task death; unexpected live-owner failures still panic.
-		task_lock(&owner->xnu_task);
-		bool cancelled = !owner->xnu_task.active;
-		task_unlock(&owner->xnu_task);
-		if (result != KERN_INVALID_ARGUMENT || !cancelled) {
+		// only after actual task death or dtape_semaphore_cancel(); unexpected live-owner failures still panic.
+		if (result != KERN_INVALID_ARGUMENT || !dtape_semaphore_ended(semaphore)) {
 			panic("Failed to destroy duct-taped XNU semaphore");
 		}
 	}
@@ -50,13 +69,9 @@ void dtape_semaphore_up(dtape_semaphore_t* semaphore) {
 	if (result != KERN_SUCCESS) {
 		// XNU task_terminate -> semaphore_destroy_all deactivates the task's
 		// semaphores while an S2C call unwinds, so semaphore_signal returns
-		// KERN_TERMINATED. Only ignore after actual task death; unexpected
-		// live-owner failures still panic.
-		dtape_task_t* owner = semaphore->owning_task;
-		task_lock(&owner->xnu_task);
-		bool cancelled = !owner->xnu_task.active;
-		task_unlock(&owner->xnu_task);
-		if (result != KERN_TERMINATED || !cancelled) {
+		// KERN_TERMINATED. Only ignore after actual task death or
+		// dtape_semaphore_cancel(); unexpected live-owner failures still panic.
+		if (result != KERN_TERMINATED || !dtape_semaphore_ended(semaphore)) {
 			panic("Failed to raise up-count of duct-taped XNU semaphore");
 		}
 	}
