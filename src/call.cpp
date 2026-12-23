@@ -2892,9 +2892,23 @@ void DarlingServer::Call::Checkout::processCall() {
 				// this is actually an execve;
 				// let's monitor the FD we got
 
+				// The path of the new program: others may ask for it as soon as the image is replaced,
+				// which is before the loader of the new program can say anything.
+				std::string executablePath;
+				if (_body.executable_path_size > PATH_MAX) {
+					code = -ENAMETOOLONG;
+				} else if (_body.executable_path_size > 0) {
+					executablePath.resize(_body.executable_path_size);
+					if (!process->readMemory((uintptr_t)_body.executable_path, executablePath.data(), executablePath.size(), &code)) {
+						code = -code;
+					}
+				}
+
 				// make it non-blocking
-				int flags = fcntl(_body.exec_listener_pipe, F_GETFL);
-				if (flags < 0) {
+				int flags = code == 0 ? fcntl(_body.exec_listener_pipe, F_GETFL) : -1;
+				if (code != 0) {
+					// nothing was prepared; the program that called execve() goes on
+				} else if (flags < 0) {
 					code = -errno;
 				} else {
 					flags |= O_NONBLOCK;
@@ -2907,7 +2921,7 @@ void DarlingServer::Call::Checkout::processCall() {
                         struct xsim_credentials execCredential{};
                         bool execOverride = dtape_thread_credential_override(thread->_dtapeThread, &execCredential);
                         code = process->prepareExec(_body.executing_macho, transaction, fd,
-                                                    execOverride ? &execCredential : nullptr);
+                                                    execOverride ? &execCredential : nullptr, std::move(executablePath));
                         if (code == 0) {
 
 						std::weak_ptr<Process> weakProcess = process;
@@ -3868,7 +3882,7 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
 		if (auto callingProcess = callingThread->process()) {
 			if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
 				auto targetProcess = *maybeTargetProcess;
-				auto path = targetProcess->executablePath();
+				auto path = targetProcess->currentExecutablePath();
 				auto len = std::min(path.length() + 1, _body.buffer_size);
 				if (!callingProcess->writeMemory((uintptr_t)_body.buffer, path.c_str(), len, &code)) {
 					code = -code;

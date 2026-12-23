@@ -225,6 +225,8 @@ namespace DarlingServer {
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
+		// The path of the program of _execTransaction, published when the kernel has replaced the image.
+		std::string _execPath;
 		std::atomic<bool> _dead{false};
 		std::shared_ptr<Process> _selfReference = nullptr;
 		// Duct-taped tasks whose context is this object. Exec adds one while others can still hold the previous one.
@@ -312,7 +314,7 @@ namespace DarlingServer {
 
 		int notifyCheckin(Architecture architecture, bool mainThread, bool forkChild);
         int prepareExec(bool darling, uint64_t& transaction, std::shared_ptr<FD> listener,
-                        const struct xsim_credentials* execCredential);
+                        const struct xsim_credentials* execCredential, std::string path);
         void execListenerResult(uint64_t transaction);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
@@ -364,6 +366,9 @@ namespace DarlingServer {
 
 		std::string executablePath() const;
 		void setExecutablePath(std::string path);
+		// The path of the program the process runs now: an execve() that the kernel has completed counts,
+		// although the loader of the new program has not checked in yet.
+		std::string currentExecutablePath();
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);

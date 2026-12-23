@@ -114,6 +114,9 @@ calls = [
 	('checkout', [
 		('exec_listener_pipe', '@fd'),
 		('executing_macho', 'bool'),
+		# the program an execve() starts; empty for a thread that ends
+		('executable_path', 'const char*', 'uint64_t'),
+		('executable_path_size', 'uint64_t'),
 	], []),
 
 	('vchroot_path', [

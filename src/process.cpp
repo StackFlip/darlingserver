@@ -111,6 +111,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 			// credentials. Use only the kernel-identified parent on fork.
 			if (forkChild && (!forkParentNSID || parentProcess->nsid() == forkParentNSID)) {
 				_architecture = parentProcess->_architecture;
+				_executablePath = parentProcess->_executablePath;
 			}
 
 			// inherit vchroot from parent process
@@ -1247,6 +1248,8 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool mainTh
 void DarlingServer::Process::_markExecReplacement() {
     if (_pendingReplacement) return;
     _pendingReplacement = true;
+    if (!_execPath.empty()) _executablePath = std::move(_execPath);
+    _execPath.clear();
     _publishSandbox();
     clearRegisteredBackings();
     clearNamedMappings();
@@ -1282,6 +1285,7 @@ Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
         _execWitness.finish(_execTransaction);
         _execTransaction = 0;
         _execListener.reset();
+        _execPath.clear();
         _execCheckinBlocked = true;
         if (!_execWaiters.empty()) {
             if (Thread::currentThread() != nullptr) {
@@ -1295,7 +1299,7 @@ Xsim::ExecWitness::Observation DarlingServer::Process::_resolveExecLocked() {
 }
 
 int DarlingServer::Process::prepareExec(bool darling, uint64_t& transaction, std::shared_ptr<FD> listener,
-        const struct xsim_credentials* execCredential) {
+        const struct xsim_credentials* execCredential, std::string path) {
     std::unique_lock lock(_rwlock);
     if (_dead) return -ESRCH;
     if (_replacementInProgress) return -EBUSY;
@@ -1311,6 +1315,7 @@ int DarlingServer::Process::prepareExec(bool darling, uint64_t& transaction, std
     // transaction is unresolved; a proven failure preserves this old record.
     _execTransaction = transaction;
     _execDarling = darling;
+    _execPath = std::move(path);
     _execCredentialSet = execCredential != nullptr;
     if (execCredential) _execCredential = *execCredential;
     _execListener = std::move(listener);
@@ -2471,6 +2476,12 @@ bool DarlingServer::Process::isSpringBoardProcess() const {
 	std::shared_lock lock(_rwlock);
 	return _signedSpringBoardMain.valid() ||
 		_executablePath.find("SpringBoard") != std::string::npos;
+};
+
+std::string DarlingServer::Process::currentExecutablePath() {
+	std::unique_lock lock(_rwlock);
+	if (!_dead && _execTransaction) _resolveExecLocked();
+	return _executablePath;
 };
 
 void DarlingServer::Process::setExecutablePath(std::string path) {
