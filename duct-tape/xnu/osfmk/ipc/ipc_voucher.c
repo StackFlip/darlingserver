@@ -44,6 +44,9 @@
 #include <mach/mach_voucher_attr_control_server.h>
 #include <mach/mach_host_server.h>
 #include <voucher/ipc_pthread_priority_types.h>
+#ifdef __DARLING__
+#include <darlingserver/duct-tape/thread.h>
+#endif // __DARLING__
 
 /*
  * Sysctl variable; enable and disable tracing of voucher contents
@@ -2734,9 +2737,21 @@ ipc_voucher_receive_postprocessing_for_task(
 	 * Only do receive postprocessing if the voucher needs any post processing.
 	 */
 	if (need_postprocessing) {
+#ifdef __DARLING__
+		// attribute managers name the receiver in the value they redeem
+		dtape_thread_t* worker = dtape_thread_for_xnu_thread(current_thread());
+		if (worker != NULL) {
+			worker->voucher_receiver = task_self;
+		}
+#endif // __DARLING__
 		kr = ipc_create_mach_voucher(recipes,
 		    recipe_size,
 		    &recv_voucher);
+#ifdef __DARLING__
+		if (worker != NULL) {
+			worker->voucher_receiver = TASK_NULL;
+		}
+#endif // __DARLING__
 		assert(KERN_SUCCESS == kr);
 		/* swap the voucher port (and set voucher bits in case it didn't already exist) */
 		kmsg->ikm_header->msgh_bits |= (MACH_MSG_TYPE_MOVE_SEND << 16);

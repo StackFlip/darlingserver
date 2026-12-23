@@ -72,6 +72,9 @@ struct dtape_thread {
 		uint32_t capacity;
 		uint32_t required;
 	} receive_auxiliary;
+	// The task a message is received for while its voucher is redeemed, when that is not the task this thread
+	// belongs to: a channel worker receives for the guest that owns the port. The task is alive for that time.
+	task_t voucher_receiver;
 	// set for a receive the task waits for itself when the port's shared queue is empty (mach_msg_sq_receive);
 	// dtape_sq_mqueue_receive() then sets `sq_local_wait_result` instead of leaving the mode
 	bool sq_local_wait;

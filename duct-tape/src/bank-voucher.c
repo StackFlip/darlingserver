@@ -9,6 +9,7 @@
 #include <kern/task.h>
 #include <libkern/libkern.h>
 #include <darlingserver/duct-tape/task.h>
+#include <darlingserver/duct-tape/thread.h>
 
 struct xsim_bank_value {
     struct xsim_bank_value *next;
@@ -23,6 +24,13 @@ static ipc_voucher_attr_control_t control;
 uint64_t xsim_bank_created_values,xsim_bank_released_values,xsim_bank_live_values;
 static const struct ipc_voucher_attr_manager manager;
 static uint32_t pid(task_t task){return dtape_task_for_xnu_task(task)->saved_pid;}
+/* The task this thread acts for: the receiver while a voucher is redeemed on
+ * a channel worker, which is a kernel thread, and the current task otherwise. */
+static task_t acting_task(void)
+{
+    dtape_thread_t *thread=dtape_thread_for_xnu_thread(current_thread());
+    return thread && thread->voucher_receiver ? thread->voucher_receiver : current_task();
+}
 static void retain_roles(struct xsim_bank_roles *roles)
 {
     task_reference(roles->holder);task_reference(roles->merchant);
@@ -85,7 +93,7 @@ static kern_return_t get_value(ipc_voucher_attr_manager_t ignored,mach_voucher_a
         *out=1;*flags=MACH_VOUCHER_ATTR_VALUE_FLAGS_PERSIST;return KERN_SUCCESS;
     }
     if(command!=MACH_VOUCHER_ATTR_SEND_PREPROCESS && command!=MACH_VOUCHER_ATTR_AUTO_REDEEM && command!=MACH_VOUCHER_ATTR_REDEEM)return KERN_INVALID_ARGUMENT;
-    task_t current=current_task();
+    task_t current=acting_task();
     if(current==TASK_NULL || current==kernel_task)return KERN_INVALID_TASK;
     for(mach_msg_type_number_t i=0;i<count;i++) {
         mach_voucher_attr_value_handle_t handle=previous[i];
