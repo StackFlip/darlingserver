@@ -26,6 +26,11 @@ static inline bool xsim_entry_extent(uint64_t offset, uint64_t size, uint64_t pa
 	return true;
 }
 
+// An address mask that every address at the start of a task page satisfies, so any place the task gives will do
+static inline bool xsim_entry_mask_supported(uint64_t mask, uint64_t task_page_size) {
+	return mask < task_page_size && (mask & (mask + 1)) == 0;
+}
+
 // What to map of an entry: whole server pages from `offset`, with the requested bytes starting at `within`
 struct xsim_entry_mapping {
 	uint64_t offset, within, size;

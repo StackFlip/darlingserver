@@ -1780,7 +1780,7 @@ static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mac
 	 * RETURN_DATA_ADDR adds the entry data offset, maps all covered pages,
 	 * then returns the byte address. Other alignment/4K/overwrite/copy modes
 	 * remain unsupported. The adapter supplies NONE with MADV_DONTFORK. */
-	if ((copy && !entry->is_copy) || mask > page_size - 1 || (mask & (mask + 1)) || (flags & ~(VM_FLAGS_ANYWHERE | VM_FLAGS_FIXED | VM_FLAGS_ALIAS_MASK | VM_FLAGS_RETURN_DATA_ADDR)) || inheritance != VM_INHERIT_SHARE) {
+	if ((copy && !entry->is_copy) || !xsim_entry_mask_supported(mask, dtape_map_page_size(target_map)) || (flags & ~(VM_FLAGS_ANYWHERE | VM_FLAGS_FIXED | VM_FLAGS_ALIAS_MASK | VM_FLAGS_RETURN_DATA_ADDR)) || inheritance != VM_INHERIT_SHARE) {
 		return KERN_NOT_SUPPORTED;
 	}
 	/* XNU xnu-12377.1.9 vm_map.c:4142-4191: when both cur and max carry
@@ -2285,7 +2285,7 @@ int dtape_task_map_named_fast(
 
 	uint64_t page_size = dtape_cached_page_size();
 	if ((reserved_addr & (page_size - 1)) != 0 || reserved_size == 0 || (reserved_size & (page_size - 1)) != 0 ||
-	    mask > page_size - 1 || (mask & (mask + 1)) ||
+	    !xsim_entry_mask_supported(mask, dtape_map_page_size(target_map)) || (reserved_addr & mask) != 0 ||
 	    !(flags & VM_FLAGS_ANYWHERE) ||
 	    (flags & ~(VM_FLAGS_ANYWHERE | VM_FLAGS_ALIAS_MASK | VM_FLAGS_RETURN_DATA_ADDR)) ||
 	    inheritance != VM_INHERIT_SHARE) {

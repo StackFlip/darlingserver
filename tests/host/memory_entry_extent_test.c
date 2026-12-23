@@ -40,6 +40,11 @@ int main(void) {
 	CHECK(!xsim_entry_extent(UINT64_MAX - 100, 50, 16384, &extent));
 	CHECK(extent.start == 7 && extent.size == 7);
 
+	// A mask for the start of a page: XNU and libsystem_kernel use the pages of the program, vm_page_mask
+	CHECK(xsim_entry_mask_supported(0, 4096) && xsim_entry_mask_supported(4095, 4096) && !xsim_entry_mask_supported(16383, 4096));
+	CHECK(xsim_entry_mask_supported(16383, 16384) && xsim_entry_mask_supported(4095, 16384) && !xsim_entry_mask_supported(32767, 16384));
+	CHECK(!xsim_entry_mask_supported(4096, 16384) && !xsim_entry_mask_supported(16382, 16384) && !xsim_entry_mask_supported(UINT64_MAX, 16384));
+
 	// Mapping 88560 bytes of a 0x18000 entry gives an arm64 program all of its last page, an x86_64 one only 4 KiB pages.
 	struct xsim_entry_mapping mapping = {7, 7, 7};
 	CHECK(xsim_entry_mapping(0, 88560, 0x18000, 16384, 4096, &mapping) && mapping.offset == 0 && mapping.within == 0 && mapping.size == 0x18000);
