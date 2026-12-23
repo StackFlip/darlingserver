@@ -72,6 +72,8 @@ static constexpr const char* disableLibraryValidationEntitlement = "com.apple.se
 // CLEAR_LV_ENTITLEMENT in xnu's <sys/codesign.h>
 static constexpr const char* clearLibraryValidationEntitlement = "com.apple.private.security.clear-library-validation";
 static constexpr const char* setProcessResponsibilityEntitlement = "com.apple.private.tcc.manager.set-responsible";
+// PRIV_WORK_INTERVAL in xnu's <sys/priv.h>
+static constexpr const char* workIntervalEntitlement = "com.apple.private.kernel.work-interval";
 
 DarlingServer::CodeSigning::Image::Image() {
 	memset(&state, 0, sizeof(state));
@@ -752,13 +754,15 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 		static const char* const keys[] = {
 			getTaskAllowEntitlement, disableLibraryValidationEntitlement,
 			clearLibraryValidationEntitlement, setProcessResponsibilityEntitlement,
+			workIntervalEntitlement,
 		};
-		enum dc_cs_entitlement_value values[4];
-		if (dc_cs_entitlements_lookup(image.entitlements + 8, image.entitlements_length - 8, keys, 4, values) == 0) {
+		enum dc_cs_entitlement_value values[5];
+		if (dc_cs_entitlements_lookup(image.entitlements + 8, image.entitlements_length - 8, keys, 5, values) == 0) {
 			getTaskAllow = (values[0] == DC_CS_ENTITLEMENT_TRUE);
 			result.disablesLibraryValidation = (values[1] == DC_CS_ENTITLEMENT_TRUE);
 			result.mayClearLibraryValidation = (values[2] == DC_CS_ENTITLEMENT_TRUE);
 			requestsProcessResponsibility = (values[3] == DC_CS_ENTITLEMENT_TRUE);
+			result.mayUseRestrictedWorkIntervals = (values[4] == DC_CS_ENTITLEMENT_TRUE);
 		}
 	}
 

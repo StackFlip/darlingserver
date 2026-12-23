@@ -3928,7 +3928,16 @@ void DarlingServer::Call::UnregisterSharedMemory::processCall() {
 };
 
 void DarlingServer::Call::WorkIntervalCtl::processCall() {
-	_sendReply(0, dtape_work_interval_ctl(_body.operation, _body.interval, _body.argument, _body.length));
+	bool entitled = false;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			auto image = process->codeSigningImage();
+			entitled = image && image->mayUseRestrictedWorkIntervals;
+		}
+	}
+
+	_sendReply(0, dtape_work_interval_ctl(_body.operation, _body.interval, _body.argument, _body.length, entitled));
 };
 
 void DarlingServer::Call::WorkIntervalInstance::processCall() {

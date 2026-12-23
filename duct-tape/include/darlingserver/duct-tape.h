@@ -181,7 +181,8 @@ dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial
 int dtape_fileport_makeport_with_release(dtape_task_t* task, int* fd, uint32_t* out_port_name,
     void (*release)(void*), void* context);
 
-int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argument, uint64_t length);
+/** @param entitled whether the caller holds the entitlement for restricted intervals (PRIV_WORK_INTERVAL) */
+int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argument, uint64_t length, bool entitled);
 int dtape_work_interval_instance(uint32_t phase, uint64_t interval, uint64_t start, uint64_t deadline,
                                 uint64_t finish, uint64_t complexity);
 

@@ -67,6 +67,10 @@ namespace DarlingServer {
 			// off (`CS_OPS_CLEAR_LV`)
 			bool mayClearLibraryValidation = false;
 
+			// the entitlements set `com.apple.private.kernel.work-interval`, which creating a restricted
+			// work interval requires
+			bool mayUseRestrictedWorkIntervals = false;
+
 		// A verified Apple Software Signing image with the TCC responsibility entitlement.
 		bool maySetProcessResponsibility = false;
 

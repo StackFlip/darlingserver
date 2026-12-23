@@ -11,7 +11,24 @@
 #include <sys/systm.h>
 #include <sys/work_interval.h>
 
-static int create_interval(user_addr_t address, uint64_t length)
+/* Whether a process without the work-interval entitlement may create an interval with these flags. */
+static bool unentitled_may_create(uint32_t flags)
+{
+	switch (flags & WORK_INTERVAL_TYPE_MASK) {
+	case WORK_INTERVAL_TYPE_CA_CLIENT:
+		/* UIKit and AppKit create this one in every application, without
+		 * WORK_INTERVAL_FLAG_UNRESTRICTED, and raise an exception if it
+		 * fails. Ordinary applications do not hold the entitlement. */
+		return true;
+	case WORK_INTERVAL_TYPE_DEFAULT:
+	case WORK_INTERVAL_TYPE_COREAUDIO:
+		return flags & WORK_INTERVAL_FLAG_UNRESTRICTED;
+	default:
+		return false;
+	}
+}
+
+static int create_interval(user_addr_t address, uint64_t length, bool entitled)
 {
 	struct work_interval_create_params params;
 	if (!address || length < sizeof(params)) {
@@ -23,14 +40,14 @@ static int create_interval(user_addr_t address, uint64_t length)
 
 	uint32_t flags = params.wicp_create_flags;
 	uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
-	/* Restricted workloads require the process's work-interval entitlement. */
-	if (!(flags & WORK_INTERVAL_FLAG_UNRESTRICTED)) {
-		return EPERM;
-	}
-	if ((type == WORK_INTERVAL_TYPE_DEFAULT && !(flags & WORK_INTERVAL_FLAG_GROUP)) ||
-	    (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_CA_CLIENT &&
-	     type != WORK_INTERVAL_TYPE_COREAUDIO)) {
+	if ((flags & WORK_INTERVAL_FLAG_UNRESTRICTED) &&
+	    ((type == WORK_INTERVAL_TYPE_DEFAULT && !(flags & WORK_INTERVAL_FLAG_GROUP)) ||
+	     (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_CA_CLIENT &&
+	      type != WORK_INTERVAL_TYPE_COREAUDIO))) {
 		return EINVAL;
+	}
+	if (!entitled && !unentitled_may_create(flags)) {
+		return EPERM;
 	}
 	if (flags & (WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN | WORK_INTERVAL_FLAG_ENABLE_DEFERRED_FINISH)) {
 		return ENOTSUP;
@@ -99,11 +116,11 @@ static int get_interval_flags(mach_port_name_t port, user_addr_t address, uint64
 	return copyout(&params, address, sizeof(params)) ? EFAULT : 0;
 }
 
-int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argument, uint64_t length)
+int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argument, uint64_t length, bool entitled)
 {
 	switch (operation) {
 	case WORK_INTERVAL_OPERATION_CREATE2:
-		return interval ? EINVAL : create_interval(argument, length);
+		return interval ? EINVAL : create_interval(argument, length, entitled);
 	case WORK_INTERVAL_OPERATION_GET_FLAGS:
 		return get_interval_flags((mach_port_name_t)interval, argument, length);
 	case WORK_INTERVAL_OPERATION_DESTROY:
