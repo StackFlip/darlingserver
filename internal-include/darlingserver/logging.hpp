@@ -57,6 +57,10 @@ namespace DarlingServer {
 		Log& operator=(Log&&) = delete;
 
 		static void ensureInitialized();
+
+		// Gives the calling Linux thread its own stack for the crash handler, which could not report the overflow of a
+		// microthread's stack on that same stack. Cheap when the thread already has one.
+		static void ensureCrashStack();
 		bool isEnabled(Type type) const {
 			if (_alwaysLog) {
 				return true;

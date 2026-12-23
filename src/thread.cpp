@@ -704,6 +704,7 @@ void DarlingServer::Thread::doWork() {
 	//       this method is actually major UB because the compiler is free to do whatever it likes with the stack,
 	//       but we know what reasonable compilers (i.e. GCC and Clang) do with it and we're specifically targeting Clang, so it's okay for us.
 
+	Log::ensureCrashStack();
 	_rwlock.lock();
 
 	if (_deferralState != DeferralState::NotDeferred) {

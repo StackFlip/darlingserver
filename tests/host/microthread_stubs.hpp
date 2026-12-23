@@ -78,6 +78,7 @@ struct Log {
 	Log& error() { return *this; }
 	Log& info() { return *this; }
 	template<class T> Log& operator<<(const T&) { return *this; }
+	static void ensureCrashStack() {}
 };
 struct StackPool {
 	struct Stack {

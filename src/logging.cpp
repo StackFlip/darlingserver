@@ -221,11 +221,37 @@ DarlingServer::Log::Type DarlingServer::Log::_minLevel() {
 	return logMinLevel;
 };
 
+namespace {
+	struct CrashStack {
+		static constexpr size_t SIZE = 64 * 1024;
+		std::unique_ptr<char[]> memory{new char[SIZE]};
+
+		CrashStack() {
+			stack_t stack{};
+			stack.ss_sp = memory.get();
+			stack.ss_size = SIZE;
+			sigaltstack(&stack, nullptr);
+		};
+
+		~CrashStack() {
+			stack_t stack{};
+			stack.ss_flags = SS_DISABLE;
+			sigaltstack(&stack, nullptr);
+		};
+	};
+}
+
+void DarlingServer::Log::ensureCrashStack() {
+	static thread_local CrashStack crashStack;
+	(void)crashStack;
+};
+
 void DarlingServer::Log::ensureInitialized() {
 	int fd = ensureLogFile();
 	gCrashLogFd = fd;
 	_cachedMinLevel.store(static_cast<int>(_minLevel()), std::memory_order_relaxed);
 
+	ensureCrashStack();
 	static bool crashInstalled = false;
 	if (!crashInstalled) {
 		crashInstalled = true;
@@ -245,7 +271,7 @@ void DarlingServer::Log::ensureInitialized() {
 
 		struct sigaction sa{};
 		sa.sa_sigaction = crashSignalHandler;
-		sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+		sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
 		sigemptyset(&sa.sa_mask);
 		sigaction(SIGABRT, &sa, nullptr);
 		sigaction(SIGSEGV, &sa, nullptr);
