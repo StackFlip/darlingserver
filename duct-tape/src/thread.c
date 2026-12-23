@@ -1723,7 +1723,8 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 
 			// TODO: fill in these values properly
 			info->flags = 0;
-			info->policy = 0;
+			// The policy of a normal thread. No thread has policy 0: Apple's H.264 encoder ends its worker threads then.
+			info->policy = POLICY_TIMESHARE;
 			info->sleep_time = 0;
 
 			info->suspend_count = xthread->user_stop_count;
@@ -1772,13 +1773,19 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
             return KERN_INVALID_POLICY;
         case THREAD_SCHED_TIMESHARE_INFO:
             if (*thread_info_count < POLICY_TIMESHARE_INFO_COUNT) return KERN_INVALID_ARGUMENT;
-            /* No Darwin priority/scheduler accounting backend is installed. */
-            dtape_log_warning("thread_info flavor=%d has no scheduling backend", flavor);
-            return KERN_NOT_SUPPORTED;
+            *thread_info_count = POLICY_TIMESHARE_INFO_COUNT;
+            /* Linux schedules the threads, so these are the priorities of a thread without a QoS class. */
+            *(policy_timeshare_info_t)thread_info_out = (policy_timeshare_info_data_t) {
+                .max_priority = MAXPRI_USER,
+                .base_priority = BASEPRI_DEFAULT,
+                .cur_priority = BASEPRI_DEFAULT,
+                .depressed = FALSE,
+                .depress_priority = -1,
+            };
+            return KERN_SUCCESS;
         case THREAD_SCHED_RR_INFO:
             if (*thread_info_count < POLICY_RR_INFO_COUNT) return KERN_INVALID_ARGUMENT;
-            dtape_log_warning("thread_info flavor=%d has no scheduling backend", flavor);
-            return KERN_NOT_SUPPORTED;
+            return KERN_INVALID_POLICY; /* all threads are timeshare, see THREAD_BASIC_INFO */
         case THREAD_EXTENDED_INFO:
             if (*thread_info_count < THREAD_EXTENDED_INFO_COUNT) return KERN_INVALID_ARGUMENT;
             /* Do not expand BASIC_INFO's legacy zero accounting into more invented fields. */
