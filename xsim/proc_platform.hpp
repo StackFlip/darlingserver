@@ -2,6 +2,7 @@
  * Parse only bounded original descriptor bytes; no process-name defaults. */
 #ifndef XSIM_PROC_PLATFORM_HPP
 #define XSIM_PROC_PLATFORM_HPP
+#include "main_executable.hpp"
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -20,9 +21,11 @@ inline bool mainPlatform(const std::vector<unsigned char>& bytes, uint32_t& plat
             if(found || size<24 || word(at+20)>(size-24)/8) return false;
             result=word(at+8); found=true;
         } else if(cmd==0x24 || cmd==0x25 || cmd==0x2f || cmd==0x30) {
-            // x86_64 legacy minimum-version commands identify simulator platforms.
-            if(found || size!=16 || word(4)!=0x01000007) return false;
-            result=cmd==0x24?1:cmd==0x25?7:cmd==0x2f?8:9; found=true;
+            // Legacy minimum-version commands: the device platforms, but on x86_64
+            // the simulator platforms (load_version()).
+            const bool simulator=word(4)==kMachCpuX86_64;
+            if(found || size!=16 || (!simulator && word(4)!=kMachCpuArm64)) return false;
+            result=cmd==0x24?1:cmd==0x25?(simulator?7:2):cmd==0x2f?(simulator?8:3):(simulator?9:4); found=true;
         }
         at+=size;
     }

@@ -262,7 +262,7 @@ inline bool inspectAdhocMachO(
     if (joinRead(fd, hdr, sizeof(hdr), offset) != 0) {
         return false;
     }
-    if (hdr[0] != 0xfeedfacfU || hdr[1] != 0x01000007U || hdr[3] != 2U ||
+    if (!isMainExecutable(hdr[0], hdr[1], hdr[3]) ||
             hdr[4] == 0 || hdr[4] > 4096U || hdr[5] > 1024U * 1024U || hdr[5] > size - 32U) {
         return false;
     }

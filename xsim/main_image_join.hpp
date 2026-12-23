@@ -6,6 +6,7 @@
 #ifndef XSIM_MAIN_IMAGE_JOIN_HPP
 #define XSIM_MAIN_IMAGE_JOIN_HPP
 #include "loader_sha256.hpp"
+#include "main_executable.hpp"
 #include "map_identity.hpp"
 #include "procmap_query.hpp"
 #include <algorithm>
@@ -233,7 +234,7 @@ inline MainImageJoin inspectMainImage(int fd, pid_t pid, uint64_t offset, uint64
     uint32_t header[8];
     int error = joinRead(fd, header, sizeof(header), offset);
     if (error) return fail(error);
-    if (header[0] != 0xfeedfacf || header[1] != 0x01000007 || header[3] != 2 ||
+    if (!isMainExecutable(header[0], header[1], header[3]) ||
             !header[4] || header[4] > 1024 || header[5] > 1024 * 1024 || header[5] > size - 32)
         return fail(ENOEXEC);
     std::vector<unsigned char> commands(header[5]);

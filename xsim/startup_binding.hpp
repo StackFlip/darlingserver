@@ -273,7 +273,7 @@ public:
                 offset > static_cast<uint64_t>(disk.st_size) || size < sizeof(header) ||
                 size > static_cast<uint64_t>(disk.st_size) - offset) return ENOEXEC;
         if ((error = readExact(fd, header, sizeof(header), offset))) return error;
-        if (header[0] != 0xfeedfacf || header[1] != 0x01000007 || header[3] != 2 ||
+        if (!isMainExecutable(header[0], header[1], header[3]) ||
                 !header[4] || header[4] > 1024 || header[5] > 1024 * 1024 ||
                 header[5] > size - sizeof(header)) return ENOEXEC;
         size_t covered = sizeof(header) + header[5];

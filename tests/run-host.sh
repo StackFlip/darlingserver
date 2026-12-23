@@ -60,6 +60,8 @@
 #   sent_signals  checks which signals are reported to EVFILT_SIGNAL when they are sent and which when they are handled.
 #   load_validity  checks the required toolchain and root certificate paths for lsd and SpringBoard.
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
+#   main_image_arch  checks the main executables that xsim/main_image_join.hpp and proc_platform.hpp accept, for
+#              x86_64 and arm64 programs.
 #   file_signature  links <source-root>/xsim/codesign.c, compiled unchanged; checks the hash page sizes that
 #              F_ADDFILESIGS_RETURN accepts from x86_64 and arm64 processes.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
@@ -272,6 +274,9 @@ case $test in
 			"$here/host/${test}_test.c" "$root/src/codesign/dc_codesign.c" "$root/src/codesign/dc_entitlements.c" \
 			-lcrypto $(pkg-config --libs libxml-2.0)
 		arg=$here/fixtures/codesign
+		;;
+	main_image_arch)
+		$cxx $flags -I"$root/xsim" -o "$work/t" "$here/host/${test}_test.cpp" -lcrypto
 		;;
 	file_signature)
 		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \

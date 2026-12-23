@@ -1,6 +1,7 @@
 /* Registry IDs identify actual processes for this server's lifetime. A
  * Process survives SETEXEC; a newly registered fork gets a distinct ID. */
 #include <darlingserver/process.hpp>
+#include "../xsim/main_executable.hpp"
 #include "../xsim/procmap_query.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -66,7 +67,7 @@ int scanExecutableHeader(
                 if (res.inode && res.vma_end > res.vma_start && res.vma_end - res.vma_start >= sizeof(ExecMachHeader)) {
                     ExecMachHeader header{};
                     if (!process->readMemory(res.vma_start, &header, sizeof(header))) return -45;
-                    if (header.magic == 0xfeedfacf && header.cpu == 0x1000007 && header.type == 2) {
+                    if (Xsim::isMainExecutable(header.magic, header.cpu, header.type)) {
                         if (selected && selected != res.vma_start) return -45;
                         selected = res.vma_start;
                         selDevMajor = res.dev_major;
@@ -108,7 +109,7 @@ int scanExecutableHeader(
             (void)std::sscanf(device.c_str(), "%x:%x", &devMaj, &devMin);
             ExecMachHeader header{};
             if (!process->readMemory(start, &header, sizeof(header))) return -45;
-            if (header.magic != 0xfeedfacf || header.cpu != 0x1000007 || header.type != 2) continue;
+            if (!Xsim::isMainExecutable(header.magic, header.cpu, header.type)) continue;
             if (selected && selected != start) return -45;
             selected = start;
             selDevMajor = devMaj;
@@ -193,9 +194,7 @@ extern "C" int xsim_registered_executable_uuid(void *context, int32_t pid,
                 q.vma_end > q.vma_start &&
                 q.vma_end - q.vma_start >= sizeof(ExecMachHeader) &&
                 process->readMemory(known, &header, sizeof(header)) &&
-                header.magic == 0xfeedfacf &&
-                header.cpu == 0x1000007 &&
-                header.type == 2) {
+                Xsim::isMainExecutable(header.magic, header.cpu, header.type)) {
                 selected = known;
                 devMajor = q.dev_major;
                 devMinor = q.dev_minor;
