@@ -2828,7 +2828,10 @@ int DarlingServer::Process::lifecycleRegistered(void* context, int32_t pid,
     if (self) targetLock.lock();
     else std::lock(callerLock, targetLock);
     if (caller->_dead || target->_dead || caller->_pendingReplacement ||
-        target->_pendingReplacement || !target->_dtapeTask || !caller->_dtapeTask) return -3;
+        !target->_dtapeTask || !caller->_dtapeTask) return -3;
+    // A process stays there for signals while its new program starts: until the loader checks in, its task and
+    // the credentials checked below are still those it called execve() with. Nothing else applies to it then.
+    if (target->_pendingReplacement && (operation != 0x100 || target->_execCredentialSet)) return -3;
     uint32_t actualPid=0, actualVersion=0;
     if (xsim_startup_audit(caller->_dtapeTask, &actualPid, &actualVersion) ||
         subject->pid != actualPid || subject->generation != actualVersion) return -3;
