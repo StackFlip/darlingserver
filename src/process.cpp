@@ -444,13 +444,14 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 
 #include <main_image_join.hpp>
 #include <production_apple_policy.hpp>
+#include <approved_startup_main.hpp>
 #ifdef XSIM_MAIN_VERDICT_HEADER
 #include XSIM_MAIN_VERDICT_HEADER
 #else
 namespace Xsim {
     // Without generated verdicts neither image can match a signed load.
-    inline const ApprovedMainVerdict approvedStartupMain{}, approvedLsdLoadMain{};
-    inline const ApplePlatformProof approvedStartupPlatformProof{};
+    inline const ApprovedMainVerdict approvedStartupMain{}, approvedArm64StartupMain{}, approvedLsdLoadMain{};
+    inline const ApplePlatformProof approvedStartupPlatformProof{}, approvedArm64StartupPlatformProof{};
 }
 #endif
 #ifndef XSIM_STARTUP_LOADER_SHA256
@@ -458,6 +459,10 @@ namespace Xsim {
 #endif
 extern "C" int xsim_startup_audit(void*, uint32_t*, uint32_t*);
 namespace {
+    const Xsim::ApprovedStartupMain approvedStartupMains[] = {
+        {Xsim::approvedStartupMain, Xsim::approvedStartupPlatformProof},
+        {Xsim::approvedArm64StartupMain, Xsim::approvedArm64StartupPlatformProof},
+    };
     Xsim::LoaderPin startupLoader;
     std::unique_ptr<Xsim::ExecWitness> startupRoot;
     uint64_t startupRootTransaction = 0;
@@ -560,6 +565,7 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         << " fd_error=" << inputStatError << " fd_device=" << inputStat.st_dev
         << " fd_inode=" << inputStat.st_ino << " fd_size=" << inputStat.st_size << processLog.endLog;
     Xsim::MainImageJoin joined;
+    const Xsim::ApprovedStartupMain* approval = nullptr;
     if (_dead) error = ESRCH;
     else if (!callerMain || _replacementInProgress || _execTransaction || !_mainCheckinSeen) error = EPERM;
     if (error) _startupBinding.cancelPending();
@@ -589,13 +595,12 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
                 processLog.debug() << "XSIM_CATALOG_BIND pid=" << actualPID << " nspid=" << _nspid
                     << " epoch=" << _startupEpoch << " valid=" << bool(catalogRec)
                     << " adhoc_valid=" << adhocValid << processLog.endLog;
-                if (inputStatError == 0 &&
-                        static_cast<uint64_t>(inputStat.st_size) == Xsim::approvedStartupMain.fileSize &&
-                        actualOffset == Xsim::approvedStartupMain.offset &&
-                        actualSize == Xsim::approvedStartupMain.size) {
+                if (inputStatError == 0) approval = Xsim::approvedStartupMainFor(approvedStartupMains,
+                    static_cast<uint64_t>(inputStat.st_size), actualOffset, actualSize);
+                if (approval) {
                     const uint64_t tSt0 = profilePhases ? xsim_dserver_mono_ns() : 0;
                     joined = Xsim::inspectMainImage(actualFD, actualPID, actualOffset, actualSize, actualHeader,
-                        Xsim::approvedStartupMain,
+                        approval->main,
                         catalogRec ? &catalogRec->image : nullptr,
                         catalogRec ? &catalogRec->slice : nullptr);
                     if (profilePhases) {
@@ -683,8 +688,8 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
     }
     if (error) { _catalogMain.reset(); _adhocMain.reset(); _signedLsdMain.reset(); _signedInstalldMain.reset(); _signedSpringBoardMain.reset(); }
     uint32_t proposed = 0;
-    _productionAppleMain = !error && joined.verdictMatched &&
-        Xsim::productionApplePlatformStatus(Xsim::approvedStartupPlatformProof, true, proposed);
+    _productionAppleMain = !error && approval && joined.verdictMatched &&
+        Xsim::productionApplePlatformStatus(approval->proof, true, proposed);
     if (!error) {
         auto identity = _startupIdentityLocked();
         epoch = identity.epoch; auditPid = identity.auditPid; auditVersion = identity.auditVersion;
@@ -703,9 +708,9 @@ int DarlingServer::Process::commitMainImage(int fd, bool callerMain, uint64_t of
         << " file_bytes=" << joined.fileBytes << " readonly_mount=" << joined.mountReadonly
         << " backing_guard_proven=" << joined.backingProven
         << " full_image_verdict_match=" << (!error && joined.verdictMatched)
-        << " verdict_sha=" << Xsim::approvedStartupMain.verdictHash
-        << " policy_sha=" << Xsim::approvedStartupMain.policyHash
-        << " validator_sha=" << Xsim::approvedStartupMain.validatorHash
+        << " verdict_sha=" << (approval ? approval->main.verdictHash : "")
+        << " policy_sha=" << (approval ? approval->main.policyHash : "")
+        << " validator_sha=" << (approval ? approval->main.validatorHash : "")
         << " status_authority=0" << processLog.endLog;
     return -error;
 }

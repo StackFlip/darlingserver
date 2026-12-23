@@ -19,6 +19,7 @@
 
 // The checks of a process's main executable (xsim/*.hpp, compiled unchanged) with programs of both 64-bit
 // architectures. A small Mach-O file is written, mapped as the loader maps it, and inspected in this process.
+#include "approved_startup_main.hpp"
 #include "main_image_join.hpp"
 #include "proc_platform.hpp"
 #include "main_executable.hpp"
@@ -95,9 +96,50 @@ Join join(uint32_t cpu, uint32_t type) {
 	::close(fd);
 	return result;
 }
+
+// Two slices of one universal program, each with its own approved record, as the header of the build gives them.
+const std::string kHash(64, 'a');
+const Xsim::ApprovedMainVerdict kX86Main{ kHash.c_str(), kHash.c_str(), kHash.c_str(), kHash.c_str(), kHash.c_str(), 134336, 16384, 35776 };
+const Xsim::ApprovedMainVerdict kArm64Main{ kHash.c_str(), kHash.c_str(), kHash.c_str(), kHash.c_str(), kHash.c_str(), 134336, 65536, 68800 };
+const Xsim::ApprovedMainVerdict kNoMain{};
+
+const char* const kRoot = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024";
+const char* const kPolicyV1 = "71dbe4d4a1327749342c6d898c61b02e2c5419e0c6ff074d2dd8d16df4430f79";
+const char* const kValidatorV1 = "75f2eb56f89cfce4291f8a2f035dd0d5b21e1e122d4444c998b59c32bbe2a2e9";
+const char* const kPolicyArm64 = "e4a7954853773900c2f276e2257a760ddbe09f877a458db787620d4e6649c47d";
+const char* const kValidatorArm64 = "837484c5fdc6c970a675c354a95d0d82fc0b7214351cb1414f9b9e14b45683c5";
+
+Xsim::ApplePlatformProof proof(const char* policy, const char* validator) {
+	return { Xsim::AppleSignerClass::ProductionSoftwareSigning, kRoot, policy, validator, true, true, true, true, true };
+}
+bool platform(const Xsim::ApplePlatformProof& evidence, bool current = true) {
+	uint32_t flags = 0;
+	return Xsim::productionApplePlatformStatus(evidence, current, flags) && flags == 0x24000000;
+}
+
+void approvals() {
+	const Xsim::ApplePlatformProof v1 = proof(kPolicyV1, kValidatorV1), arm64 = proof(kPolicyArm64, kValidatorArm64), none{};
+	const Xsim::ApprovedStartupMain list[] = { { kX86Main, v1 }, { kArm64Main, arm64 } }, empty[] = { { kNoMain, none }, { kNoMain, none } };
+	auto find = [&](uint64_t file, uint64_t offset, uint64_t size) { return Xsim::approvedStartupMainFor(list, file, offset, size); };
+	check(find(134336, 16384, 35776) == &list[0] && find(134336, 65536, 68800) == &list[1], "each slice has its own record");
+	check(!find(134336, 16384, 68800) && !find(134336, 65536, 35776) && !find(134337, 65536, 68800) && !find(134336, 0, 134336),
+		"other parts of the file have none");
+	check(!Xsim::approvedStartupMainFor(empty, 0, 0, 0), "a build without records approves nothing");
+
+	check(platform(v1) && platform(arm64), "the evidence of both validators gives the platform status");
+	check(!platform(proof(kPolicyArm64, kValidatorV1)) && !platform(proof(kPolicyV1, kValidatorArm64)) && !platform(none),
+		"a policy with the validator of another is refused");
+	check(!platform(arm64, false), "a program that is not the current one is refused");
+	bool Xsim::ApplePlatformProof::*const parts[] = { &Xsim::ApplePlatformProof::productionMarker, &Xsim::ApplePlatformProof::codeSigningEKU,
+		&Xsim::ApplePlatformProof::chainConstraints, &Xsim::ApplePlatformProof::cmsAndAgility, &Xsim::ApplePlatformProof::pageAndSpecialSlots };
+	bool refused = true;
+	for (auto part : parts) { auto evidence = arm64; evidence.*part = false; refused = refused && !platform(evidence); }
+	check(refused, "every part of the arm64 evidence is needed");
+}
 } // namespace
 
 int main() {
+	approvals();
 	check(Xsim::isMainExecutable(0xfeedfacf, kX86_64, 2) && Xsim::isMainExecutable(0xfeedfacf, kArm64, 2),
 		"x86_64 and arm64 programs are main executables");
 	check(!Xsim::isMainExecutable(0xfeedfacf, kArm64, 6) && !Xsim::isMainExecutable(0xfeedfacf, kArm64, 7),
