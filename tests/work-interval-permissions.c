@@ -34,7 +34,8 @@ int main(void)
 {
 	int failures = 0;
 	failures += check("application interval", TYPE_CA_CLIENT, 0);
-	failures += check("application interval again after it was destroyed", TYPE_CA_CLIENT, 0);
+	// XNU gives a task one of these in its life, also after the first was destroyed.
+	failures += check("second application interval", TYPE_CA_CLIENT, EALREADY);
 	failures += check("application interval with a group", TYPE_CA_CLIENT | FLAG_GROUP, EALREADY);
 	failures += check("unrestricted group", TYPE_DEFAULT | FLAG_GROUP | FLAG_UNRESTRICTED, 0);
 	failures += check("group without the entitlement", TYPE_DEFAULT | FLAG_GROUP, EPERM);
