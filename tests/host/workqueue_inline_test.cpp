@@ -1,4 +1,4 @@
-// Submission never executes callbacks on the caller, including during spin.
+// Submission never executes callbacks on the caller.
 #include <darlingserver/workers.hpp>
 #include <cassert>
 #include <chrono>
@@ -8,8 +8,8 @@
 #include <vector>
 
 // Item 16 is beyond the first worker's local batch. A sleeping peer must
-// pick it up even when the worker that ran the warmup is still spinning.
-static void dependentBatch(bool warmup, bool allowSpin = true) {
+// pick it up even right after a worker ran the warmup.
+static void dependentBatch(bool warmup) {
 	using namespace std::chrono_literals;
 	std::mutex mutex;
 	std::condition_variable progress;
@@ -25,7 +25,7 @@ static void dependentBatch(bool warmup, bool allowSpin = true) {
 			++completed;
 		}
 		progress.notify_all();
-	}, allowSpin);
+	});
 	std::vector<unsigned> items;
 	for (unsigned i = 0; i <= 16; ++i) items.push_back(i);
 	std::this_thread::sleep_for(10ms);
@@ -38,12 +38,11 @@ static void dependentBatch(bool warmup, bool allowSpin = true) {
 	assert(progress.wait_for(lock, 3s, [&] { return completed == 17; }));
 }
 
-static void checkSubmission(bool allowSpin) {
+static void checkSubmission() {
 	using namespace DarlingServer;
 	if (!Config::singleThreadedWorkQueue) {
 		dependentBatch(false);
 		dependentBatch(true);
-		dependentBatch(true, false);
 	}
 	const auto submitter = std::this_thread::get_id();
 	std::mutex mutex;
@@ -59,7 +58,7 @@ static void checkSubmission(bool allowSpin) {
 		seen[item] = true;
 		++completed;
 		done.notify_one();
-	}, allowSpin);
+	});
 	queue = &workers;
 	for (unsigned i = 0; i < seen.size(); i += 32) {
 		if (i == 2048) std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -74,6 +73,5 @@ static void checkSubmission(bool allowSpin) {
 }
 
 int main() {
-	checkSubmission(false);
-	checkSubmission(true);
+	checkSubmission();
 }

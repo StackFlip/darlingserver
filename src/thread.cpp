@@ -1469,7 +1469,7 @@ static DarlingServer::WorkQueue<std::function<void()>>& blockingWorkQueue() {
 	// any number of threads: work that waits (e.g. for a file a guest process serves) must not hold up other work
 	static DarlingServer::WorkQueue<std::function<void()>> queue([](std::function<void()> work) {
 		work();
-	}, /*allowSpin=*/false, /*unlimitedThreads=*/true);
+	}, /*unlimitedThreads=*/true);
 	return queue;
 };
 
