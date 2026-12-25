@@ -1252,6 +1252,8 @@ calls = [
   ('operation', 'uint32_t'), ('fd', '@fd'), ('name', 'uint32_t'),
   ('address', 'uint64_t'),
  ], [('value', 'uint64_t'), ('new_fd', '@fd')]),
+ # XNU pid_suspend(433)/pid_resume(434). Results are positive Darwin errno.
+ ('pid_suspension', [('pid', 'int32_t'), ('suspend', 'bool')], []),
  # Bounded XNU sync-IPC validation.
  ('workloop_sync_ipc', [('name', 'uint32_t')], [('error', 'int32_t'), ('state', 'uint64_t')]),
  ('workloop_sync_ipc_backend', [('operation', 'uint32_t'), ('id', 'uint64_t'), ('name', 'uint32_t'), ('servicer', 'uint32_t'), ('output', 'uint64_t')], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
@@ -1388,6 +1390,7 @@ XSIM_CALL_IDS = {
     'filesystem_identity': 0x58530008,
     'mk_timer_arm_leeway': 0x58530009,
     'executable_boothash': 0x58530014,
+    'pid_suspension': 0x58530015,
 }
 assert len(set(XSIM_CALL_IDS.values())) == len(XSIM_CALL_IDS)
 assert all(0 < value < 0x80000000 for value in XSIM_CALL_IDS.values())

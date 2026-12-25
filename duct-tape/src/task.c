@@ -3010,6 +3010,92 @@ task_resume2(
 	return kr;
 }
 
+static kern_return_t
+task_pidsuspend_locked(task_t task)
+{
+	kern_return_t kr;
+
+	if (task->pidsuspended) {
+		kr = KERN_FAILURE;
+		goto out;
+	}
+
+	task->pidsuspended = TRUE;
+
+	kr = place_task_hold(task, TASK_HOLD_PIDSUSPEND);
+	if (kr != KERN_SUCCESS) {
+		task->pidsuspended = FALSE;
+	}
+out:
+	return kr;
+}
+
+
+/*
+ *	task_pidsuspend:
+ *
+ *	Suspends a task by placing a hold on its threads.
+ *
+ * Conditions:
+ *      The caller holds a reference to the task
+ */
+kern_return_t
+task_pidsuspend(
+	task_t          task)
+{
+	kern_return_t    kr;
+
+	if (task == TASK_NULL || task == kernel_task) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	task_lock(task);
+
+	kr = task_pidsuspend_locked(task);
+
+	task_unlock(task);
+
+#ifndef __DARLING__
+	if ((KERN_SUCCESS == kr) && task->message_app_suspended) {
+		iokit_task_app_suspended_changed(task);
+	}
+#endif // __DARLING__
+
+	return kr;
+}
+
+/*
+ *	task_pidresume:
+ *		Resumes a previously suspended task.
+ *
+ * Conditions:
+ *		The caller holds a reference to the task
+ */
+kern_return_t
+task_pidresume(
+	task_t  task)
+{
+	kern_return_t    kr;
+
+	if (task == TASK_NULL || task == kernel_task) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	task_lock(task);
+
+	kr = release_task_hold(task, TASK_HOLD_PIDSUSPEND);
+
+	task_unlock(task);
+
+#ifndef __DARLING__
+	if ((KERN_SUCCESS == kr) && task->message_app_suspended) {
+		iokit_task_app_suspended_changed(task);
+	}
+#endif // __DARLING__
+
+	return kr;
+}
+
 /*
  *	task_read_deallocate:
  *
@@ -3181,6 +3267,28 @@ int dtape_task_ui_spawn_metadata(dtape_task_t* task, uint32_t operation,
  * scheduling/I/O backends stay unsupported.
  */
 #include <proc_terminate_task.h>
+
+#include <task_for_pid_permission.h>
+
+/* The part of XNU's pid_suspend() and pid_resume() (bsd/vm/vm_unix.c) that
+ * needs the task: permission, then the hold. Returns a Darwin errno. */
+int dtape_task_pid_suspension(dtape_task_t* target, bool suspend, bool entitled) {
+    dtape_task_t* caller = dtape_task_for_xnu_task(current_task());
+    struct xsim_credential_subject subject;
+    struct xsim_credentials credentials;
+    int result = dtape_task_credential_snapshot(target, &credentials);
+    if (result) return result == -3 ? ESRCH : EPERM;
+    if (!entitled) {
+        dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
+        if (xsim_credential_subject_capture(caller, thread, &subject) ||
+            !xsim_task_for_pid_permitted(target == caller, &subject.subject, &credentials)) return EPERM;
+    }
+    switch (suspend ? task_pidsuspend(&target->xnu_task) : task_pidresume(&target->xnu_task)) {
+    case KERN_SUCCESS: return 0;
+    case KERN_INVALID_ARGUMENT: return EINVAL;
+    default: return EPERM;
+    }
+}
 
 extern int xsim_registered_proc_terminate(void*, int32_t, const struct xsim_credential_subject*);
 kern_return_t xsim_proc_terminate(task_t task, int32_t pid, int32_t* result) {

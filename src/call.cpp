@@ -4615,6 +4615,44 @@ void DarlingServer::Call::ThreadSuspended::processCall() {
 	_sendReply(code);
 };
 
+// pid_suspend() and pid_resume(), as in XNU's bsd/vm/vm_unix.c. The codes are Darwin's and positive.
+void DarlingServer::Call::PidSuspension::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH);
+		return;
+	}
+	if (_body.pid == 0) {
+		_sendReply(EPERM);
+		return;
+	}
+
+	auto found = _body.pid > 0 ? processRegistry().lookupEntryByNSID(_body.pid) : std::nullopt;
+	dtape_task_t* task = nullptr;
+	if (found) {
+		auto& target = *found;
+		// A zombie is no longer found, also when its end has not been noticed here yet.
+		bool alive;
+		{
+			std::shared_lock lock(target->_rwlock);
+			alive = !target->_dead && target->_execWitness.checkLifetime() != ESRCH;
+		}
+		if (alive) {
+			task = target->lookupTask(true, true);
+		}
+	}
+	if (!task) {
+		_sendReply(ESRCH);
+		return;
+	}
+
+	auto image = caller->codeSigningImage();
+	const int code = dtape_task_pid_suspension(task, _body.suspend, image && image->maySuspendAnyProcess);
+	dtape_task_release(task);
+	_sendReply(code);
+};
+
 void DarlingServer::Call::S2CPerform::processCall() {
 	int code = 0;
 

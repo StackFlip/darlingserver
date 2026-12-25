@@ -244,6 +244,10 @@ bool dtape_thread_pthread_markcancel(dtape_thread_t* thread, bool* interrupt);
 void dtape_task_retain(dtape_task_t* task);
 void dtape_task_release(dtape_task_t* task);
 void dtape_task_dying(dtape_task_t* task);
+
+// pid_suspend() and pid_resume() of a program by the current one; `entitled` when the caller may do that to any program.
+// Returns a Darwin errno.
+int dtape_task_pid_suspension(dtape_task_t* target, bool suspend, bool entitled);
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
 

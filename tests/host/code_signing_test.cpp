@@ -754,6 +754,7 @@ static void testFlagRules() {
 	entitled.mayClearLibraryValidation = true;
 	CHECK(!plain.mayClearLibraryValidation, "adhoc-runtime-ent: no clear-library-validation entitlement");
 	CHECK(!plain.mayUseRestrictedWorkIntervals, "adhoc-runtime-ent: no work-interval entitlement");
+	CHECK(!plain.maySuspendAnyProcess, "adhoc-runtime-ent: no entitlement to suspend any process");
 	CHECK(clearLibraryValidationRule(dserver_code_signing_policy_off, plain), "CS_OPS_CLEAR_LV: allowed without the entitlement under off");
 	CHECK(clearLibraryValidationRule(dserver_code_signing_policy_warn, plain), "CS_OPS_CLEAR_LV: allowed without the entitlement under warn");
 	CHECK(!clearLibraryValidationRule(dserver_code_signing_policy_enforce, plain), "CS_OPS_CLEAR_LV: refused without the entitlement under enforce");

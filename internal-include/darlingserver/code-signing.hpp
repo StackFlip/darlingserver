@@ -71,6 +71,10 @@ namespace DarlingServer {
 			// work interval requires
 			bool mayUseRestrictedWorkIntervals = false;
 
+			// the entitlements set `com.apple.private.process.suspend-resume.any`, which lets a process
+			// use `pid_suspend` and `pid_resume` on any other
+			bool maySuspendAnyProcess = false;
+
 		// A verified Apple Software Signing image with the TCC responsibility entitlement.
 		bool maySetProcessResponsibility = false;
 

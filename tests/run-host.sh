@@ -71,6 +71,7 @@
 #              blocking work runs; BENCH="<seconds> [calls]" also prints a latency benchmark.
 #   iosurface_registry  links <source-root>/src/iosurface.cpp, compiled unchanged.
 #   sent_signals  checks which signals are reported to EVFILT_SIGNAL when they are sent and which when they are handled.
+#   task_for_pid_permission  header-only: checks who may suspend another process (xsim/task_for_pid_permission.h).
 #   load_validity  checks the required toolchain and root certificate paths for lsd and SpringBoard.
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
 #   main_image_arch  checks the main executables that xsim/main_image_join.hpp and proc_platform.hpp accept, for
@@ -308,7 +309,7 @@ case $test in
 	iosurface_registry)
 		$cxx $flags -I"$root/include" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/iosurface.cpp"
 		;;
-	sent_signals)
+	sent_signals|task_for_pid_permission)
 		$cxx $flags -Wall -Wextra -Werror -I"$root/xsim" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	load_validity)
