@@ -3177,8 +3177,8 @@ int dtape_task_ui_spawn_metadata(dtape_task_t* task, uint32_t operation,
 /* Only the existing uniform, unthrottled task-policy model is admitted.
  * XNU task_policy.c:1119-1140 removes exit throttles and sets terminated.
  * Process owns dirty state and selects the termination signal
- * (kern_memorystatus.c:3775-3807). Suspended targets and policy effects
- * requiring missing scheduling/I/O backends stay unsupported.
+ * (kern_memorystatus.c:3775-3807). Policy effects requiring missing
+ * scheduling/I/O backends stay unsupported.
  */
 #include <proc_terminate_task.h>
 
