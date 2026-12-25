@@ -77,6 +77,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
+#include "../xsim/attribute_watches.hpp"
 #include "../xsim/executable_boothash.hpp"
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -3882,6 +3883,24 @@ void DarlingServer::Call::KqchanProcOpen::processCall() {
 	}
 
 	_sendReply(code, socket);
+};
+
+void DarlingServer::Call::AttributeWatch::processCall() {
+	static Xsim::AttributeWatches watches;
+	static const int inotify = [] {
+		int fd = watches.open();
+		if (fd < 0)
+			return fd;
+		fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+		if (fd < 0)
+			return -errno;
+		Server::sharedInstance().addMonitor(std::make_shared<Monitor>(std::make_shared<FD>(fd), Monitor::Event::Readable, false, false,
+			[](std::shared_ptr<Monitor>, Monitor::Event) { watches.collect(); }));
+		return fd;
+	}();
+	int event = inotify < 0 ? inotify : watches.watch(_body.fd);
+
+	_sendReply(event < 0 ? event : 0, event < 0 ? -1 : event);
 };
 
 void DarlingServer::Call::RegisterSharedMemory::processCall() {

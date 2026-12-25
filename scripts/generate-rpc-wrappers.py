@@ -1238,6 +1238,10 @@ calls = [
 	# calls of this fork; their numbers are in XSIM_CALL_IDS
 	#
 
+ # Wait for changes of a regular file's attributes without an inotify instance.
+ # The event is an eventfd that all the watchers of the file share.
+ ('attribute_watch', [('fd', '@fd')], [('event', '@fd')]),
+
  # Results are Darwin errno.
  ('watchports', [
   ('operation', 'uint32_t'), ('token', 'uint64_t'),
@@ -1391,6 +1395,7 @@ XSIM_CALL_IDS = {
     'mk_timer_arm_leeway': 0x58530009,
     'executable_boothash': 0x58530014,
     'pid_suspension': 0x58530015,
+    'attribute_watch': 0x58530016,
 }
 assert len(set(XSIM_CALL_IDS.values())) == len(XSIM_CALL_IDS)
 assert all(0 < value < 0x80000000 for value in XSIM_CALL_IDS.values())

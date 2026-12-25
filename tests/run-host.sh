@@ -78,6 +78,8 @@
 #              x86_64 and arm64 programs.
 #   executable_boothash  checks the value of the apple string executable_boothash (xsim/executable_boothash.hpp) with the
 #              real <source-root>/xsim/codesign.c.
+#   attribute_watches  header-only: includes xsim/attribute_watches.hpp; real files, inotify, eventfd and epoll.
+#   sandbox_tokens  header-only: includes xsim/sandbox_tokens.hpp and sandbox_token_path.hpp.
 #   memory_entry_extent  header-only: includes duct-tape/src/memory-entry-extent.h; checks the pages an entry covers for
 #              4 KiB and 16 KiB programs, and the ranges that are refused.
 #   file_signature  links <source-root>/xsim/codesign.c, compiled unchanged; checks the hash page sizes that
@@ -365,6 +367,12 @@ case $test in
 		fi
 		"$work/t" "$@"
 		exit
+		;;
+	attribute_watches)
+		$cxx $flags -Wall -Wextra -Werror -I"$root/xsim" -pthread -o "$work/t" "$here/host/attribute_watches_test.cpp"
+		;;
+	sandbox_tokens)
+		$cxx $flags -I"$root/xsim" -Wl,--wrap=getrandom,--wrap=fopen -pthread -o "$work/t" "$here/sandbox_tokens.cpp"
 		;;
 	*)
 		echo "unknown test: $test" >&2
