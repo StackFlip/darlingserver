@@ -30,6 +30,9 @@ endforeach()
 dserver_host_test(linux_credentials SOURCES ${host}/linux_credentials_test.cpp)
 target_include_directories(dserver_linux_credentials_test PRIVATE ${root}/internal-include ${root}/xsim)
 
+dserver_host_test(filesystem_identity TEMP_DIR SOURCES ${host}/filesystem_identity_test.cpp)
+target_include_directories(dserver_filesystem_identity_test PRIVATE ${root}/internal-include)
+
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
 dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)

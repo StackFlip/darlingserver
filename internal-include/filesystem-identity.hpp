@@ -1,14 +1,27 @@
 #pragma once
 /* Whole-owner registry. Linux errors are returned to the RPC boundary, which
- * translates them to Darwin. The FUSE device/anchor contract and descriptor-based statmount superblock
- * keys cover the explicitly listed represented types. Other types refuse.
+ * translates them to Darwin. The FUSE device/anchor contract and statmount keys
+ * cover the explicitly listed represented types. Other types refuse.
+ *
+ * On macOS every mounted volume has a device number of its own, and programs
+ * find a file's volume by comparing its st_dev with the f_fsid of the getfsstat
+ * entries. Linux can mount several directories of one file system, each in a
+ * place of its own, so the file system alone does not name a volume: the key
+ * is the superblock and the directory of it that is mounted. Two mounts of the
+ * same directory show the same files and stay one volume. Neither part depends
+ * on the mount namespace of the caller.
  * XNU reference: vfs_subr.c:1980-2010, vfs_vnops.c:1568-1573. */
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <string>
+#include <utility>
 #include <vector>
+#include <fcntl.h>
+#include <linux/stat.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -24,14 +37,34 @@ class FilesystemIdentity {
         Descriptor(const Descriptor&) = delete;
         Descriptor& operator=(const Descriptor&) = delete;
     };
-    struct Entry { uint64_t device; long type; uint32_t low; int anchor; };
-    // Linux 7.2 statmount(457), STATMOUNT_BY_FD, STATMOUNT_SB_BASIC.
-    // Read the superblock device directly. Inode st_dev can differ on overlay
-    // non-directories and btrfs subvolumes. A retained fd pins that superblock.
+    struct Entry { uint64_t device; std::string root; long type; uint32_t low; int anchor; };
+protected:
+    // statmount(457) of <linux/mount.h>. The superblock device is read directly: inode st_dev can differ on
+    // overlay non-directories and btrfs subvolumes. A retained fd pins that superblock.
     struct MountRequest { uint32_t size, fd; uint64_t id, mask, ns; };
     struct MountResult { uint32_t size, options; uint64_t mask;
-        uint32_t major, minor; uint64_t magic; unsigned char rest[480]; };
-    static int key(int fd, const struct stat& st, const struct statfs& fs, uint64_t& device) {
+        uint32_t major, minor; uint64_t magic; uint32_t flags, type;
+        uint64_t id, parent; uint32_t oldID, oldParent; uint64_t attributes, propagation,
+        peerGroup, master, propagateFrom; uint32_t root; unsigned char rest[404]; char strings[4096 + 64]; };
+    enum : uint64_t { SuperblockBasic = 1, MountRoot = 8 };
+    // By descriptor where the kernel can (7.0), otherwise by the descriptor's unique mount ID (6.8).
+    static int describe(int fd, MountResult& result, bool byDescriptor) {
+        static_assert(offsetof(MountResult, root) == 104 && offsetof(MountResult, strings) == 512);
+        MountRequest request{sizeof(request), 0, 0, SuperblockBasic | MountRoot, 0};
+        if (byDescriptor) {
+            request.fd = uint32_t(fd);
+            return syscall(457, &request, &result, sizeof(result), 1) ? errno : 0;
+        }
+        struct statx info{};
+        const unsigned uniqueMountID = 0x4000; // STATX_MNT_ID_UNIQUE
+        if (statx(fd, "", AT_EMPTY_PATH, uniqueMountID, &info)) return errno;
+        if (!(info.stx_mask & uniqueMountID)) return EOPNOTSUPP;
+        request.id = info.stx_mnt_id;
+        return syscall(457, &request, &result, sizeof(result), 0) ? errno : 0;
+    }
+    static int key(int fd, const struct stat& st, const struct statfs& fs, uint64_t& device, std::string& root,
+                   bool byDescriptor = true) {
+        root.clear();
         if (fs.f_type == 0x65735546) { device=st.st_dev; return 0; }
         switch (fs.f_type) {
             case 0x794c7630: case 0x9123683e: case 0x01021994:
@@ -39,13 +72,19 @@ class FilesystemIdentity {
             case 0x1cd1: case 0x19800202: case 0xef53: case 0x58465342: break;
             default: return EOPNOTSUPP;
         }
-        MountRequest request{32,uint32_t(fd),0,1,0}; MountResult result{};
-        static_assert(sizeof(MountResult)==512);
-        if (syscall(457,&request,&result,sizeof(result),1)) return errno;
-        if (!(result.mask&1) || result.magic!=uint64_t(fs.f_type)) return EOPNOTSUPP;
+        MountResult result{};
+        int error = describe(fd, result, byDescriptor);
+        if (byDescriptor && error == EINVAL) { result = {}; error = describe(fd, result, false); }
+        if (error) return error;
+        if (!(result.mask & SuperblockBasic) || !(result.mask & MountRoot) || result.magic != uint64_t(fs.f_type) ||
+            result.root >= sizeof(result.strings)) return EOPNOTSUPP;
         device=(uint64_t(result.major)<<32)|result.minor;
+        result.strings[sizeof(result.strings) - 1] = 0;
+        try { root = result.strings + result.root; }
+        catch (const std::bad_alloc&) { return ENOMEM; }
         return 0;
     }
+private:
     std::mutex lock;
     std::vector<Entry> entries;
     uint64_t epoch_ = 0, next_ = 1;
@@ -81,9 +120,10 @@ public:
         if (expected && expected != epoch_) return ESTALE;
         struct stat st{}; struct statfs fs{};
         if (fstat(fd, &st) || fstatfs(fd, &fs)) return errno;
-        uint64_t device=0; int error=key(fd,st,fs,device); if (error) return error;
+        uint64_t device=0; std::string root;
+        int error=key(fd,st,fs,device,root); if (error) return error;
         for (const auto& entry: entries) {
-            if (entry.device == device && entry.type == fs.f_type) {
+            if (entry.device == device && entry.type == fs.f_type && entry.root == root) {
                 // A dead FUSE daemon fails fstatfs above before publishing ID.
                 epoch=epoch_; low=entry.low; high=uint32_t(epoch_ >> 32);
                 return 0;
@@ -100,7 +140,7 @@ public:
             if (++next_ > last_) return EOVERFLOW;
             candidate = uint32_t(next_);
         }
-        try { entries.push_back({device, fs.f_type, candidate, fd}); }
+        try { entries.push_back({device, std::move(root), fs.f_type, candidate, fd}); }
         catch (const std::bad_alloc&) { return ENOMEM; }
         received.fd = -1;
         ++next_; // uint64_t prevents 32-bit wrap, including UINT32_MAX

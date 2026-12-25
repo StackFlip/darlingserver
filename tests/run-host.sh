@@ -11,6 +11,8 @@
 #   sync_ipc   checks special reply workloop handoff and destination teardown.
 #   sq_state   exercises task counters, batch framing and the real deallocation loop.
 #   message_*  links <source-root>/src/message.cpp, compiled unchanged (real sockets, real MessageQueue).
+#   filesystem_identity  header-only: includes <source-root>/internal-include/filesystem-identity.hpp unchanged;
+#              real bind mounts of a tmpfs in a new user namespace.
 #   workqueue_*  header-only: includes <source-root>/internal-include/darlingserver/workers.hpp unchanged;
 #              SINGLE_THREADED=0 builds it as the multi-threaded queue.
 #   registry   header-only: includes the real Registry template with forward-declared Process/Thread;
@@ -136,6 +138,9 @@ case $test in
 		;;
 	message_*)
 		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/message.cpp" "$here/host/log_stub.cpp"
+		;;
+	filesystem_identity)
+		$cxx -I"$root/internal-include" $flags -Wall -Wextra -Werror -o "$work/t" "$here/host/filesystem_identity_test.cpp"
 		;;
 	workqueue_*)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h" # config.hpp only needs these two names
