@@ -23,28 +23,26 @@ inline int signalErrno(int error) {
     default: return -5;
     }
 }
+/* The si_code of the signals the server sends. It has published them already, so
+ * they must not count again when their handler runs. Linux lets a sender choose
+ * any negative code but SI_TKILL; Darwin's programs see 0 for all of them. */
+constexpr int serverSignalCode = -0x5853;
 template<class Publish>
 int sendProcessSignal(int pidfd, int bsdSignal, int linuxSignal, Publish publish) {
-    if (syscall(SYS_pidfd_send_signal, pidfd, linuxSignal, nullptr, 0))
+    siginfo_t info{};
+    info.si_signo = linuxSignal;
+    info.si_code = serverSignalCode;
+    info.si_pid = getpid();
+    info.si_uid = getuid();
+    if (syscall(SYS_pidfd_send_signal, pidfd, linuxSignal, linuxSignal ? &info : nullptr, 0))
         return signalErrno(errno);
     if (bsdSignal) publish(bsdSignal);
     return 0;
 }
-/* The signals the server sent to a process and whose handler has not run yet,
- * by Darwin number. A process in a PID namespace below the server's sees
- * sender 0 for them, and for signals from everybody else out there. */
-class SentSignals {
-    std::atomic<uint32_t> _signals{0};
-    static uint32_t bit(int signal) { return signal > 0 && signal < 32 ? 1u << signal : 0; }
-public:
-    /* Before sending: the handler may run before the sender continues. */
-    void add(int signal) { _signals.fetch_or(bit(signal)); }
-    bool take(int signal) { return _signals.fetch_and(~bit(signal)) & bit(signal); }
-};
-inline bool signalNeedsHandlerPublication(int code, int signal, int sender, int server, SentSignals& sent) {
-    if (code != SI_USER && code != SI_QUEUE) return false;
-    if (sender != 0) return sender != server;
-    return !sent.take(signal);
+/* The handler's process ID of the sender says nothing in a PID namespace below
+ * the server's: it is 0 for the server and for everybody else out there. */
+inline bool signalNeedsHandlerPublication(int code, int sender, int server) {
+    return (code == SI_USER || code == SI_QUEUE) && sender != server;
 }
 }
 #endif

@@ -516,7 +516,6 @@ namespace DarlingServer {
             const struct xsim_credential_subject*);
     private:
         std::mutex _dirtyMutex;
-        Xsim::SentSignals _sentSignals;
         struct xsim_dirty_state _dirtyState{};
 
 	};

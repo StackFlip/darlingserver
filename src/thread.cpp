@@ -1591,10 +1591,13 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 	// or coalesced. External Linux senders retain the handler-time fallback.
 	// Thread-directed SI_TKILL is excluded as in XNU PSIG_THREAD.
 	if (bsdSignalNumber > 0 && bsdSignalNumber < 32 &&
-	    Xsim::signalNeedsHandlerPublication(code, bsdSignalNumber, senderPid, getpid(), _process->_sentSignals)) {
+	    Xsim::signalNeedsHandlerPublication(code, senderPid, getpid())) {
 		_process->_notifyListeningKqchannels(NOTE_SIGNAL, bsdSignalNumber);
 	}
 
+	if (code == Xsim::serverSignalCode) {
+		code = SI_USER;
+	}
 	dtape_thread_process_signal(_dtapeThread, bsdSignalNumber, linuxSignalNumber, code, signalAddress);
 
 	// LLDB commonly suspends the thread upon reception of an exception and assumes
