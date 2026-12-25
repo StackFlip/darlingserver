@@ -224,6 +224,7 @@ case $test in
 			-DREGION_LOOKUP_INC="\"$work/region_lookup.inc\"" -o "$work/t" "$here/host/process_region_lookup_test.cpp"
 		;;
 	process_state)
+		grep -q closeInheritedFds "$root/src/darlingserver.cpp" || { echo "SKIP: this fork has its own start-up code"; exit 0; }
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" closeInheritedFds sanitizeProcessState > "$work/process_state.inc"
 		$cxx $flags -DPROCESS_STATE_INC="\"$work/process_state.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
@@ -259,7 +260,8 @@ case $test in
 		$cxx $flags -DSOCKET_PATH_LENGTH_INC="\"$work/socket_path_length.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	hw_breakpoints)
-		$cxx $flags -Wall -Wextra -Werror -I"$root/duct-tape/include" -o "$work/t" \
+		# GCC does not know the flag_enum attribute of the duct-tape headers.
+		$cxx $flags -Wall -Wextra -Werror -Wno-attributes -I"$root/duct-tape/include" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/hw-breakpoints.cpp"
 		;;
 	prefix_setup)
@@ -270,6 +272,7 @@ case $test in
 		$cxx $flags -I"$work" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/run-mode.cpp"
 		;;
 	thread_discovery)
+		grep -q findThreadByStackHint "$root/src/thread.cpp" || { echo "SKIP: this fork finds threads another way"; exit 0; }
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"
 		$cxx $flags -pthread -DTHREAD_DISCOVERY_INC="\"$work/thread_discovery.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;

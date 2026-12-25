@@ -56,9 +56,10 @@ static dtape_task_t* dtape_task_create(dtape_task_t*, int, void*, dserver_rpc_ar
 	tasks.push_back(std::make_unique<dtape_task_t>(dtape_task_t{architecture}));
 	return tasks.back().get();
 }
+struct xsim_credentials {};
+static int xsim_linux_initial_credentials(pid_t, xsim_credentials*) { return 0; }
+static void dtape_task_initialize_credentials(dtape_task_t*, const xsim_credentials*) {}
 static dtape_semaphore_t* dtape_semaphore_create(dtape_task_t*, int) { return nullptr; }
-static void dtape_task_inherit_dyld_info(dtape_task_t*, dtape_task_t*) {}
-static void dtape_task_set_executable_uuid(dtape_task_t*, const uint8_t*) {}
 
 struct NullBuf : std::streambuf { int overflow(int c) override { return c; } };
 static NullBuf nullBuf;
@@ -88,7 +89,12 @@ namespace DarlingServer {
 		dtape_task_t* _dtapeTask = nullptr;
 		std::weak_ptr<Process> _parentProcess;
 		std::weak_ptr<Process> _responsibleProcess;
-		bool _forkParentGone = false;
+		bool _dead = false;
+		struct { int initialize(ID) { return 0; } } _execWitness;
+		std::string _executablePath;
+		uint32_t _executablePlatform = 0;
+		NSID nsid() const { return _nspid; }
+		void _initializeSandboxRoot() {}
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		std::vector<uint32_t> _groups;
 		bool _materializeDatalessFiles = true;
@@ -237,21 +243,26 @@ int main(int, char**) {
 	Process execd(getpid(), 2, Arch::x86_64, -1, false);
 	CHECK(hasArchitecture(execd, Arch::x86_64), "a process that is no fork child keeps the reported architecture");
 
-	// the process that called fork() died before the child checked in, so PPid names the reaper, not the forker
+	// A client names the process that forked it. That is only a check: the parent is always the one the kernel reports.
 	{
-		auto reaper = registry.m[getppid()];
+		auto parent = registry.m[getppid()];
+		parent->_executablePath = "/parent";
+		parent->_cachedVchrootPath = "/root";
 		Process orphaned(getpid(), 2, Arch::x86_64, -1, true, 77);
-		CHECK(orphaned._forkParentGone, "a fork child whose named parent is gone is marked, so that no one is woken for it");
-		CHECK(orphaned._parentProcess.lock() == reaper, "it still inherits from the process the kernel reports");
+		CHECK(hasArchitecture(orphaned, Arch::x86_64) && orphaned._executablePath.empty(),
+			"a fork child that names another parent does not take the image of the one PPid reports");
+		CHECK(orphaned._parentProcess.lock() == parent && orphaned._cachedVchrootPath == "/root", "it still has that parent and its root");
 
-		auto forker = std::make_shared<Process>(getpid(), 77, Arch::i386, -1, false);
-		registry.m[4242] = forker;
-		Process named(getpid(), 2, Arch::x86_64, -1, true, 77);
-		CHECK(!named._forkParentGone && named._parentProcess.lock() == forker, "a fork child takes the parent it names over the one PPid reports");
-		CHECK(hasArchitecture(named, Arch::i386), "and inherits that parent's architecture");
+		registry.m[4242] = std::make_shared<Process>(getpid(), 77, Arch::i386, -1, false);
+		Process hinted(getpid(), 2, Arch::x86_64, -1, true, 77);
+		CHECK(hinted._parentProcess.lock() == parent && hasArchitecture(hinted, Arch::x86_64), "a named process that is not the parent gives nothing");
 
-		Process unnamed(getpid(), 2, Arch::x86_64, -1, true);
-		CHECK(!unnamed._forkParentGone && unnamed._parentProcess.lock() == reaper, "a fork child that names no parent keeps the PPid lookup");
+		Process named(getpid(), 2, Arch::x86_64, -1, true, 1);
+		CHECK(hasArchitecture(named, Arch::ARM64) && named._executablePath == "/parent", "a fork child that names its parent takes the image");
+
+		parent->_dead = true;
+		Process late(getpid(), 2, Arch::x86_64, -1, true, 1);
+		CHECK(!late._parentProcess.lock() && hasArchitecture(late, Arch::x86_64), "a dead parent gives nothing");
 	}
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);

@@ -1,6 +1,7 @@
 // Regression for the real monitor registration methods, native epoll and locks.
 // Each case exits in a child so a retained mutex cannot hang later cases or be destroyed.
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include <fcntl.h>
 #include <sys/epoll.h>
@@ -54,12 +56,15 @@ class Server {
 public:
 	int _epollFD = epoll_create1(EPOLL_CLOEXEC);
 	int _wakeupFD = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	std::vector<std::shared_ptr<Monitor>> _monitors, _monitorsWaitingToDie;
+	std::unordered_map<Monitor*, std::shared_ptr<Monitor>> _monitors;
+	std::vector<std::shared_ptr<Monitor>> _monitorsWaitingToDie;
+	std::atomic<bool> _hasMonitorsWaitingToDie{false};
 	std::mutex _monitorsLock;
 
 	Server() { require(_epollFD >= 0 && _wakeupFD >= 0, "native epoll/eventfd prerequisite"); }
 	void addMonitor(std::shared_ptr<Monitor>);
 	void removeMonitor(std::shared_ptr<Monitor>);
+	bool holdsOnly(const std::shared_ptr<Monitor>& monitor) const { return _monitors.size() == 1 && _monitors.begin()->second == monitor; }
 	bool owns(const std::shared_ptr<Monitor>& monitor) const { return monitor->_server == this; }
 	bool unattached(const std::shared_ptr<Monitor>& monitor) const { return !monitor->_server; }
 
@@ -112,11 +117,11 @@ static bool normalAndDuplicate(Server& server) {
 	auto monitor = makeMonitor(pipe.reader);
 	server.addMonitor(monitor);
 	server.addMonitor(monitor);
-	if (!check(server._monitors.size() == 1 && server._monitors.front() == monitor &&
+	if (!check(server.holdsOnly(monitor) &&
 		server.owns(monitor) && inKernel(server, monitor), "duplicate add preserves the active registration")) return false;
 	auto unused = makeMonitor(pipe.reader);
 	server.removeMonitor(unused);
-	if (!check(server._monitors.size() == 1 && server._monitors.front() == monitor &&
+	if (!check(server.holdsOnly(monitor) &&
 		server._monitorsWaitingToDie.empty() && server.unattached(unused), "unregistered removal is a no-op")) return false;
 	server.removeMonitor(monitor);
 	server.removeMonitor(monitor);
@@ -141,7 +146,7 @@ static bool addAllocationFailure(Server& server) {
 	passed &= check(server.locksAvailable(monitor), "failed add allocation releases both locks");
 	if (!passed) return false;
 	server.addMonitor(monitor);
-	return check(server._monitors.size() == 1 && server._monitors.front() == monitor &&
+	return check(server.holdsOnly(monitor) &&
 		server.owns(monitor) && inKernel(server, monitor), "add succeeds when retried after allocation failure");
 }
 
@@ -154,7 +159,7 @@ static bool removeAllocationFailure(Server& server) {
 	try { server.removeMonitor(monitor); }
 	catch (const std::bad_alloc&) { rejected = true; }
 	failAllocation = false;
-	bool passed = check(rejected && server._monitors.size() == 1 && server._monitors.front() == monitor &&
+	bool passed = check(rejected && server.holdsOnly(monitor) &&
 		server._monitorsWaitingToDie.empty() && server.owns(monitor) && inKernel(server, monitor),
 		"failed remove allocation preserves the complete active registration");
 	passed &= check(server.locksAvailable(monitor), "failed remove allocation releases both locks");
@@ -173,14 +178,14 @@ static bool addKernelFailure(Server& server) {
 	int failure = 0;
 	try { server.addMonitor(duplicate); }
 	catch (const std::system_error& error) { failure = error.code().value(); }
-	bool passed = check(failure == EEXIST && server._monitors.size() == 1 && server._monitors.front() == first &&
+	bool passed = check(failure == EEXIST && server.holdsOnly(first) &&
 		server.owns(first) && server.unattached(duplicate) && inKernel(server, first),
 		"native ADD failure preserves the original registration and leaves the new monitor unattached");
 	passed &= check(server.locksAvailable(duplicate), "native ADD failure releases both locks");
 	if (!passed) return false;
 	server.removeMonitor(first);
 	server.addMonitor(duplicate);
-	return check(server._monitors.size() == 1 && server._monitors.front() == duplicate &&
+	return check(server.holdsOnly(duplicate) &&
 		server.owns(duplicate) && inKernel(server, duplicate), "add retry succeeds after the duplicate registration is removed");
 }
 
@@ -196,7 +201,7 @@ static bool removeKernelFailure(Server& server) {
 	try { server.removeMonitor(monitor); }
 	catch (const std::system_error& error) { failure = error.code().value(); }
 	server._epollFD = retained;
-	bool passed = check(failure == EBADF && server._monitors.size() == 1 && server._monitors.front() == monitor &&
+	bool passed = check(failure == EBADF && server.holdsOnly(monitor) &&
 		server._monitorsWaitingToDie.empty() && server.owns(monitor) && inKernel(server, monitor),
 		"native DEL failure preserves the complete active registration");
 	passed &= check(server.locksAvailable(monitor), "native DEL failure releases both locks");

@@ -1210,54 +1210,48 @@ void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
 };
 
 void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
-	_monitorsLock.lock();
-	if (_monitors.find(monitor.get()) != _monitors.end()) {
-		_monitorsLock.unlock();
+	std::unique_lock registryLock(_monitorsLock);
+	// The registry needs memory, so it comes first: nothing can fail after epoll knows the monitor.
+	auto [position, added] = _monitors.emplace(monitor.get(), monitor);
+	if (!added) {
 		return;
 	}
 
-	monitor->_lock.lock();
-	struct epoll_event settings;
+	std::unique_lock monitorLock(monitor->_lock);
+	struct epoll_event settings{};
 	settings.data.ptr = monitor.get();
 	settings.events = monitor->_events;
 
 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, monitor->_fd->fd(), &settings) < 0) {
-		monitor->_lock.unlock();
-		_monitorsLock.unlock();
-		throw std::system_error(errno, std::generic_category(), "Failed to add descriptor to epoll context");
+		int error = errno;
+		_monitors.erase(position);
+		throw std::system_error(error, std::generic_category(), "Failed to add descriptor to epoll context");
 	}
 
 	monitor->_server = this;
-
-	monitor->_lock.unlock();
-
-	_monitors.emplace(monitor.get(), monitor);
-
-	_monitorsLock.unlock();
 };
 
 void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
-	_monitorsLock.lock();
-	auto it = _monitors.find(monitor.get());
-	if (it == _monitors.end()) {
-		_monitorsLock.unlock();
-		return;
+	{
+		std::unique_lock registryLock(_monitorsLock);
+		auto position = _monitors.find(monitor.get());
+		if (position == _monitors.end()) {
+			return;
+		}
+
+		std::unique_lock monitorLock(monitor->_lock);
+		// The event loop can still hold a pointer to it from epoll_wait().
+		_monitorsWaitingToDie.push_back(monitor);
+		if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
+			int error = errno;
+			_monitorsWaitingToDie.pop_back();
+			throw std::system_error(error, std::generic_category(), "Failed to remove descriptor from epoll context");
+		}
+
+		_hasMonitorsWaitingToDie.store(true, std::memory_order_release);
+		_monitors.erase(position);
+		monitor->_server = nullptr;
 	}
-	_monitorsWaitingToDie.push_back(it->second);
-	_hasMonitorsWaitingToDie.store(true, std::memory_order_release);
-	_monitors.erase(it);
-
-	monitor->_lock.lock();
-	if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
-		monitor->_lock.unlock();
-		_monitorsLock.unlock();
-		throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
-	}
-
-	monitor->_server = nullptr;
-	monitor->_lock.unlock();
-
-	_monitorsLock.unlock();
 
 	// force an event loop wakeup (so the removal can be finalized as soon as possible)
 	eventfd_write(_wakeupFD, 1);
