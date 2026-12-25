@@ -57,7 +57,8 @@ inline bool isTccServiceClass(const std::string& klass) {
 // Classes for files of the issuer. The path check limits them to files that the
 // issuer can use itself, so an app may issue them too, as on a Mac.
 inline bool anyoneMayIssue(const std::string& klass) {
- return klass=="com.apple.app-sandbox.read" || klass=="com.apple.app-sandbox.read-write";
+ return klass=="com.apple.app-sandbox.read" || klass=="com.apple.app-sandbox.read-write" ||
+        klass=="com.apple.quicklook.readonly";
 }
 inline bool supportedClass(const std::string& klass) {
  return anyoneMayIssue(klass) ||
@@ -71,10 +72,12 @@ inline bool supportedClass(const std::string& klass) {
         isTccServiceClass(klass);
 }
 inline bool validFlags(uint64_t flags,bool targeted) {
- /* 0x10 = _SANDBOX_EXTENSION_NO_REPORT (libsystem_sandbox.dylib+0x416c).
+ /* The values of the constants that libsystem_sandbox exports: 0x2 CANONICAL,
+  * 0x10 NO_REPORT, 0x20 NOFOLLOW (the path walk never follows links) and
+  * 0x40 NO_STORAGE_CLASS. 0x4 PREFIXMATCH stays refused.
   * 0x10000 = PID-only targeted (_sandbox_extension_issue_file_to_process_by_pid);
   * 0x30000 = audit-token targeted (PID + version). 0x20000 alone stays refused. */
- if(flags & ~0x30053ULL) return false;
+ if(flags & ~0x30073ULL) return false;
  uint64_t tbits=flags & 0x30000ULL;
  if(tbits!=0 && tbits!=0x10000ULL && tbits!=0x30000ULL) return false;
  return targeted==(tbits!=0);
@@ -92,7 +95,8 @@ class Service {
  struct Record {
   std::string klass,path;
   Identity issuer,target;
-  bool targeted;
+  bool targeted; // it ends with target
+  bool exclusive; // issued to target, so nobody else may use it
   uint64_t flags,epoch,created;
   ExpiryQueue::iterator expiry;
  };
@@ -196,7 +200,7 @@ public:
   for(auto c:secret){token+=hex[c>>4];token+=hex[c&15];}
   if(records_.count(token))return refuse(refusal,"collision",count,records_.size());
   auto expiry=expiryQueue_.emplace(now+600000,token);
-  auto it=records_.emplace(token,Record{klass,path,issuer,target,targeted,flags,epoch_,now,expiry}).first;
+  auto it=records_.emplace(token,Record{klass,path,issuer,target,targeted,targeted,flags,epoch_,now,expiry}).first;
   ++issuerCounts_[issuer.birth];
   if(targeted)targets_[target.birth].insert(token);
   return copyOut(copy,token,[&]{eraseRecord(it);});
@@ -208,7 +212,7 @@ public:
   auto it=records_.find(token);if(it==records_.end() || it->second.epoch!=epoch_)return -22;
   auto& r=it->second;
   if(seen){seen->klass=r.klass;seen->path=r.path;seen->targeted=r.targeted;}
-  if(r.targeted && !(r.target==owner))return -13;
+  if(r.exclusive && !(r.target==owner))return -13;
   const size_t count=countFor(ownerCounts_,owner);
   if(count>=per_)return refuse(refusal,"quota_owner",count,handles_.size());
   if(handles_.size()>=total_)return refuse(refusal,"quota_total",count,handles_.size());
@@ -218,8 +222,9 @@ public:
   ++ownerCounts_[owner];
   ownedHandles_[owner.birth].insert(handle);
   if(seen)seen->handle=handle;
-  // Stage the reverse index before publication. Only the first successful
-  // consume binds an untargeted token. Repeats get independent references.
+  // Stage the reverse index before publication. An untargeted token ends with
+  // the first process that uses it, but others may use it until then: services
+  // hand such tokens on to their extensions. Each use gets its own reference.
   if(!r.targeted)targets_[owner.birth].insert(token);
   int result=copyOut(copy,handle,[&] {
    if(!r.targeted)unlink(targets_,owner.birth,token);

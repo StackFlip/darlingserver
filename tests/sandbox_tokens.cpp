@@ -69,7 +69,6 @@ static void testCopyoutAndBinding() {
     assert(consume(service,alice,token,failed,0,nullptr,false)==-14);
     assert(service.release(alice,failed)==-22);
     assert(consume(service,bob,token,first)==0 && first==failed+1);
-    assert(consume(service,alice,token,second)==-13);
     assert(consume(service,bob,token,second)==0 && second==first+1);
     assert(consume(service,bob,token,failed,0,&why)==-12);
     check(why,"quota_owner",2,2);
@@ -83,6 +82,27 @@ static void testCopyoutAndBinding() {
     assert(service.release(alice,first)==0);
     assert(consume(service,alice,other,first)==0); // release does not revoke
     assert(issue(service,issuer,token,600000)==0); // no stale failed/retired expiry entries
+}
+
+static void testSharedToken() {
+    // A service that got a token without a target hands it on to its extension,
+    // as for a thumbnail. Each of them may use it.
+    Service service(2,4);
+    std::string token;
+    uint64_t first=0,second=0;
+    assert(issue(service,issuer,token)==0);
+    assert(consume(service,alice,token,first)==0);
+    assert(consume(service,bob,token,second)==0 && second!=first);
+    // Each has its own reference, and the end of one does not touch the other's.
+    assert(service.release(alice,second)==-13);
+    service.retire(alice.birth);
+    assert(service.release(alice,first)==-22 && service.release(bob,second)==0);
+    // The token ends with its first user, so that forgotten ones do not add up.
+    assert(consume(service,bob,token,second)==-22);
+    assert(issue(service,issuer,token)==0 && consume(service,alice,token,first)==0);
+    assert(consume(service,bob,token,second)==0);
+    service.retire(bob.birth);
+    assert(consume(service,alice,token,second)==0);
 }
 
 static void testThrowingCopyout() {
@@ -251,12 +271,24 @@ static void testIssuingClasses() {
                      "com.apple.webkit.extension.iokit","com.apple.tcc.kTCCServiceCamera","com.apple.app-sandbox.executable",""})
         assert(!anyoneMayIssue(klass));
     assert(supportedClass("com.apple.Pasteboard-readonly") && !anyoneMayIssue("com.apple.Pasteboard-readonly"));
+    // QuickLook hands files to its thumbnail service with this class.
+    assert(anyoneMayIssue("com.apple.quicklook.readonly") && supportedClass("com.apple.quicklook.readonly"));
+}
+
+static void testIssuingFlags() {
+    // CANONICAL (0x2) with NOFOLLOW (0x20), as FileProvider sends them for a
+    // thumbnail. The path walk never follows links, so they need nothing more.
+    assert(validFlags(0x22,false) && validFlags(0x20,false) && validFlags(0x32,false) && validFlags(0x10022,true));
+    // PREFIXMATCH (0x4) and unknown bits stay refused.
+    for(uint64_t flags: {0x4ULL,0x8ULL,0x26ULL,0x80ULL,0x4022ULL,0x20022ULL}) assert(!validFlags(flags,false));
 }
 
 int main() {
     testFilePermissions();
     testIssuingClasses();
+    testIssuingFlags();
     testCopyoutAndBinding();
+    testSharedToken();
     testThrowingCopyout();
     testExpiryAndRetirement();
     testRandomFailures();
