@@ -2,11 +2,11 @@
 //
 // Runs guestCoreLimit() of src/darlingserver.cpp, cut out by tests/host/extract-static.sh into the
 // file named by GUEST_CORE_LIMIT_INC: launchd, and every process of the container after it, starts with
-// a core size limit of 0 under the server's hard limit, as processes on macOS start with none (XNU's
-// DFLCSIZ). A program with a large, sparsely used address space that crashes under it is gone at once
-// (with a piped core_pattern the kernel still starts a dump, but the handler is told the limit is 0 and
-// takes nothing), and a process can still raise the limit back up to the hard limit without
-// privileges, as `ulimit -c unlimited` does.
+// a core size limit of 1 under the server's hard limit. The guest sees it as 0, as processes on macOS start
+// with none (XNU's DFLCSIZ). A program with a large, sparsely used address space that crashes under it is
+// gone at once, because with 1 the kernel does not start the handler of a piped core_pattern, and a
+// process can still raise the limit back up to the hard limit without privileges, as `ulimit -c unlimited`
+// does.
 #include <csignal>
 #include <cstdio>
 #include <ctime>
@@ -53,19 +53,23 @@ static double crashSeconds(const struct rlimit& limit) {
 int main() {
 	struct rlimit server = { RLIM_INFINITY, RLIM_INFINITY };
 	struct rlimit guest = guestCoreLimit(server);
-	CHECK(guest.rlim_cur == 0, "no core file by default");
+	CHECK(guest.rlim_cur == 1, "no core file and no crash handler by default");
 	CHECK(guest.rlim_max == RLIM_INFINITY, "the hard limit is the server's (unlimited)");
 
 	struct rlimit capped = { 1 << 20, 1 << 20 };
 	struct rlimit guestCapped = guestCoreLimit(capped);
-	CHECK(guestCapped.rlim_cur == 0 && guestCapped.rlim_max == (rlim_t)(1 << 20), "the hard limit is the server's (capped)");
+	CHECK(guestCapped.rlim_cur == 1 && guestCapped.rlim_max == (rlim_t)(1 << 20), "the hard limit is the server's (capped)");
+
+	struct rlimit none = { 0, 0 };
+	struct rlimit guestNone = guestCoreLimit(none);
+	CHECK(guestNone.rlim_cur == 0 && guestNone.rlim_max == 0, "a hard limit of 0 stays");
 
 	struct rlimit current;
 	getrlimit(RLIMIT_CORE, &current);
 	struct rlimit applied = guestCoreLimit(current);
 	double seconds = crashSeconds(applied);
 	std::printf("crash of a 64 GiB sparse process took %.2f s\n", seconds);
-	CHECK(seconds >= 0 && seconds < 5, "a crash under the guest limit is over at once");
+	CHECK(seconds >= 0 && seconds < 0.5, "a crash under the guest limit is over at once");
 
 	pid_t pid = fork();
 	if (pid == 0) {

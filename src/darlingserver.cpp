@@ -38,6 +38,7 @@
 #include <linux/sched.h>
 #include <sys/syscall.h>
 #include <sys/signal.h>
+#include <sys/socket.h>
 #include <filesystem>
 #include <thread>
 
@@ -279,8 +280,9 @@ static void wipeDir(const char* dirpath)
 void darlingPreInit(const char* prefix)
 {
 	// TODO: Run /usr/libexec/makewhatis
+	// Only /var/run is runtime state. On Darwin /var/tmp is the persistent one of the two folders for
+	// temporary files, and what a program leaves there must still be there after a restart.
 	const char* dirs[] = {
-		"/var/tmp",
 		"/var/run"
 	};
 
@@ -520,6 +522,36 @@ static void temp_drop_privileges(uid_t uid, gid_t gid) {
 	}
 };
 
+// one byte over the socket pair between the server and launchd's process says "ready"
+static bool sendReadyByte(int fd) {
+	ssize_t ret;
+	do {
+		ret = write(fd, ".", 1);
+	} while (ret < 0 && errno == EINTR);
+	return ret == 1;
+};
+
+// false when the other side exited (or closed its end) without saying it is ready
+static bool readReadyByte(int fd) {
+	char byte;
+	ssize_t ret;
+	do {
+		ret = read(fd, &byte, 1);
+	} while (ret < 0 && errno == EINTR);
+	return ret == 1;
+};
+
+// The core size limit launchd starts with, which every process of the container inherits. On macOS that is 0
+// (XNU's DFLCSIZ) under a hard limit without a cap. Linux starts a crash handler that core_pattern names even
+// with a limit of 0; only with 1 it starts none (do_coredump() in fs/coredump.c). The dead process must wait for
+// that handler, which takes about a second with Ubuntu's, and a crash of a guest program is no business of the
+// host's. getrlimit() shows a guest the 1 as 0. A program can raise its limit to the server's hard limit.
+static struct rlimit guestCoreLimit(const struct rlimit& serverLimit) {
+	struct rlimit limit = serverLimit;
+	limit.rlim_cur = serverLimit.rlim_max == 0 ? 0 : 1;
+	return limit;
+};
+
 static void perma_drop_privileges(uid_t uid, gid_t gid) {
 	if (setresgid(gid, gid, gid) < 0) {
 		fprintf(stderr, "Failed to drop group privileges\n");
@@ -693,6 +725,7 @@ int main(int argc, char** argv) {
 
 	if (getrlimit(RLIMIT_CORE, &core_limit) != 0) {
 		fprintf(stderr, "Failed to read default core rlimit: %s\n", strerror(errno));
+		core_limit.rlim_cur = core_limit.rlim_max = 0;
 	} else {
 		// increase the core limit to the maximum
 		core_limit.rlim_cur = core_limit.rlim_max;
@@ -811,8 +844,10 @@ int main(int argc, char** argv) {
 
 	setsid();
 
-	if (pipe(childWaitFDs) != 0) {
-		std::cerr << "Failed to create child waiting pipe: " << strerror(errno) << std::endl;
+	// launchd's process reports through [0] that its setup is done; the server gives it the green light through [1].
+	// Either side sees end-of-file instead if the other one exits first.
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, childWaitFDs) != 0) {
+		std::cerr << "Failed to create the socket pair for launchd's process: " << strerror(errno) << std::endl;
 		exit(1);
 	}
 
@@ -825,8 +860,6 @@ int main(int argc, char** argv) {
 		exit(1);
 	} else if (launchdGlobalPID == 0) {
 		// this is the child
-		char buf[1];
-
 		close(childWaitFDs[1]);
 
 		// Detach launchd into its own session + process group, so that any
@@ -852,14 +885,27 @@ int main(int argc, char** argv) {
 		perma_drop_privileges(originalUID, originalGID);
 		prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
 
+		struct rlimit launchd_core_limit = guestCoreLimit(core_limit);
+		if (setrlimit(RLIMIT_CORE, &launchd_core_limit) != 0) {
+			fprintf(stderr, "Warning: failed to set the core limit for launchd: %s\n", strerror(errno));
+		}
+
 		// decrease the FD limit back to the default
 		if (setrlimit(RLIMIT_NOFILE, &default_limit) != 0) {
 			fprintf(stderr, "Warning: failed to decrease FD limit back down for launchd: %s\n", strerror(errno));
 			//exit(1);
 		}
 
-		// wait for the parent to give us the green light
-		read(childWaitFDs[0], buf, 1);
+		// tell the parent that our namespace is set up
+		if (!sendReadyByte(childWaitFDs[0])) {
+			exit(1);
+		}
+
+		// wait for the parent to give us the green light; without it, the server is not there
+		if (!readReadyByte(childWaitFDs[0])) {
+			fprintf(stderr, "darlingserver did not start; not starting launchd\n");
+			exit(1);
+		}
 		close(childWaitFDs[0]);
 
 		spawnLaunchd(prefix);
@@ -868,6 +914,12 @@ int main(int argc, char** argv) {
 
 	// this is the parent
 	close(childWaitFDs[0]);
+
+	// without launchd there is nothing to serve: every launcher call would wait for it in vain
+	if (!readReadyByte(childWaitFDs[1])) {
+		fprintf(stderr, "launchd's process failed to set up its namespace\n");
+		exit(1);
+	}
 
 	// Capture the actual waiting root child and old mm before dropping privilege.
 	DarlingServer::Process::seedStartupRoot(launchdGlobalPID, DarlingServer::Config::defaultMldrPath.data());
@@ -901,7 +953,7 @@ int main(int argc, char** argv) {
 	detachStdio();
 
 	// tell the child to go ahead; the socket has been created
-	write(childWaitFDs[1], ".", 1);
+	sendReadyByte(childWaitFDs[1]);
 	close(childWaitFDs[1]);
 
 	// start the main loop
