@@ -2486,9 +2486,9 @@ DarlingServer::Thread::RunState DarlingServer::Thread::getRunState() const {
 	}
 };
 
-void DarlingServer::Thread::waitWhileUserSuspended(uintptr_t threadStateAddress, uintptr_t floatStateAddress) {
+bool DarlingServer::Thread::waitWhileUserSuspended(uintptr_t threadStateAddress, uintptr_t floatStateAddress) {
 	loadStateFromUser(threadStateAddress, floatStateAddress);
-	dtape_thread_wait_while_user_suspended(_dtapeThread);
+	const bool resumed = dtape_thread_wait_while_user_suspended(_dtapeThread);
 	try {
 		saveStateToUser(threadStateAddress, floatStateAddress);
 	} catch (std::system_error e) {
@@ -2496,6 +2496,7 @@ void DarlingServer::Thread::waitWhileUserSuspended(uintptr_t threadStateAddress,
 		// it's nothing to worry about. just log it and move on.
 		threadLog.warning() << *this << ": failed to save state back to user in waitWhileUserSuspended: " << e.code() << " (" << e.what() << ")" << threadLog.endLog;
 	}
+	return resumed;
 };
 
 void DarlingServer::Thread::sendSignal(int signal) const {

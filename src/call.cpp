@@ -4604,7 +4604,10 @@ void DarlingServer::Call::ThreadSuspended::processCall() {
 	int code = 0;
 
 	if (auto thread = _thread.lock()) {
-		thread->waitWhileUserSuspended(_body.thread_state, _body.float_state);
+		if (!thread->waitWhileUserSuspended(_body.thread_state, _body.float_state)) {
+			// a server-to-client call, for example: the thread performs it and then stays suspended
+			code = -DSERVER_RPC_RESTART;
+		}
 	} else {
 		code = -ESRCH;
 	}

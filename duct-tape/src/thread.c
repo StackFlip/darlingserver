@@ -111,6 +111,12 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 
 	thread->xnu_thread.turnstile = turnstile_alloc();
 
+	// As in XNU's thread_create_internal2(), a new thread of a suspended task is held from the start. Its Linux thread
+	// blocks the signal that this sends until it has checked in, and stops before it runs any code of the program.
+	if (task->xnu_task.suspend_count > 0) {
+		thread_hold(&thread->xnu_thread);
+	}
+
 	task_unlock(&task->xnu_task);
 
 	thread->xnu_thread.thread_id = nsid;
@@ -501,7 +507,13 @@ kern_return_t handle_ux_exception(thread_t xthread, int exception, mach_exceptio
 	return KERN_SUCCESS;
 };
 
-void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
+static bool thread_is_held(dtape_thread_t* thread) {
+	return __atomic_load_n(&thread->xnu_thread.suspend_count, __ATOMIC_ACQUIRE) > 0
+	    && thread->xnu_thread.active
+	    && !(__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_TERMINATE);
+};
+
+bool dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 	if (&thread->xnu_thread != current_thread()) {
 		panic("Cannot wait with non-current thread");
 	}
@@ -526,9 +538,7 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 	//         2. we can register the signalfd only when we receive a signal, since we only need to check for pending signals during sigprocess,
 	//            but this means signal processing incurs an additional delay.
 
-	while (__atomic_load_n(&thread->xnu_thread.suspend_count, __ATOMIC_ACQUIRE) > 0
-	    && thread->xnu_thread.active
-	    && !(__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_TERMINATE)) {
+	while (thread_is_held(thread)) {
 		dtape_log_debug("sigexc: going to sleep");
 
 		dtape_mutex_lock(&thread->suspension_mutex);
@@ -537,9 +547,7 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
 		libsimple_lock_lock(&thread->wait_publication_lock);
-		if (__atomic_load_n(&thread->xnu_thread.suspend_count, __ATOMIC_ACQUIRE) <= 0
-		    || !thread->xnu_thread.active
-		    || (__atomic_load_n(&thread->xnu_thread.state, __ATOMIC_ACQUIRE) & TH_TERMINATE)) {
+		if (!thread_is_held(thread)) {
 			libsimple_lock_unlock(&thread->wait_publication_lock);
 			dtape_mutex_lock(&thread->suspension_mutex);
 			thread->waiting_suspended = false;
@@ -560,9 +568,11 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
 		if (thread->xnu_thread.wait_result == THREAD_INTERRUPTED) {
-			break;
+			// The call has to end so that the thread can handle a signal, but the thread may still be suspended.
+			return !thread_is_held(thread);
 		}
 	}
+	return true;
 };
 
 void dtape_thread_retain(dtape_thread_t* thread) {
@@ -2102,17 +2112,10 @@ void thread_release(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	dtape_log_debug("sigexc: thread_release(%p)\n", xthread);
 	/* XNU wakes a released thread from its suspension park only
-	 * (osfmk/kern/thread_act.c:396-414); a suspended thread is never
-	 * simultaneously in a semaphore wait there. A duct-taped microthread
-	 * reuses one park for both, so if the thread is still inside a
-	 * registered wait, that wait was aborted by the suspension and must
-	 * end interrupted; otherwise the stale THREAD_WAITING (-1) published
-	 * at registration would reach a wait-result conversion. */
-	thread_lock(&thread->xnu_thread);
-	if (__atomic_load_n(&xthread->state, __ATOMIC_ACQUIRE) & TH_WAIT) {
-		dtape_thread_interrupt_wait_locked(&thread->xnu_thread);
-	}
-	thread_unlock(&thread->xnu_thread);
+	 * (osfmk/kern/thread_act.c:396-414). A thread that is released before
+	 * it has handled the signal of thread_hold() can still be in another
+	 * wait. That wait goes on: thread_block_parameter() parks again until
+	 * a real wake. */
 	libsimple_lock_lock(&thread->wait_publication_lock);
 	if (xthread->suspend_count > 0) {
 		xthread->suspend_count--;
