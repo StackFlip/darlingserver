@@ -2675,16 +2675,6 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	#undef CALL_CASE
-	// XSim's header-only interrupt_enter cannot request a transparent restart.
-	// Accept the upstream body only when explicitly supplied with this call.
-	if (header->number == dserver_callnum_interrupt_enter) {
-		struct ExtendedInterruptEnter {
-			dserver_rpc_callhdr_t header;
-			uint8_t transparent;
-		};
-		result->_transparentInterrupt = requestMessage.data().size() == sizeof(ExtendedInterruptEnter) &&
-		    requestMessage.data()[offsetof(ExtendedInterruptEnter, transparent)] == 1;
-	}
 	if (header->number == dserver_callnum_mach_msg_overwrite &&
 	    requestMessage.data().size() >= sizeof(dserver_rpc_call_mach_msg_overwrite_t) + sizeof(XsimMachInlineReqMeta)) {
 		XsimMachInlineReqMeta meta{};
@@ -4316,7 +4306,7 @@ void DarlingServer::Call::TaskIs64Bit::processCall() {
 };
 
 void DarlingServer::Call::InterruptEnter::processCall() {
-	Thread::_handleInterruptEnterForCurrentThread(_transparentInterrupt);
+	Thread::_handleInterruptEnterForCurrentThread(_body.transparent);
 
 	_sendReply(0);
 };

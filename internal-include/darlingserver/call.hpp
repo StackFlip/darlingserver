@@ -75,7 +75,6 @@ namespace DarlingServer {
         std::weak_ptr<Process> _authenticatedProcess;
         bool _descriptorShapeValid = false;
         bool _requestShapeValid = false;
-		bool _transparentInterrupt = false;
 		Address _replyAddress;
 		dserver_rpc_callhdr_t _header;
         const std::chrono::steady_clock::time_point _diagnosticCreated = std::chrono::steady_clock::now();

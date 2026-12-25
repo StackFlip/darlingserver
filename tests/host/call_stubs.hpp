@@ -281,7 +281,6 @@ namespace DarlingServer {
 		// the reply sent to a call refused before it entered a thread slot
 		inline static bool armingRefused = false;
 		inline static int basicReply = 0;
-		bool _transparentInterrupt = false;
 		std::shared_ptr<Process> _filesystemCaller;
 		bool _filesystemShape = false;
 		std::shared_ptr<Process> _authenticatedProcess;
