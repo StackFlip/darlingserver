@@ -479,7 +479,7 @@ bool DarlingServer::Call::processSandbox(Sandbox& call,bool tryOnly) {
   auto child=found?*found:nullptr;
   if(!child){send(-3,0);return true;}
   if(child==process || child->parentProcess()!=process){send(-45,0);return true;}
-  std::unique_lock parentLock(process->_rwlock);std::shared_lock childLock(child->_rwlock);
+  std::unique_lock parentLock(process->_rwlock);std::unique_lock childLock(child->_rwlock);
   auto it=process->_sandboxForks.find(_body.token);
   if(it==process->_sandboxForks.end())code=-45;
   else if(process->_dead || !process->_sandboxNone || process->_pendingReplacement || child->_dead || child->_pendingReplacement ||
@@ -487,7 +487,12 @@ bool DarlingServer::Call::processSandbox(Sandbox& call,bool tryOnly) {
   else {
    uint64_t start;pid_t parent;
    if(!identity(child->id(),start,parent) || parent!=process->id())code=-45;
-   else {it->second.bound=true;it->second.child=child;it->second.childGeneration=child->_sandboxGeneration;code=0;}
+   else {
+    it->second.bound=true;it->second.child=child;it->second.childGeneration=child->_sandboxGeneration;code=0;
+    // The child has the parent's state from here on, not only after its own request (operation 3): the parent
+    // returns from fork() first and may signal the child at once, or be gone before the child asks.
+    child->_sandboxNone=true;child->_publishSandbox();
+   }
   }
  } else if(_body.operation==3) {
   auto parent=process->parentProcess();
