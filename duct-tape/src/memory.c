@@ -2098,7 +2098,7 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
 	return KERN_INVALID_ARGUMENT;
 };
 
-static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance, vm_prot_t* effective_max_out, uint64_t* mapped_size_out) {
+static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance, vm_prot_t* effective_max_out, uint64_t* mapped_base_out, uint64_t* mapped_size_out) {
 	/* A successful reply must describe an actual mapping. Only a named entry
 	 * with a Darling backing descriptor has one here; anonymous mappings
 	 * through the server and other memory objects stay unsupported. */
@@ -2200,6 +2200,9 @@ static kern_return_t mach_vm_map_external_xsim_unlocked(vm_map_t target_map, mac
 	if (effective_max_out) {
 		*effective_max_out = max_protection;
 	}
+	if (mapped_base_out) {
+		*mapped_base_out = result;
+	}
 	if (mapped_size_out) {
 		*mapped_size_out = map_size;
 	}
@@ -2222,10 +2225,9 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
   if (!tracking) {dtape_named_vm_unlock(target_map); return KERN_RESOURCE_SHORTAGE;}
  }
  vm_prot_t effective_max = max_protection;
- uint64_t map_rounded = 0;
- kern_return_t result = mach_vm_map_external_xsim_unlocked(target_map, address, initial_size, mask, flags, port, offset, copy, cur_protection, max_protection, inheritance, &effective_max, &map_rounded);
+ uint64_t map_base = 0, map_rounded = 0;
+ kern_return_t result = mach_vm_map_external_xsim_unlocked(target_map, address, initial_size, mask, flags, port, offset, copy, cur_protection, max_protection, inheritance, &effective_max, &map_base, &map_rounded);
 	if (result == KERN_SUCCESS) {
-		uint64_t map_base = *address & ~4095ULL;
 		if (dtape_hooks->task_named_add && target_map->dtape_task) {
 			dtape_hooks->task_named_add(target_map->dtape_task->context, map_base, map_rounded, effective_max);
 		} else {

@@ -31,13 +31,13 @@ static inline bool xsim_entry_mask_supported(uint64_t mask, uint64_t task_page_s
 	return mask < task_page_size && (mask & (mask + 1)) == 0;
 }
 
-// What to map of an entry: whole server pages from `offset`, with the requested bytes starting at `within`
+// What to map of an entry: `size` bytes in server pages from `offset`, with the requested bytes starting at `within`
 struct xsim_entry_mapping {
 	uint64_t offset, within, size;
 };
 
-// Maps to the end of the task's page, or of the server's when the entry has no more. False for a range that is empty or not
-// in the entry; `mapping` is then unchanged.
+// Maps whole pages of the task, which finds a mapping by the start of its page. Only the end can be a smaller server page,
+// when the entry has no more. False for a range that is empty or not in the entry; `mapping` is then unchanged.
 static inline bool xsim_entry_mapping(uint64_t offset, uint64_t size, uint64_t entry_size, uint64_t task_page_size,
 	uint64_t server_page_size, struct xsim_entry_mapping* mapping) {
 	uint64_t last;
@@ -47,9 +47,9 @@ static inline bool xsim_entry_mapping(uint64_t offset, uint64_t size, uint64_t e
 	uint64_t end = server.start + server.size;
 	if (xsim_entry_extent(offset, size, task_page_size, &task) && task.start + task.size <= entry_size)
 		end = task.start + task.size;
-	mapping->offset = server.start;
-	mapping->within = offset - server.start;
-	mapping->size = end - server.start;
+	mapping->offset = offset & ~(task_page_size - 1);
+	mapping->within = offset - mapping->offset;
+	mapping->size = end - mapping->offset;
 	return true;
 }
 

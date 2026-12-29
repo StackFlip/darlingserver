@@ -52,7 +52,10 @@ int main(void) {
 	// an entry made by an x86_64 program can end inside that page: only what it has is mapped
 	CHECK(xsim_entry_mapping(0, 88560, 0x16000, 16384, 4096, &mapping) && mapping.size == 0x16000);
 	// data that does not start on a page
-	CHECK(xsim_entry_mapping(0x5010, 16, 0x8000, 16384, 4096, &mapping) && mapping.offset == 0x5000 && mapping.within == 0x10 && mapping.size == 0x3000);
+	CHECK(xsim_entry_mapping(0x5010, 16, 0x8000, 16384, 4096, &mapping) && mapping.offset == 0x4000 && mapping.within == 0x1010 && mapping.size == 0x4000);
+	CHECK(xsim_entry_mapping(0x5010, 16, 0x8000, 4096, 4096, &mapping) && mapping.offset == 0x5000 && mapping.within == 0x10 && mapping.size == 0x1000);
+	// both: the page of the program starts before the data and the entry ends inside it
+	CHECK(xsim_entry_mapping(0x5010, 16, 0x6000, 16384, 4096, &mapping) && mapping.offset == 0x4000 && mapping.within == 0x1010 && mapping.size == 0x2000);
 	// refused: nothing, more than the entry has, and an overflow
 	mapping = (struct xsim_entry_mapping){7, 7, 7};
 	CHECK(!xsim_entry_mapping(0, 0, 0x18000, 16384, 4096, &mapping));
