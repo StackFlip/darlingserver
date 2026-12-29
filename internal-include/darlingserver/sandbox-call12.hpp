@@ -71,14 +71,18 @@ inline uint32_t u32(const unsigned char* p) { uint32_t v; memcpy(&v,p,4); return
 
 constexpr long BTRFS_MAGIC = 0x9123683e;
 constexpr long EXT4_MAGIC = 0xef53;
+constexpr long XFS_MAGIC = 0x58465342;
 
 inline bool isSupportedFilesystem(long f_type) {
-    return f_type == BTRFS_MAGIC || f_type == EXT4_MAGIC;
+    return f_type == BTRFS_MAGIC || f_type == EXT4_MAGIC || f_type == XFS_MAGIC;
 }
 
-// Linux btrfs and ext4 exportfs encode the dentry's parent under their dentry
+// Linux btrfs, ext4 and XFS exportfs encode the dentry's parent under their dentry
 // lock. On btrfs only the ordinary filesystem tree (root object ID 5) is
 // qualified; on ext4 FILEID_INO32_GEN_PARENT encodes entry + parent ino/gen.
+// XFS uses the ext4 layout while its inode numbers fit 32 bits, and otherwise
+// 64-bit numbers (type flag 0x80): packed inode, generation, parent inode,
+// parent generation.
 // A candidate pathname is just a hint. This full parent identity is required.
 inline bool matchesParent(
     long f_type,
@@ -96,7 +100,14 @@ inline bool matchesParent(
             u32(file.data+28)==u32(parent.data+16) &&
             memcmp(file.data,entry.data,20)==0;
     }
-    if (f_type == EXT4_MAGIC) {
+    if (f_type == XFS_MAGIC && parent.type==0x81) {
+        return (file.type==0x10082 || file.type==0x82) && file.bytes==24 &&
+            parent.bytes==12 &&
+            entry.type==0x81 && entry.bytes==12 &&
+            memcmp(file.data,entry.data,12)==0 &&
+            memcmp(file.data+12,parent.data,12)==0;
+    }
+    if (f_type == EXT4_MAGIC || f_type == XFS_MAGIC) {
         return (file.type==0x10002 || file.type==0x2) && file.bytes==16 &&
             parent.type==1 && parent.bytes==8 &&
             entry.type==1 && entry.bytes==8 &&

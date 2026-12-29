@@ -79,6 +79,8 @@
 #   executable_boothash  checks the value of the apple string executable_boothash (xsim/executable_boothash.hpp) with the
 #              real <source-root>/xsim/codesign.c.
 #   attribute_watches  header-only: includes xsim/attribute_watches.hpp; real files, inotify, eventfd and epoll.
+#   sandbox_call12  header-only: includes darlingserver/sandbox-call12.hpp; handles of btrfs, ext4 and XFS and real files
+#              below TMPDIR (use a folder on the file system to check).
 #   sandbox_tokens  header-only: includes xsim/sandbox_tokens.hpp and sandbox_token_path.hpp.
 #   memory_entry_extent  header-only: includes duct-tape/src/memory-entry-extent.h; checks the pages an entry covers for
 #              4 KiB and 16 KiB programs, and the ranges that are refused.
@@ -141,6 +143,9 @@ case $test in
 		;;
 	message_*)
 		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/message.cpp" "$here/host/log_stub.cpp"
+		;;
+	sandbox_call12)
+		$cxx $flags -I"$root/xsim" -Wall -Wextra -Werror -o "$work/t" "$here/host/sandbox_call12_test.cpp"
 		;;
 	filesystem_identity)
 		$cxx -I"$root/internal-include" $flags -Wall -Wextra -Werror -o "$work/t" "$here/host/filesystem_identity_test.cpp"

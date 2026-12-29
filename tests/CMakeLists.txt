@@ -33,6 +33,9 @@ target_include_directories(dserver_linux_credentials_test PRIVATE ${root}/intern
 dserver_host_test(filesystem_identity TEMP_DIR SOURCES ${host}/filesystem_identity_test.cpp)
 target_include_directories(dserver_filesystem_identity_test PRIVATE ${root}/internal-include)
 
+dserver_host_test(sandbox_call12 TEMP_DIR SOURCES ${host}/sandbox_call12_test.cpp)
+target_include_directories(dserver_sandbox_call12_test PRIVATE ${root}/internal-include ${root}/xsim)
+
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
 dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)
