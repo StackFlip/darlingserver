@@ -120,6 +120,7 @@ typedef struct vm_map_copy *vm_map_copy_t;
 #define cpy_kdata c_u.kdata
 #define KERN_NOT_SUPPORTED 46
 static void dtape_named_vm_lock(vm_map_t map) { CHECK(map == kernel_map, "unexpected user map"); }
+__unused static void dtape_map_unregister_shared_memory(vm_map_t map, uint64_t start, uint64_t size) { CHECK(!map, "unexpected user map"); }
 static void dtape_named_vm_unlock(vm_map_t map) { CHECK(map == kernel_map, "unexpected user map"); }
 struct dtape_hooks {
     int (*task_free_pages)(void *, uintptr_t, size_t);

@@ -52,6 +52,7 @@ void* aligned_alloc(size_t alignment, size_t size);
 
 void* mmap(void* addr, size_t length, int prot, int flags, int fd, long int offset);
 int munmap(void* addr, size_t length);
+int mprotect(void* addr, size_t length, int prot);
 long sysconf(int name);
 
 int memfd_create(const char *name, unsigned int flags);
@@ -3436,6 +3437,55 @@ static void dtape_vm_copy_release(int slot) {
 	}
 }
 
+#include "large-copy.h"
+
+struct dtape_large_copy_source {
+	vm_map_t map;
+	uint64_t address;
+};
+
+static bool dtape_large_copy_read(void* context, uint64_t offset, void* to, size_t length) {
+	const struct dtape_large_copy_source* source = context;
+	return copyinmap(source->map, source->address + offset, to, length) == KERN_SUCCESS;
+};
+
+// Puts shared memory with the same content in place of the destination, instead of a copy (see large-copy.h).
+// False when the memory should be copied; the destination has not changed then.
+static bool dtape_vm_copy_shared(vm_map_t map, mach_vm_address_t source_address, mach_vm_size_t size, mach_vm_address_t dest_address) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+	dtape_memory_region_info_t region;
+
+	if (size < DTAPE_LARGE_COPY_MIN || size > DTAPE_LARGE_COPY_MAX || map != current_map() || map == kernel_map ||
+	    ((size | dest_address) & (page_size - 1)) != 0) {
+		return false;
+	}
+
+	// only plain memory of the program: a write to a file or to shared memory has to go there
+	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, dest_address, &region) || region.shared ||
+	    region.inode != 0 || region.protection != (dtape_memory_protection_read | dtape_memory_protection_write) ||
+	    dest_address < region.start_address || size > region.page_count * page_size ||
+	    dest_address - region.start_address > region.page_count * page_size - size) {
+		return false;
+	}
+
+	void* piece = NULL;
+	int slot = dtape_vm_copy_acquire(&piece);
+	if (slot < 0) {
+		return false;
+	}
+	struct dtape_large_copy_source source = { map, source_address };
+	dtape_large_copy_t* large = dtape_large_copy_find(size, piece, dtape_large_copy_read, &source);
+	dtape_vm_copy_release(slot);
+	if (large == NULL) {
+		return false;
+	}
+
+	uintptr_t mapped = dtape_hooks->task_map_file(map->dtape_task->context, large->fd, size / page_size, PROT_READ | PROT_WRITE,
+		dest_address, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite | dtape_memory_flag_private);
+	dtape_large_copy_release(large);
+	return mapped == dest_address;
+};
+
 kern_return_t
 mach_vm_copy(
 	vm_map_t                map,
@@ -3456,6 +3506,9 @@ mach_vm_copy(
 
 	if (size <= DTAPE_VM_COPY_FAST_MAX) {
 		if (dest_address == source_address) {
+			return KERN_SUCCESS;
+		}
+		if (dtape_vm_copy_shared(map, source_address, size, dest_address)) {
 			return KERN_SUCCESS;
 		}
 		void* bounce = NULL;
