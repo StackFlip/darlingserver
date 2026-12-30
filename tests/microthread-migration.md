@@ -16,6 +16,11 @@ released after completion, including when suspension replaces the stack or
 occurs while handling an interrupt. A supplied lock is released once, including
 when its release immediately wakes another host that suspends with a new lock.
 
+A signal can interrupt a call that then waits again with a continuation. The
+stack on which the signal is handled must stay with the thread until the call
+has returned to it. Before, that stack was given away with the wait and written
+over, and the end of the call jumped to a wrong address and ended the server.
+
 Optimization is intentional: caching the original host's TLS base caused the
 ARM64 failure. The unmodified implementation fails the identity assertion.
 The test runs without sanitizers because it deliberately switches real stacks;

@@ -1052,6 +1052,13 @@ void DarlingServer::Thread::suspend(std::function<void()> continuationCallback, 
 		throw std::runtime_error("Attempt to suspend thread while interrupts disabled");
 	}
 
+	// A wait with a continuation gives up `_stack`. While a signal interrupts a call, that is the stack on which the signal
+	// is handled, and the call ends by jumping back to it. So keep the stacks: our caller runs the continuation itself
+	// when we return (see thread_block_parameter()).
+	if (_interruptedForSignal) {
+		continuationCallback = nullptr;
+	}
+
 	_rwlock.lock();
 	_suspended = true;
 	_rwlock.unlock();

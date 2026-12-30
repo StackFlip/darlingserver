@@ -181,11 +181,70 @@ static void runStaleContinuation() {
 	std::puts("PASS stale continuation is dropped");
 }
 
+// thread_block_parameter() of the duct tape: wait, and go on with the continuation on this stack if the wait returns.
+static void blockWithContinuation(std::function<void()> continuation) {
+	auto* self = Thread::currentThread().get(); // this frame is never unwound, so it must not own the thread
+	self->suspend(continuation);
+	continuation();
+}
+
+// A signal interrupts a call, and the call waits again with a continuation before it ends, e.g. a send that is done
+// and then receives. The signal is handled on a stack of its own, and the call ends by jumping back to that stack. So
+// it must not be given away with the wait: the next microthread would write over it.
+static void runWaitWhileInterrupted(bool interruptedInContinuation) {
+	bool returnedToHandler = false, continuationRan = false;
+	auto finish = [&] {
+		continuationRan = true;
+		Thread::syscallReturn(17);
+	};
+	auto thread = std::make_shared<Thread>();
+	auto call = std::make_shared<Call>();
+	if (interruptedInContinuation) {
+		call->body = [&] { blockWithContinuation([&] { blockWithContinuation(finish); }); };
+	} else {
+		call->body = [&] {
+			auto* self = Thread::currentThread().get();
+			self->suspend();
+			blockWithContinuation(finish);
+		};
+	}
+	thread->_pendingCall = call;
+	thread->doWork();
+	check(thread->_suspended, "the call waits");
+
+	thread->_pendingCall = std::make_shared<Call>();
+	thread->_pendingCall->kind = Call::Number::InterruptEnter;
+	thread->_pendingCall->body = [&] {
+		Thread::_handleInterruptEnterForCurrentThread(false);
+		returnedToHandler = true;
+	};
+	thread->doWork();
+	check(thread->_suspended && !returnedToHandler && !continuationRan, "the interrupted call waits again");
+	check(thread->_stack.isValid(), "the stack that handles the signal is kept while the call waits");
+
+	// what another microthread would do with a stack that was given away
+	auto other = std::make_shared<Thread>();
+	other->_pendingCall = std::make_shared<Call>();
+	other->_pendingCall->body = [] {
+		volatile char filler[4096];
+		for (auto& byte : filler) byte = 0x5a;
+	};
+	other->doWork();
+
+	thread->doWork();
+	check(continuationRan && call->reply == 17, "the interrupted call ends with its result");
+	check(returnedToHandler, "the signal's handling goes on after the call");
+	check(!thread->_suspended && !thread->_interruptedForSignal && !thread->_stack.isValid(), "nothing is left behind");
+	std::printf("PASS wait while interrupted %d\n", interruptedInContinuation);
+}
+
 int main() {
 	for (auto mode : {Mode::Call, Mode::Continuation, Mode::Syscall, Mode::Replacement,
 		Mode::Unlock, Mode::Interrupt, Mode::InterruptedContinuation})
 		run(mode);
 	runLockHandoff();
 	runStaleContinuation();
+	runWaitWhileInterrupted(false);
+	runWaitWhileInterrupted(true);
 	return 0;
 }
