@@ -1127,6 +1127,13 @@ void DarlingServer::Thread::resume() {
 	}
 };
 
+// The last reference to a duct-taped thread can only be dropped by a microthread, so a kernel microthread does it.
+static void releaseDuctTapeThreadLater(dtape_thread_t* thread) {
+	DarlingServer::Thread::kernelAsync([thread]() {
+		dtape_thread_release(thread);
+	});
+};
+
 void DarlingServer::Thread::terminate() {
 	if (_process) {
 		if (_process.get() != Process::kernelProcess().get()) {
@@ -1161,12 +1168,17 @@ void DarlingServer::Thread::terminate() {
 			// resume the microthread so it can unwind to the "top" and
 			// observe `_terminating` instead of staying parked (or being
 			// resumed later without a published wait result).
-			bool parkedInWait = _suspended && _dtapeThread;
+			// The abort already lets it run and end on another worker, so hold on to the duct-taped thread meanwhile.
+			dtape_thread_t* parked = _suspended ? _dtapeThread : nullptr;
+			if (parked) {
+				dtape_thread_retain(parked);
+			}
 			_rwlock.unlock();
 
-			if (parkedInWait) {
-				dtape_thread_abort_wait(_dtapeThread);
+			if (parked) {
+				dtape_thread_abort_wait(parked);
 				resume();
+				releaseDuctTapeThreadLater(parked);
 			}
 		}
 	}
@@ -2539,6 +2551,7 @@ dtape_spawn_port_actions_t* DarlingServer::Thread::_takeSpawnPortsLocked() {
 void DarlingServer::Thread::notifyDead() {
 	bool canRelease = false;
 	dtape_spawn_port_actions_t* spawnPorts = nullptr;
+	dtape_thread_t* dtapeThread = nullptr;
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -2556,6 +2569,13 @@ void DarlingServer::Thread::notifyDead() {
 			_terminating = true;
 			canRelease = true;
 		}
+
+		dtapeThread = _dtapeThread;
+		if (!canRelease) {
+			// The worker that runs the active call may now see `_dead`, finish the call and have the duct-taped thread
+			// freed while we still use it below. At the latest it does so when dtape_thread_dying() ends its wait.
+			dtape_thread_retain(dtapeThread);
+		}
 	}
 
 	dropRpcRingLane();
@@ -2570,12 +2590,13 @@ void DarlingServer::Thread::notifyDead() {
 		});
 	}
 
-	dtape_thread_dying(_dtapeThread);
+	dtape_thread_dying(dtapeThread);
 
 	if (canRelease) {
 		_scheduleRelease();
 	} else {
 		resume();
+		releaseDuctTapeThreadLater(dtapeThread);
 	}
 
 	threadRegistry().unregisterEntry(shared_from_this());

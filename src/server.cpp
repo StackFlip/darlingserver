@@ -209,10 +209,8 @@ struct DTapeHooks {
 			return nullptr;
 		}
 		auto thread = *maybeThread;
-		if (retain) {
-			dtape_thread_retain(thread->_dtapeThread);
-		}
-		return thread->_dtapeThread;
+		// a thread that has died may be freed at any moment
+		return retain ? thread->retainDuctTapeThread() : thread->_dtapeThread;
 	};
 
 	static dtape_thread_t* dtape_hook_thread_lookup_eternal(dtape_eternal_id_t eid, bool retain) {
@@ -222,10 +220,8 @@ struct DTapeHooks {
 			return nullptr;
 		}
 		auto thread = *maybeThread;
-		if (retain) {
-			dtape_thread_retain(thread->_dtapeThread);
-		}
-		return thread->_dtapeThread;
+		// a thread that has died may be freed at any moment
+		return retain ? thread->retainDuctTapeThread() : thread->_dtapeThread;
 	};
 
 	static dtape_thread_state_t dtape_hook_thread_get_state(void* thread_context) {
