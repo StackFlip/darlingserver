@@ -137,9 +137,8 @@ typedef struct dtape_hooks {
 	bool (*task_has_registered_backing)(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, bool writable);
 	void (*task_cache_registered_backing)(void* task_context, uint32_t dev_major, uint32_t dev_minor, uint64_t inode, int fd, bool writable);
 	bool (*task_named_overlap)(void* task_context, uint64_t address, uint64_t size);
-	bool (*task_named_has_partial_overlap)(void* task_context, uint64_t start, uint64_t end);
 	void (*task_named_add)(void* task_context, uint64_t address, uint64_t size, int maximum);
-	void (*task_named_remove_covered)(void* task_context, uint64_t start, uint64_t end);
+	void (*task_named_remove_range)(void* task_context, uint64_t start, uint64_t end);
 	int (*task_named_check_protect)(void* task_context, uint64_t start, uint64_t size, bool set_maximum, int new_protection);
 	void (*sq_futex_wake)(void* address, int count);
 	void (*sq_region_release)(void* s_map, size_t s_size, void* q_map, size_t q_size);

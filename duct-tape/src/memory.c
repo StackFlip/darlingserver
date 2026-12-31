@@ -1422,22 +1422,16 @@ static kern_return_t vm_map_remove_xsim_unlocked(vm_map_t map, vm_map_offset_t s
 };
 kern_return_t vm_map_remove(vm_map_t map, vm_map_offset_t start, vm_map_offset_t end, boolean_t flags) {
  dtape_named_vm_lock(map);
- if (map && map != kernel_map) {
-  if (dtape_hooks->task_named_has_partial_overlap && map->dtape_task) {
-   if (dtape_hooks->task_named_has_partial_overlap(map->dtape_task->context, start, end)) {
+ if (map && map != kernel_map && !(dtape_hooks->task_named_remove_range && map->dtape_task)) {
+  for (dtape_named_mapping_t* p = map->named_mappings; p; p = p->next)
+   if (start < p->address + p->size && p->address < end && (start > p->address || end < p->address + p->size)) {
     dtape_named_vm_unlock(map); return KERN_NOT_SUPPORTED;
    }
-  } else {
-   for (dtape_named_mapping_t* p = map->named_mappings; p; p = p->next)
-    if (start < p->address + p->size && p->address < end && (start > p->address || end < p->address + p->size)) {
-     dtape_named_vm_unlock(map); return KERN_NOT_SUPPORTED;
-    }
-  }
  }
  kern_return_t result = vm_map_remove_xsim_unlocked(map, start, end, flags);
  if (result == KERN_SUCCESS && map && map != kernel_map) {
-  if (dtape_hooks->task_named_remove_covered && map->dtape_task) {
-   dtape_hooks->task_named_remove_covered(map->dtape_task->context, start, end);
+  if (dtape_hooks->task_named_remove_range && map->dtape_task) {
+   dtape_hooks->task_named_remove_range(map->dtape_task->context, start, end);
   } else {
    dtape_named_mapping_t** cursor = &map->named_mappings;
    while (*cursor) {
@@ -1483,11 +1477,6 @@ static kern_return_t mach_vm_allocate_user_xsim_unlocked(vm_map_t map, mach_vm_o
 	const bool overwrite = (flags & VM_FLAGS_OVERWRITE) != 0;
 	dtape_memory_flags_t mem_flags = dtape_memory_flag_fixed;
 	if (overwrite) {
-		/* Replacing part of a named-entry mapping cannot be done truthfully. */
-		if (dtape_hooks->task_named_has_partial_overlap && map->dtape_task &&
-		    dtape_hooks->task_named_has_partial_overlap(map->dtape_task->context, start, end)) {
-			return KERN_NOT_SUPPORTED;
-		}
 		mem_flags |= dtape_memory_flag_overwrite;
 	}
 	uintptr_t tmp = dtape_hooks->task_allocate_pages(map->dtape_task->context, (size_t)((end - start) / page_size), PROT_READ | PROT_WRITE, (uintptr_t)start, mem_flags);
@@ -1498,8 +1487,8 @@ static kern_return_t mach_vm_allocate_user_xsim_unlocked(vm_map_t map, mach_vm_o
 		dtape_hooks->task_free_pages(map->dtape_task->context, tmp, (size_t)((end - start) / page_size));
 		return KERN_NO_SPACE;
 	}
-	if (overwrite && dtape_hooks->task_named_remove_covered && map->dtape_task) {
-		dtape_hooks->task_named_remove_covered(map->dtape_task->context, start, end);
+	if (overwrite && dtape_hooks->task_named_remove_range && map->dtape_task) {
+		dtape_hooks->task_named_remove_range(map->dtape_task->context, start, end);
 	}
 	*addr = tmp;
 	return KERN_SUCCESS;

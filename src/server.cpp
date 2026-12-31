@@ -502,16 +502,12 @@ struct DTapeHooks {
 		return static_cast<DarlingServer::Process*>(task_context)->namedMappingOverlap(address, size);
 	}
 
-	static bool dtape_hook_task_named_has_partial_overlap(void* task_context, uint64_t start, uint64_t end) {
-		return static_cast<DarlingServer::Process*>(task_context)->namedMappingHasPartialOverlap(start, end);
-	}
-
 	static void dtape_hook_task_named_add(void* task_context, uint64_t address, uint64_t size, int maximum) {
 		static_cast<DarlingServer::Process*>(task_context)->namedMappingAdd(address, size, maximum);
 	}
 
-	static void dtape_hook_task_named_remove_covered(void* task_context, uint64_t start, uint64_t end) {
-		static_cast<DarlingServer::Process*>(task_context)->namedMappingRemoveCovered(start, end);
+	static void dtape_hook_task_named_remove_range(void* task_context, uint64_t start, uint64_t end) {
+		static_cast<DarlingServer::Process*>(task_context)->namedMappingRemoveRange(start, end);
 	}
 
 	static int dtape_hook_task_named_check_protect(void* task_context, uint64_t start, uint64_t size, bool set_maximum, int new_protection) {
@@ -684,9 +680,8 @@ struct DTapeHooks {
         .task_has_registered_backing = dtape_hook_task_has_registered_backing,
         .task_cache_registered_backing = dtape_hook_task_cache_registered_backing,
         .task_named_overlap = dtape_hook_task_named_overlap,
-        .task_named_has_partial_overlap = dtape_hook_task_named_has_partial_overlap,
         .task_named_add = dtape_hook_task_named_add,
-        .task_named_remove_covered = dtape_hook_task_named_remove_covered,
+        .task_named_remove_range = dtape_hook_task_named_remove_range,
         .task_named_check_protect = dtape_hook_task_named_check_protect,
 		.sq_futex_wake = dtape_hook_sq_futex_wake,
 		.sq_region_release = dtape_hook_sq_region_release,

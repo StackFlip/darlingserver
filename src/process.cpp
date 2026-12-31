@@ -2291,29 +2291,30 @@ bool DarlingServer::Process::namedMappingOverlap(uint64_t address, uint64_t size
 	return false;
 }
 
-bool DarlingServer::Process::namedMappingHasPartialOverlap(uint64_t start, uint64_t end) const {
-	std::lock_guard<std::mutex> lock(_namedMappingsLock);
-	for (const auto& entry : _namedMappings) {
-		if (start < entry.address + entry.size && entry.address < end &&
-				(start > entry.address || end < entry.address + entry.size)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 void DarlingServer::Process::namedMappingAdd(uint64_t address, uint64_t size, int maximum) {
 	std::lock_guard<std::mutex> lock(_namedMappingsLock);
 	_namedMappings.push_back(NamedMappingEntry{address, size, maximum});
 }
 
-void DarlingServer::Process::namedMappingRemoveCovered(uint64_t start, uint64_t end) {
+// A program can unmap or replace any part of a mapping. What lies outside of the range keeps its record.
+void DarlingServer::Process::namedMappingRemoveRange(uint64_t start, uint64_t end) {
 	std::lock_guard<std::mutex> lock(_namedMappingsLock);
-	_namedMappings.erase(
-		std::remove_if(_namedMappings.begin(), _namedMappings.end(), [start, end](const NamedMappingEntry& entry) {
-			return start <= entry.address && entry.address + entry.size <= end;
-		}),
-		_namedMappings.end());
+	std::vector<NamedMappingEntry> rest;
+	auto touched = [start, end, &rest](const NamedMappingEntry& entry) {
+		const uint64_t entryEnd = entry.address + entry.size;
+		if (start >= entryEnd || entry.address >= end) {
+			return false;
+		}
+		if (entry.address < start) {
+			rest.push_back(NamedMappingEntry{entry.address, start - entry.address, entry.maximum});
+		}
+		if (end < entryEnd) {
+			rest.push_back(NamedMappingEntry{end, entryEnd - end, entry.maximum});
+		}
+		return true;
+	};
+	_namedMappings.erase(std::remove_if(_namedMappings.begin(), _namedMappings.end(), touched), _namedMappings.end());
+	_namedMappings.insert(_namedMappings.end(), rest.begin(), rest.end());
 }
 
 int DarlingServer::Process::namedMappingCheckProtect(uint64_t start, uint64_t size, bool setMaximum, int newProtection) const {
@@ -2342,9 +2343,6 @@ int DarlingServer::Process::untrackNamedMappingVerified(uint64_t address, uint64
 		return -ESRCH;
 	}
 	const uint64_t end = address + size;
-	if (namedMappingHasPartialOverlap(address, end)) {
-		return -ENOTSUP;
-	}
 	if (!Xsim::procmapQuerySupported().load(std::memory_order_relaxed)) {
 		return -ENOSYS;
 	}
@@ -2379,7 +2377,7 @@ int DarlingServer::Process::untrackNamedMappingVerified(uint64_t address, uint64
 		}
 		cursor = q.vma_end;
 	}
-	namedMappingRemoveCovered(address, end);
+	namedMappingRemoveRange(address, end);
 	return 0;
 }
 

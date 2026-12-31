@@ -403,9 +403,8 @@ namespace DarlingServer {
 		void clearRegisteredBackings();
 
 		bool namedMappingOverlap(uint64_t address, uint64_t size) const;
-		bool namedMappingHasPartialOverlap(uint64_t start, uint64_t end) const;
 		void namedMappingAdd(uint64_t address, uint64_t size, int maximum);
-		void namedMappingRemoveCovered(uint64_t start, uint64_t end);
+		void namedMappingRemoveRange(uint64_t start, uint64_t end);
 		int namedMappingCheckProtect(uint64_t start, uint64_t size, bool setMaximum, int newProtection) const;
 		int untrackNamedMappingVerified(uint64_t address, uint64_t size);
 		void clearNamedMappings();
